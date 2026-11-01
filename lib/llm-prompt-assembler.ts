@@ -430,6 +430,26 @@ function mergeMarkerText(base?: string, next?: string): string | undefined {
     return Array.from(new Set(parts)).join(" + ");
 }
 
+/** Gemini 等供应商要求 functionCall 必须紧跟 user 或 functionResponse。
+ *  原生工具轮里模型「先说话、再调工具」时，正文会被单独落库成一条 assistant 消息，
+ *  回放顺序就变成 assistant(正文) → assistant(tool_calls) → tool，触发 400。
+ *  这里只在发给模型的 payload 上把紧挨在工具调用前的那条 assistant 正文并进调用消息，
+ *  存储与界面都不动。 */
+function mergeLeadingTextIntoToolCalls(finalPayload: LLMMessage[]): void {
+    for (let i = finalPayload.length - 1; i > 0; i -= 1) {
+        const cur = finalPayload[i];
+        const prev = finalPayload[i - 1];
+        if (!cur.toolCalls?.length || cur.role !== "assistant") continue;
+        if (prev.role !== "assistant" || prev.toolCalls?.length) continue;
+        if (!cur._debugMeta?._fromHistory || !prev._debugMeta?._fromHistory) continue;
+        if (typeof cur.content !== "string" || typeof prev.content !== "string") continue;
+        if (prev.content.trim()) {
+            cur.content = cur.content.trim() ? `${prev.content}\n\n${cur.content}` : prev.content;
+        }
+        finalPayload.splice(i - 1, 1);
+    }
+}
+
 function resolveTimeAware(value?: boolean): boolean {
     return resolvePromptTimeAware(value);
 }
@@ -1293,6 +1313,9 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
             });
         }
     });
+
+    // 原生工具轮：把紧挨着工具调用前的正文并入调用消息，保证 functionCall 紧跟 user/functionResponse
+    mergeLeadingTextIntoToolCalls(finalPayload);
 
     // --- Post-process: merge any remaining consecutive same-role messages ---
     // This catches cases where preset entries (non-history) end up adjacent to
@@ -2497,6 +2520,9 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
             });
         }
     });
+
+    // 原生工具轮：把紧挨着工具调用前的正文并入调用消息，保证 functionCall 紧跟 user/functionResponse
+    mergeLeadingTextIntoToolCalls(finalPayload);
 
     // --- Post-process: merge any remaining consecutive same-role messages ---
     for (let i = finalPayload.length - 1; i > 0; i--) {
