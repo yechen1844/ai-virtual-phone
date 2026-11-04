@@ -354,6 +354,8 @@ export type ChatPromptBuildOptions = {
     excludeGroupSessionId?: string;
     /** 额外注入的「群聊背景」系统块（群聊串行模式用；放在历史之前的系统区） */
     groupBackground?: string;
+    /** 状态区配置改按这个会话读取（群聊串行模式用：取该角色自己单聊会话的状态栏配置） */
+    statusRegionSessionId?: string;
     promptProfile?: CustomAppPromptProfile;
     extraWorldBookIds?: string[];
     worldBookActivationContext?: string;
@@ -895,6 +897,67 @@ export async function sendLLMStreamRequest(
     } finally {
         if (llmTimeout) clearTimeout(llmTimeout);
         detachExternalAbort();
+    }
+}
+
+type PreferStreamOptions = {
+    skipOutputRegex?: boolean;
+    /** 流式增量原样保留（不剥幻觉时间戳），适合要按原文解析的调用 */
+    skipTimestampStrip?: boolean;
+    includeReasoning?: boolean;
+    appId?: string;
+    appTags?: string[];
+    followUpCount?: number;
+    debugSessionId?: string;
+    signal?: AbortSignal;
+    /** 流式阶段的超时（毫秒），缺省 500 秒 */
+    streamTimeoutMs?: number;
+};
+
+/**
+ * 和 sendLLMRequest 同签名、同返回（一次拿到全文），但传输优先走流式。
+ * iOS Safari / 移动端 WebView 对迟迟收不到任何数据的请求约 60 秒就判超时，
+ * 非流式的长生成（世界骨架这类）会必挂；流式一开始就陆续有数据，不会被判空闲。
+ * 界面/返回值不变；什么都没收到就失败时退回非流式重试一次，
+ * 已收到内容后再断开则按原样抛出，避免同一次生成计费两次。
+ */
+export async function sendLLMRequestPreferStream(
+    config: ApiConfig,
+    preset: PresetConfig | null,
+    messages: LLMMessage[],
+    regexes: RegexConfig[],
+    meta?: { characterName?: string; userName?: string },
+    options?: PreferStreamOptions,
+): Promise<string> {
+    let received = false;
+    try {
+        const result = await sendLLMStreamRequest(config, preset, messages, regexes, meta, {
+            skipOutputRegex: options?.skipOutputRegex,
+            skipTimestampStrip: options?.skipTimestampStrip,
+            includeReasoning: options?.includeReasoning,
+            appId: options?.appId,
+            appTags: options?.appTags,
+            followUpCount: options?.followUpCount,
+            debugSessionId: options?.debugSessionId,
+            signal: options?.signal,
+            streamTimeoutMs: options?.streamTimeoutMs,
+        }, {
+            onDelta: () => { received = true; },
+            onReasoningDelta: () => { received = true; },
+        });
+        return result.content;
+    } catch (error) {
+        if (received || options?.signal?.aborted) throw error;
+        console.warn("[ChatEngine] 流式请求没有收到内容，退回非流式重试：", error);
+        return sendLLMRequest(config, preset, messages, regexes, meta, {
+            skipOutputRegex: options?.skipOutputRegex,
+            includeReasoning: options?.includeReasoning,
+            appId: options?.appId,
+            appTags: options?.appTags,
+            followUpCount: options?.followUpCount,
+            debugSessionId: options?.debugSessionId,
+            signal: options?.signal,
+        });
     }
 }
 
@@ -2059,7 +2122,8 @@ export async function buildChatPromptMessages(
         ? buildChatBilingualInstruction(session.bilingualTranslationEnabled !== false, "single", session.bilingualTranslationPrompt)
         : "";
     // 状态区宏：按会话配置解析（native=原文/off=空/custom=契约）；群聊条目不含宏，不受影响
-    const statusRegionCfg = getStatusRegionConfig(session.id);
+    // 串行模式传入角色自己的单聊会话 id，让每个角色用自己的自定义状态栏
+    const statusRegionCfg = getStatusRegionConfig(options?.statusRegionSessionId ?? session.id);
     const offlineBilingualInstruction = !session.isGroup
         ? buildOfflineBilingualInstruction(
             session.bilingualTranslationEnabled !== false,

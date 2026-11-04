@@ -4,7 +4,7 @@
 import type { WorldSkeleton, WorldSkeletonInput, EventScene, GameSave, WorldNPC, QuestLine, EncounterSeed, CharacterAgent, AgentDecision, RichRegion, Declaration, CharStats } from "./map-types";
 import { STAT_LABELS, ALL_STATS } from "./map-types";
 import { simpleLLMCall } from "./api-helpers";
-import { previewMessagesForApi, sendLLMRequest } from "./chat-engine";
+import { previewMessagesForApi, sendLLMRequest, sendLLMRequestPreferStream } from "./chat-engine";
 import type { ApiConfig } from "./settings-types";
 import { loadCharacters } from "./character-storage";
 import { resolveBinding, loadBindingConfig, loadPresets, loadWorldBooks, loadRegexes, resolveUserIdentity, loadApiConfigs } from "./settings-storage";
@@ -379,13 +379,6 @@ export async function generateWorldSkeleton(
 
   const userMsg = `世界描述：${userDescription}\n\n同行角色：\n${companionDescriptions.map((d, i) => `${i + 1}. ${d}`).join("\n")}`;
 
-  // 冒险 app 若绑定了 API，优先使用该绑定（simpleLLMCall 按 id 覆盖）。
-  const adventureConfigId = resolveAdventureApiConfig()?.id;
-  const result = await simpleLLMCall(apiConfig, [
-    { role: "system", content: prompt },
-    { role: "user", content: userMsg },
-  ], { apiConfigId: adventureConfigId });
-
   // Failures carry the raw LLM output so the UI can show it (like the check-phone error card).
   const failWorldGen = (reason: string, raw: string): never => {
     const err = new Error(reason) as Error & { rawOutput?: string };
@@ -393,9 +386,27 @@ export async function generateWorldSkeleton(
     throw err;
   };
 
-  if (!result.content) failWorldGen(result.error || "LLM 返回为空（没有任何输出）", "");
-  if (result.wasTruncated) console.warn("[WorldGen] Output was truncated");
-  const rawOutput = result.content as string;
+  // 冒险 app 若绑定了 API，优先使用该绑定。
+  const worldConfig = resolveAdventureApiConfig() ?? apiConfig;
+  // 世界骨架输出很长：非流式要等模型整段写完才收到一个字节，移动端约 60 秒就判超时。
+  // 这里优先走流式（边收边等），并把流式超时放宽到 10 分钟；不支持流式时自动退回非流式。
+  let rawOutput: string;
+  try {
+    rawOutput = await sendLLMRequestPreferStream(worldConfig, null, [
+      { role: "system", content: prompt },
+      { role: "user", content: userMsg },
+    ], [], { characterName: "世界生成" }, {
+      skipOutputRegex: true,
+      skipTimestampStrip: true,
+      streamTimeoutMs: 600_000,
+    });
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    const raw = (error as Error & { rawOutput?: string })?.rawOutput ?? "";
+    return failWorldGen(`请求失败: ${reason}`, raw);
+  }
+
+  if (!rawOutput.trim()) failWorldGen("LLM 返回为空（没有任何输出）", "");
 
   // Tagged-block format (no JSON quoting/escaping pitfalls, and far fewer output
   // tokens → shorter generation → much less likely to hit a connection timeout).
