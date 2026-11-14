@@ -74,7 +74,9 @@ import {
     createPendingChatGeneratedImageData,
     generateAndApplyChatGeneratedImage,
     isPendingChatGeneratedImageMessage,
+    reviveInterruptedChatImages,
 } from "@/lib/generated-image-retry";
+import { isImageGenerationReady } from "@/lib/image-generation-service";
 import { scrollElementWithinContainer } from "@/lib/dom-scroll";
 import { ChatFallbackAvatar } from "./chat-fallback-avatar";
 import { ChatScreenEffectOverlay, type ActiveScreenEffect } from "./chat-screen-effect";
@@ -1792,7 +1794,10 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
         setOfflineTurns(loadChatOfflineTurns(session.id));
 
         // Prewarm sticker cache for all relevant characters, then load messages
-        const allMsgs = loadChatMessages(session.id);
+        // 上次被刷新/退出打断的「待生成图片」不会再有任务收尾：先复位成失败，
+        // 让气泡回到文字卡，避免永久显示「图片接收中」。
+        const loadedMsgs = loadChatMessages(session.id);
+        const allMsgs = reviveInterruptedChatImages(loadedMsgs) > 0 ? loadChatMessages(session.id) : loadedMsgs;
         const msgs = allMsgs.length > INITIAL_LOAD ? allMsgs.slice(-INITIAL_LOAD) : allMsgs;
         const nextHasMore = allMsgs.length > INITIAL_LOAD;
         hasMoreRef.current = nextHasMore;
@@ -2793,6 +2798,10 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
         const description = part.mediaData?.label?.trim();
         if (!description) return draft;
 
+        // 生图不可用时不落 pending：直接按文字卡渲染（描述当图片显示），
+        // 否则会一直「图片接收中」并弹出「生图配置未启用」提示。
+        if (!isImageGenerationReady()) return draft;
+
         throwIfGenerationStopped(guard);
         return {
             ...draft,
@@ -2807,6 +2816,8 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
         guard?: GenerationRunGuard,
     ): Promise<ChatMessage | null> => {
         if (!isPendingChatGeneratedImageMessage(message)) return Promise.resolve(null);
+        // 没配置生图就安静跳过：不尝试、不弹「生图配置未启用」，气泡保持文字卡
+        if (!isImageGenerationReady()) return Promise.resolve(null);
         return generateAndApplyChatGeneratedImage(message, characterId || session.contactId, { signal: guard?.signal })
             .catch(error => {
                 if (!isAbortLikeError(error)) {

@@ -724,6 +724,18 @@ export async function fetchNovelAiModels(apiKey: string): Promise<string[]> {
   }
 }
 
+/**
+ * 生图是否真的可用：总开关打开 + 当前来源的关键配置齐全。
+ * 不可用时调用方应直接把图片消息当文字卡渲染，不要先落一个 pending 占位
+ * （否则会一直「图片接收中」并弹出「生图配置未启用」提示）。
+ */
+export function isImageGenerationReady(settings?: ImageGenerationSettings): boolean {
+  const s = settings ?? loadImageGenerationSettings();
+  if (!s.enabled) return false;
+  if (s.provider === "novelai") return Boolean(s.novelai?.apiKey?.trim());
+  return Boolean(s.apiKey?.trim() && s.baseUrl?.trim() && s.model?.trim());
+}
+
 export async function generateImageFromConfiguredApi(params: {
   description: string;
   characterId?: string;

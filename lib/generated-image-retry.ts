@@ -37,6 +37,29 @@ export function isPendingChatGeneratedImageMessage(message: Pick<ChatMessage, "m
     return message.mediaType === "image" && message.mediaData?.imageGenerationStatus === "pending";
 }
 
+/** 正在生图的消息 id：只有集合里的 pending 才是「真的在生成」，
+ *  其余的要么是上次被中断（刷新/退出）留下的僵尸 pending。 */
+const chatImageInflight = new Set<string>();
+
+/** 打开会话时兜底：被中断的 pending 没有任务会再收尾，统一标记失败，
+ *  让气泡回到「文字图」形态，避免永久显示「图片接收中」。 */
+export function reviveInterruptedChatImages(messages: ChatMessage[]): number {
+    let changed = 0;
+    for (const message of messages) {
+        if (!isPendingChatGeneratedImageMessage(message)) continue;
+        if (chatImageInflight.has(message.id)) continue;
+        const updated = updateChatMessage(message.id, {
+            mediaData: {
+                ...message.mediaData,
+                imageGenerationStatus: "failed",
+                imageGenerationError: "生成已中断",
+            },
+        });
+        if (updated) changed += 1;
+    }
+    return changed;
+}
+
 export async function generateAndApplyChatGeneratedImage(
     message: ChatMessage,
     characterId?: string,
@@ -73,6 +96,7 @@ export async function generateAndApplyChatGeneratedImage(
     }
 
     try {
+        chatImageInflight.add(message.id);
         const generated = await generateImageFromConfiguredApi({
             description,
             characterId,
@@ -116,6 +140,8 @@ export async function generateAndApplyChatGeneratedImage(
         });
         if (failed) dispatchChatMessagesUpdated(failed.sessionId, failed);
         throw error;
+    } finally {
+        chatImageInflight.delete(message.id);
     }
 }
 

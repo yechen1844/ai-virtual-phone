@@ -19,6 +19,7 @@ import { clearRequestsForCharacter, dispatchFriendRequestUpdated } from "./frien
 import { sendBrowserNotification } from "./browser-notification";
 import type { MomentPost, MomentComment } from "./moments-types";
 import { attachMomentPhotoInBackground, parseMomentPostResponse } from "./moments-engine";
+import { isImageGenerationReady } from "./image-generation-service";
 import { isAbortError, throwIfAborted } from "./abort-utils";
 
 // ── Types ──
@@ -316,7 +317,7 @@ async function dispatchMomentsPost(action: ActionTag, context: ActionContext): P
         content: parsed.content,
         photoDescription: parsed.photoDescription,
         photoUseReferenceImage: parsed.photoUseReferenceImage === true,
-        photoGenerationStatus: parsed.photoDescription ? "pending" : undefined,
+        photoGenerationStatus: parsed.photoDescription && isImageGenerationReady() ? "pending" : undefined,
         visibility,
     });
     if (!post) {

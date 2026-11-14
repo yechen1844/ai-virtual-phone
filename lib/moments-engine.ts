@@ -52,7 +52,7 @@ import { bgSetInterval } from "./bg-timer";
 import { sendBrowserNotification } from "./browser-notification";
 import { buildTwoLevelMomentThreads } from "./moments-comment-threading";
 import { DEFAULT_MOMENTS_BILINGUAL_PROMPT, resolveBilingualPrompt } from "./bilingual-prompt-defaults";
-import { generateImageFromConfiguredApi } from "./image-generation-service";
+import { generateImageFromConfiguredApi, isImageGenerationReady } from "./image-generation-service";
 import { isAbortError, throwIfAborted } from "./abort-utils";
 import { getChatImageFromIndexedDB, saveChatImageToIndexedDB } from "./chat-asset-storage";
 import {
@@ -353,7 +353,7 @@ async function triggerAIPost(characterId: string): Promise<void> {
             content: parsed.content,
             photoDescription: parsed.photoDescription,
             photoUseReferenceImage: parsed.photoUseReferenceImage === true,
-            photoGenerationStatus: parsed.photoDescription ? "pending" : undefined,
+            photoGenerationStatus: parsed.photoDescription && isImageGenerationReady() ? "pending" : undefined,
             visibility,
         });
         if (!post) {
@@ -361,7 +361,7 @@ async function triggerAIPost(characterId: string): Promise<void> {
             return;
         }
 
-        if (parsed.photoDescription) {
+        if (parsed.photoDescription && isImageGenerationReady()) {
             attachMomentPhotoInBackground(post.id, parsed.photoDescription, characterId, parsed.photoUseReferenceImage === true);
         }
 
@@ -1184,6 +1184,8 @@ export function attachMomentPhotoInBackground(
     useReferenceImage: boolean,
     signal?: AbortSignal,
 ): void {
+    // 没配置生图就安静跳过：不生成、不弹提示，卡片保留文字描述
+    if (!isImageGenerationReady()) return;
     void (async () => {
         let photoUrl: string | undefined;
         let errorMessage: string | undefined;

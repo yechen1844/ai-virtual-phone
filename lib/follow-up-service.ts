@@ -43,6 +43,7 @@ import {
     generateAndApplyChatGeneratedImage,
     isPendingChatGeneratedImageMessage,
 } from "./generated-image-retry";
+import { isImageGenerationReady } from "./image-generation-service";
 import {
     loadTimedWakeSchedules,
     removeTimedWakeSchedule,
@@ -990,6 +991,9 @@ function buildGeneratedFollowUpImageMessage(
 
     const description = part.mediaData?.label?.trim();
     if (!description) return base;
+
+    // 生图不可用时不落 pending，直接按文字卡显示
+    if (!isImageGenerationReady()) return base;
 
     return {
         ...base,
