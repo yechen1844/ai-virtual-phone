@@ -47,7 +47,7 @@ import { ScheduleNotePanel } from "./schedule-note-panel";
 import { ConfirmDialog } from "@/components/ui/modal";
 import { deleteWeixinCloudMessagesFromCloud, syncAllWeixinBotRuntimesToCloud, emitWeixinSyncToast } from "@/lib/weixin-cloud-sync";
 import { loadBindingConfig, loadRegexes, resolveBinding, resolveUserIdentity } from "@/lib/settings-storage";
-import { generateGroupChatCompletion, generateGroupOfflineChatCompletion, parseGroupChatResponse, buildEditableGroupRoundText } from "@/lib/group-chat-engine";
+import { generateGroupChatCompletion, generateGroupOfflineChatCompletion, parseGroupChatResponse, buildEditableGroupRoundText, stripLeadingSelfName } from "@/lib/group-chat-engine";
 import { appendChatOfflineTurn, deleteChatOfflineTurn, deleteChatOfflineTurnsFrom, extractThinkingTag, loadChatOfflineTurns, parseOfflineResponse, saveChatOfflineTurns, updateChatOfflineTurn, type ChatOfflineTurn } from "@/lib/chat-offline-storage";
 import { applyDisplayRegex, applyEditRegex } from "@/lib/llm-prompt-assembler";
 import { scheduleFollowUp, cancelFollowUp } from "@/lib/follow-up-service";
@@ -2439,9 +2439,10 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
         msgsSetter: typeof setMessages,
         guard?: GenerationRunGuard,
         roundReasoning?: string,
+        roundIdOverride?: string,
     ) => {
         throwIfGenerationStopped(guard);
-        const responseRoundId = createResponseRoundId();
+        const responseRoundId = roundIdOverride || createResponseRoundId();
         const editableResponseText = buildEditableGroupRoundText(results);
         // 群聊一轮回复只有一份思维链，挂到本轮第一条落库消息上
         let reasoningAttached = !roundReasoning;
@@ -2466,6 +2467,11 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
             if (!(session.participantIds || []).includes(r.characterId)) continue;
             if (isGroupMuted(session, r.characterId)) continue;
             const responseBatchId = createResponseBatchId();
+            // 逐个角色模式：状态栏取该角色自己单聊会话的配置（自定义状态栏各用各的）
+            const charStatusSessionId = resolveCharacterStatusRegionSessionId(r.characterId);
+            const charCustomStatusActive = charStatusSessionId
+                ? isCustomStatusRegionActive(getStatusRegionConfig(charStatusSessionId))
+                : customStatusActive;
             const { parts: rawParts, stateValues, freshStateValues, statusPanel, innerMonologue } = parseAIResponse(r.responseText, getCurrentStateForCharacter(r.characterId));
             const parts = stripInvalidStickerParts(rawParts, r.characterId);
             let attachedState = false;
@@ -2601,7 +2607,8 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                     responseRoundId,
                     editableResponseText,
                     statusPanel: attachHere && statusPanel ? statusPanel : undefined,
-                    statusRegionMode: customStatusActive && attachHere && statusPanel ? "custom" as const : undefined,
+                    statusRegionMode: charCustomStatusActive && attachHere && statusPanel ? "custom" as const : undefined,
+                    statusRegionSessionId: attachHere && statusPanel ? charStatusSessionId : undefined,
                     innerMonologue: attachHere && innerMonologue ? innerMonologue : undefined,
                     reasoningText: takeRoundReasoning(),
                     stateValues: attachHere && stateValues.length > 0 ? stateValues : undefined,
@@ -2638,7 +2645,8 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                     responseRoundId,
                     editableResponseText,
                     statusPanel,
-                    statusRegionMode: customStatusActive && statusPanel ? "custom" as const : undefined,
+                    statusRegionMode: charCustomStatusActive && statusPanel ? "custom" as const : undefined,
+                    statusRegionSessionId: statusPanel ? charStatusSessionId : undefined,
                     innerMonologue,
                     reasoningText: takeRoundReasoning(),
                     stateValues: stateValues.length > 0 ? stateValues : undefined,
@@ -3312,9 +3320,9 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                                     .map(item => ({
                                         characterId: item.characterId,
                                         characterName: item.characterName,
-                                        text: cleanStreamText(item.responseText),
-                                    }));
-                                setStreamPreview({ parts });
+                                        text: cleanStreamText(session.groupReplyMode === "serial" ? stripLeadingSelfName(item.responseText, item.characterName) : item.responseText),
+                                     }));
+                                 setStreamPreview({ parts });
                             });
                         },
                         onTextPart: () => {
@@ -3330,6 +3338,14 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                     {
                         signal: generationRun.controller.signal,
                         appTags: theaterMode ? ["group_chat"] : undefined,
+                        // 串行模式：串行引擎逐角色经 onMemberResult 落库，不要等全部角色结束
+                        persistViaTextPart: true,
+                        onMemberResult: async (result, ctx) => {
+                            if (!isCurrentGeneration()) return;
+                            const reason = roundReasoning;
+                            roundReasoning = undefined;
+                            await processGroupParts([result], setMessages, generationGuard, reason, ctx.responseRoundId);
+                        },
                     },
                 );
                 if (!isCurrentGeneration()) return;
@@ -3667,7 +3683,7 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                                 .map(item => ({
                                     characterId: item.characterId,
                                     characterName: item.characterName,
-                                    text: cleanStreamText(item.responseText),
+                                    text: cleanStreamText(session.groupReplyMode === "serial" ? stripLeadingSelfName(item.responseText, item.characterName) : item.responseText),
                                 }));
                             setStreamPreview({ parts });
                         });
@@ -3691,6 +3707,11 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                         const responseRoundId = senderInfo.responseRoundId || createResponseRoundId();
                         const editableResponseText = senderInfo.editableResponseText || `[${senderInfo.characterName}]: ${cleanedEditableText}`;
                         const previousState = getLatestCharacterStateValues(senderInfo.characterId);
+                        // 逐个角色模式：状态栏取该角色自己单聊会话的配置
+                        const charStatusSessionId = resolveCharacterStatusRegionSessionId(senderInfo.characterId);
+                        const charCustomStatusActive = charStatusSessionId
+                            ? isCustomStatusRegionActive(getStatusRegionConfig(charStatusSessionId))
+                            : customStatusActive;
                         const { parts: rawParts, stateValues, freshStateValues, statusPanel, innerMonologue } = parseAIResponse(text, previousState);
                         const parts = stripInvalidStickerParts(rawParts, senderInfo.characterId);
                         let attachedState = false;
@@ -3709,7 +3730,8 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                                 responseRoundId,
                                 editableResponseText,
                                 statusPanel: !attachedState && statusPanel ? statusPanel : undefined,
-                                statusRegionMode: customStatusActive && !attachedState && statusPanel ? "custom" as const : undefined,
+                                statusRegionMode: charCustomStatusActive && !attachedState && statusPanel ? "custom" as const : undefined,
+                                statusRegionSessionId: !attachedState && statusPanel ? charStatusSessionId : undefined,
                                 innerMonologue: !attachedState && innerMonologue ? innerMonologue : undefined,
                                 reasoningText: !attachedState ? roundReasoning : undefined,
                                 stateValues: !attachedState && stateValues.length > 0 ? stateValues : undefined,
@@ -3736,7 +3758,8 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                                 responseRoundId,
                                 editableResponseText,
                                 statusPanel,
-                                statusRegionMode: customStatusActive && statusPanel ? "custom" as const : undefined,
+                                statusRegionMode: charCustomStatusActive && statusPanel ? "custom" as const : undefined,
+                                statusRegionSessionId: statusPanel ? charStatusSessionId : undefined,
                                 innerMonologue,
                                 reasoningText: roundReasoning,
                                 stateValues: stateValues.length > 0 ? stateValues : undefined,
@@ -4088,6 +4111,11 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
     // 自定义状态栏：custom 生效时新消息盖戳，折叠区改走用户渲染代码；旧消息按原生渲染
     const statusRegionCfg = getStatusRegionConfig(session.id);
     const customStatusActive = isCustomStatusRegionActive(statusRegionCfg);
+    // 群聊逐个角色模式：每个角色用自己单聊会话的自定义状态栏；其他模式返回 undefined（沿用群会话配置）
+    const resolveCharacterStatusRegionSessionId = useCallback((characterId?: string): string | undefined => {
+        if (!characterId || !session.isGroup || session.groupReplyMode !== "serial") return undefined;
+        return loadChatSessions().find(s => !s.isGroup && s.contactId === characterId)?.id;
+    }, [session.id, session.isGroup, session.groupReplyMode]);
 
     const formatOfflineTurnXml = useCallback((turn: ChatOfflineTurn): string => formatOfflineTurnXmlShared(turn), []);
 
@@ -4667,6 +4695,7 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                 responseBatchId?: string;
                 statusPanel?: string;
                 statusRegionMode?: "custom";
+                statusRegionSessionId?: string;
                 innerMonologue?: string;
                 stateValues?: StateValue[];
                 freshStateValues?: StateValue[];
@@ -4684,6 +4713,11 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
             };
             for (const segment of segments) {
                 const responseBatchId = createResponseBatchId();
+                // 逐个角色模式：状态栏取该角色自己单聊会话的配置
+                const charStatusSessionId = resolveCharacterStatusRegionSessionId(segment.characterId);
+                const charCustomStatusActive = charStatusSessionId
+                    ? isCustomStatusRegionActive(getStatusRegionConfig(charStatusSessionId))
+                    : customStatusActive;
                 const { parts: rawParts, stateValues, freshStateValues, statusPanel, innerMonologue } = parseAIResponse(segment.responseText, getCurrentStateForCharacter(segment.characterId));
                 const parts = stripInvalidStickerParts(rawParts, segment.characterId);
                 const normalizedParts = normalizeEditedAssistantParts(parts, segment.characterName, {
@@ -4701,7 +4735,8 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                         rawResponseText: segment.responseText,
                         responseBatchId,
                         statusPanel: attachHere && statusPanel ? statusPanel : undefined,
-                    statusRegionMode: customStatusActive && attachHere && statusPanel ? "custom" as const : undefined,
+                    statusRegionMode: charCustomStatusActive && attachHere && statusPanel ? "custom" as const : undefined,
+                        statusRegionSessionId: attachHere && statusPanel ? charStatusSessionId : undefined,
                         innerMonologue: attachHere && innerMonologue ? innerMonologue : undefined,
                         stateValues: attachHere && stateValues.length > 0 ? stateValues : undefined,
                         freshStateValues: attachHere ? freshStateValues : undefined,
@@ -4716,7 +4751,8 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                         rawResponseText: segment.responseText,
                         responseBatchId,
                         statusPanel,
-                        statusRegionMode: customStatusActive && statusPanel ? "custom" as const : undefined,
+                        statusRegionMode: charCustomStatusActive && statusPanel ? "custom" as const : undefined,
+                        statusRegionSessionId: statusPanel ? charStatusSessionId : undefined,
                         innerMonologue,
                         stateValues: stateValues.length > 0 ? stateValues : undefined,
                         freshStateValues,
@@ -6412,8 +6448,12 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                                         <StateValuesPanel stateValues={cardStateValues} />
                                     )}
                                     {renderMsg.statusPanel && (
-                                        msg.statusRegionMode === "custom" && statusRegionCfg.renderHtml.trim() ? (
-                                            <CustomStatusFrame html={statusRegionCfg.renderHtml} raw={renderMsg.statusPanel} />
+                                        msg.statusRegionMode === "custom"
+                                            && (msg.statusRegionSessionId ? getStatusRegionConfig(msg.statusRegionSessionId) : statusRegionCfg).renderHtml.trim() ? (
+                                            <CustomStatusFrame
+                                                html={(msg.statusRegionSessionId ? getStatusRegionConfig(msg.statusRegionSessionId) : statusRegionCfg).renderHtml}
+                                                raw={renderMsg.statusPanel}
+                                            />
                                         ) : (
                                             <BilingualTextBlock text={msg.displayProjected ? renderMsg.statusPanel : renderDisplayText(renderMsg.statusPanel, 6, false)} mode="markdown" defaultExpanded={session.collapseBilingualTranslation !== false ? false : true} />
                                         )

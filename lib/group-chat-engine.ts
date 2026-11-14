@@ -844,12 +844,37 @@ type SerialGroupGenerationOptions = GroupChatPromptBuildOptions & {
     skipMemorySummarization?: boolean;
     /** true：每个角色说完立即经 onTextPart 落库（由调用方处理）；false：汇总 results 交由调用方统一落库 */
     persistViaTextPart?: boolean;
+    /** 每个角色说完立即回调（由调用方逐条渲染）；提供时 results 返回空数组 */
+    onMemberResult?: (
+        result: { characterId: string; characterName: string; responseText: string },
+        ctx: { responseRoundId: string },
+    ) => void | Promise<void>;
 };
+
+/** 角色自己的单聊会话 id：串行模式用它读取该角色单聊的自定义状态栏 */
+function resolveCharacterSingleSessionId(characterId: string): string | undefined {
+    return loadChatSessions().find(s => !s.isGroup && s.contactId === characterId)?.id;
+}
 
 /** 群成员名单（只陈述事实）：都有谁、[名字]: 表示谁说的。与预设无关，单独注入。 */
 function buildSerialGroupRosterBlock(actorName: string, memberNames: string[]): string {
     const rosterNames = memberNames.map(name => (name === actorName ? `${name}（你）` : name));
     return `【群】${rosterNames.join("、")}\n记录里 [名字] 开头，表示这句话是谁说的。`;
+}
+
+/** 模型会模仿历史里的「[名字]: 」写法，把名字单独写成一段（后面还空一行），
+ *  解析时就多出一条只有名字的气泡。
+ *
+ *  只剥「开头这一段除了名字以外什么都没有」的情况：
+ *  - "[小B]" / "[小B]：" / "小B" 独占一段（后面跟空行或直接结束）→ 去掉这一段
+ *  - "[小B]: 正文" / "小B：正文" / "小B 笑了" → **原样保留**
+ *    （名字前缀是切分角色、区分谁在说话的依据，绝不能动） */
+export function stripLeadingSelfName(text: string, name: string): string {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const nameOnlyHead = new RegExp(
+        `^[ \\t]*(?:[\\[【(（]\\s*${escaped}\\s*[\\]】)）]|${escaped})[ \\t]*[:：]?[ \\t]*(?:\\n\\s*\\n|\\n?$)`,
+    );
+    return text.replace(nameOnlyHead, "");
 }
 
 /** 焦虑度（键名含「焦虑」或 anxiety）从高到低；任一成员缺失/不可解析则整轮随机 */
@@ -952,10 +977,14 @@ async function generateGroupChatSerialCompletion(
                 roleStreamStarted = true;
                 callbacks?.onStreamDelta?.(prefix + delta);
             },
-            onTextPart: async (text) => {
-                if (!text.trim()) return;
-                roleText = roleText ? `${roleText}\n\n${text}` : text;
+            onTextPart: async (rawText) => {
+                // 剥掉模型自己加的名字头（[名字] / [名字]: / 名字：），避免多出一条只有名字的气泡
+                const text = stripLeadingSelfName(rawText, member.name);
+                if (text.trim()) {
+                    roleText = roleText ? `${roleText}\n\n${text}` : text;
+                }
                 if (!options?.persistViaTextPart) return;
+                // 即使剥完为空也照常回调：调用方靠它清掉流式预览
                 await callbacks?.onTextPart?.(text, {
                     characterId: member.id,
                     characterName: member.name,
@@ -982,6 +1011,8 @@ async function generateGroupChatSerialCompletion(
                 appTags: resolveSerialAppTags(session),
                 excludeGroupSessionId: session.id,
                 groupBackground,
+                // 状态栏按该角色自己单聊会话的配置（自定义状态栏逐角色各用各的）
+                statusRegionSessionId: resolveCharacterSingleSessionId(member.id),
                 signal: options?.signal,
             }, adapter);
         } catch (err) {
@@ -995,7 +1026,10 @@ async function generateGroupChatSerialCompletion(
         const spoken = stripStateAndInnerForPrompt(roleText).trim();
         if (!spoken) continue;
         successCount += 1;
-        results.push({ characterId: member.id, characterName: member.name, responseText: roleText });
+        const memberResult = { characterId: member.id, characterName: member.name, responseText: roleText };
+        results.push(memberResult);
+        // 逐个角色：该角色生成完立即交给调用方渲染，再继续下一个
+        await options?.onMemberResult?.(memberResult, { responseRoundId });
         // A 说完写入历史，B 基于含 A 的最新历史生成
         workingHistory.push({
             id: `_serial_${Date.now()}_${member.id}`,
@@ -1013,8 +1047,8 @@ async function generateGroupChatSerialCompletion(
     if (!options?.skipMemorySummarization) {
         scheduleGroupMemorySummarization(participantIds, chars, history, successCount);
     }
-    // 已逐角色落库：返回空数组，避免调用方再走一遍整轮落库
-    return options?.persistViaTextPart ? [] : results;
+    // 已逐角色落库/渲染：返回空数组，避免调用方再走一遍整轮落库
+    return (options?.persistViaTextPart || options?.onMemberResult) ? [] : results;
 }
 
 /**
@@ -1047,6 +1081,7 @@ export async function previewGroupSerialPromptSnapshot(
         appTags: resolveSerialAppTags(session),
         excludeGroupSessionId: session.id,
         groupBackground: buildSerialGroupRosterBlock(member.name, memberNames),
+        statusRegionSessionId: resolveCharacterSingleSessionId(member.id),
     });
 }
 
@@ -1058,7 +1093,7 @@ export async function generateGroupChatCompletion(
     session: ChatSession,
     history: ChatMessage[],
     callbacks?: ChatCompletionCallbacks,
-    options?: GroupChatPromptBuildOptions & { signal?: AbortSignal; skipMemorySummarization?: boolean; persistViaTextPart?: boolean },
+    options?: SerialGroupGenerationOptions,
 ): Promise<{ characterId: string; characterName: string; responseText: string }[]> {
     // 逐个角色串行模式：完全不碰原「一次全员」链路，缺字段/为 all 时行为不变
     if (session.groupReplyMode === "serial") {

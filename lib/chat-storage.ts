@@ -256,6 +256,8 @@ export type ChatMessage = {
     isTyping?: boolean; // temporary flag for UI rendering
     statusPanel?: string; // AI display-only status content from [状态栏] tags
     statusRegionMode?: "custom"; // 该消息生成时会话处于自定义状态栏模式（缺省=原生渲染）
+    /** 自定义状态栏取哪个会话的配置（群聊逐个角色模式：取该角色自己的单聊会话） */
+    statusRegionSessionId?: string;
     innerMonologue?: string; // AI inner monologue content from [内心] tags
     reasoningText?: string; // 模型思维链（reasoning/CoT）内容，挂在回复批次的第一条气泡上
     stateValues?: StateValue[]; // parsed character state values from inner monologue
@@ -2327,6 +2329,8 @@ export function replaceResponseBatchWithParts(
     options?: {
         statusPanel?: string;
         statusRegionMode?: "custom";
+        /** 群聊逐个角色模式：该角色自己单聊会话的状态栏配置来源 */
+        statusRegionSessionId?: string;
         innerMonologue?: string;
         reasoningText?: string;
         stateValues?: StateValue[];
@@ -2373,6 +2377,7 @@ export function replaceResponseBatchWithParts(
         cloudSync: firstMessage.cloudSync,
         statusPanel: index === (options?.metaPartIndex ?? 0) ? options?.statusPanel : undefined,
         statusRegionMode: index === (options?.metaPartIndex ?? 0) && options?.statusPanel ? options?.statusRegionMode : undefined,
+        statusRegionSessionId: index === (options?.metaPartIndex ?? 0) && options?.statusPanel ? options?.statusRegionSessionId : undefined,
         innerMonologue: index === (options?.metaPartIndex ?? 0) ? options?.innerMonologue : undefined,
         reasoningText: index === (options?.metaPartIndex ?? 0) ? options?.reasoningText : undefined,
         stateValues: index === (options?.metaPartIndex ?? 0) ? options?.stateValues : undefined,
@@ -2452,6 +2457,7 @@ export function replaceGroupResponseRound(
         responseBatchId?: string;
         statusPanel?: string;
         statusRegionMode?: "custom";
+        statusRegionSessionId?: string;
         innerMonologue?: string;
         reasoningText?: string;
         stateValues?: StateValue[];
@@ -2495,6 +2501,7 @@ export function replaceGroupResponseRound(
         cloudSync: firstMessage.cloudSync,
         statusPanel: msg.statusPanel,
         statusRegionMode: msg.statusRegionMode,
+        statusRegionSessionId: msg.statusRegionSessionId,
         innerMonologue: msg.innerMonologue,
         reasoningText: msg.reasoningText,
         stateValues: msg.stateValues,
