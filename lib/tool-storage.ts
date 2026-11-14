@@ -651,6 +651,100 @@ const BUILTIN_REST_TOOLS: RestToolConfig[] = [
     BUILTIN_SEARCH,
 ];
 
+/* ── 内置搜索 / 网页读取的来源预设 ──
+ * 两者的请求格式各家不同（Tavily 走 api_key 字段，DeepSeek 走 Bearer + tools 接口，
+ * Jina 是 URL 直拼），所以在设置里提供「来源」切换，切换时整体改写接口配置，
+ * 避免让用户在接口地址、请求头、请求体模板之间手改。
+ */
+export type BuiltinToolProvider = "tavily" | "deepseek" | "jina" | "custom";
+
+export function detectBuiltinToolProvider(tool: RestToolConfig): BuiltinToolProvider {
+    const endpoint = (tool.endpoint || "").toLowerCase();
+    if (endpoint.includes("deepseek.com")) return "deepseek";
+    if (endpoint.includes("tavily.com")) return "tavily";
+    if (endpoint.includes("jina.ai")) return "jina";
+    return "custom";
+}
+
+const SEARCH_PARAM_SCHEMA = JSON.stringify({
+    type: "object",
+    properties: { query: { type: "string", description: "搜索关键词" } },
+});
+
+const URL_PARAM_SCHEMA = JSON.stringify({
+    type: "object",
+    properties: { url: { type: "string", description: "要抓取的网页地址（完整 URL）" } },
+    required: ["url"],
+});
+
+export function applyBuiltinToolProvider(
+    tool: RestToolConfig,
+    provider: BuiltinToolProvider,
+): Partial<RestToolConfig> {
+    // 换来源时保留用户已经填过的 Key；切到 Jina 这种免 Key 的来源则清空。
+    const currentKey = tool.fixedParams?.api_key ?? "";
+
+    if (tool.id === "builtin_search") {
+        if (provider === "deepseek") {
+            return {
+                endpoint: "https://api.deepseek.com/v1/tools/search",
+                method: "POST",
+                headers: { Authorization: "Bearer {{api_key}}" },
+                bodyTemplate: '{\n  "query": "{{query}}",\n  "count": 5,\n  "need_content": true\n}',
+                parameterSchema: SEARCH_PARAM_SCHEMA,
+                fixedParams: { api_key: currentKey },
+                // DeepSeek 接口不支持浏览器跨域，走服务端代理
+                directFetch: false,
+                description: "搜索互联网获取最新信息（DeepSeek 自研搜索）",
+            };
+        }
+        if (provider === "tavily") {
+            return {
+                endpoint: "https://api.tavily.com/search",
+                method: "POST",
+                headers: {},
+                bodyTemplate: "",
+                parameterSchema: SEARCH_PARAM_SCHEMA,
+                fixedParams: { api_key: currentKey },
+                directFetch: true,
+                description: "搜索互联网获取最新信息（Tavily）",
+            };
+        }
+        return {};
+    }
+
+    if (tool.id === "builtin_web_reader") {
+        if (provider === "deepseek") {
+            return {
+                endpoint: "https://api.deepseek.com/v1/tools/fetch",
+                method: "POST",
+                headers: { Authorization: "Bearer {{api_key}}" },
+                bodyTemplate: '{\n  "url": "{{url}}"\n}',
+                parameterSchema: URL_PARAM_SCHEMA,
+                fixedParams: { api_key: currentKey },
+                // DeepSeek 接口不支持浏览器跨域，走服务端代理
+                directFetch: false,
+                description: "读取网页正文（DeepSeek Fetch）",
+            };
+        }
+        if (provider === "jina") {
+            return {
+                endpoint: "https://r.jina.ai/{{{url}}}",
+                method: "GET",
+                headers: {},
+                bodyTemplate: "",
+                parameterSchema: URL_PARAM_SCHEMA,
+                fixedParams: {},
+                directFetch: false,
+                description: "读取网页正文（Jina Reader，免 Key）",
+            };
+        }
+        return {};
+    }
+
+    return {};
+}
+
 function mergeBuiltinRestTool(existing: RestToolConfig | undefined, builtin: RestToolConfig): RestToolConfig {
     if (!existing) return builtin;
     return {

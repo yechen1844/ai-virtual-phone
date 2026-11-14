@@ -18,6 +18,7 @@ import {
     loadRestTools, saveRestTools, createRestTool,
     loadRestToolPackages, saveRestToolPackages, createRestToolPackage,
     loadMcpServers, saveMcpServers, createMcpServer,
+    applyBuiltinToolProvider, detectBuiltinToolProvider, type BuiltinToolProvider,
 } from "@/lib/tool-storage";
 import { CUSTOM_APPS_UPDATED_EVENT, loadInstalledCustomApps, saveInstalledCustomAppsAsync } from "@/lib/custom-app-storage";
 import { loadCustomAppChatTools, type RegisteredCustomAppExtension } from "@/lib/custom-app-sdk-registry";
@@ -1306,10 +1307,36 @@ export function ToolboxSettings() {
                     // Only tools that carry a key in fixedParams (weather/search) need an
                     // API Key field; keyless tools like 查看网页 (Jina Reader) don't.
                     const apiKeyField = Object.keys(editRest.fixedParams || {})[0];
+                    const provider = detectBuiltinToolProvider(editRest);
+                    const canSwitchProvider = editRest.id === "builtin_search" || editRest.id === "builtin_web_reader";
+                    const isSearchTool = editRest.id === "builtin_search";
                     return (
                         <ContentDialog title={title} confirmLabel="完成" onConfirm={onConfirm} onCancel={onCancel}>
                             <div className="flex flex-col gap-3">
                                 <span className="menu-desc">{editRest.description}</span>
+                                {canSwitchProvider && (
+                                <div className="flex flex-col gap-1">
+                                    <label className="menu-desc ml-1">{isSearchTool ? "搜索来源" : "读取来源"}</label>
+                                    <Select
+                                        value={provider}
+                                        onChange={e => setR(applyBuiltinToolProvider(editRest, e.target.value as BuiltinToolProvider))}
+                                    >
+                                        {isSearchTool ? (
+                                            <>
+                                                <option value="tavily">Tavily</option>
+                                                <option value="deepseek">DeepSeek 搜索</option>
+                                            </>
+                                        ) : (
+                                            <>
+                                                <option value="jina">Jina Reader</option>
+                                                <option value="deepseek">DeepSeek Fetch</option>
+                                            </>
+                                        )}
+                                        {provider === "custom" && <option value="custom">自定义（当前接口）</option>}
+                                    </Select>
+                                    <span className="menu-desc ml-1">切换后接口地址与请求格式会自动改写，已填的 Key 会保留。</span>
+                                </div>
+                                )}
                                 {apiKeyField && (
                                 <div className="flex flex-col gap-1">
                                     <label className="menu-desc ml-1">API Key</label>
@@ -1317,7 +1344,8 @@ export function ToolboxSettings() {
                                         onChange={e => setR({ fixedParams: { ...editRest.fixedParams, [apiKeyField]: e.target.value } })} />
                                     <span className="menu-desc ml-1">
                                         {editRest.id === "builtin_weather" && "去 weatherapi.com 免费注册获取"}
-                                        {editRest.id === "builtin_search" && "去 tavily.com 免费注册获取"}
+                                        {editRest.id === "builtin_search" && (provider === "deepseek" ? "去 platform.deepseek.com 创建 API Key" : "去 tavily.com 免费注册获取")}
+                                        {editRest.id === "builtin_web_reader" && provider === "deepseek" && "去 platform.deepseek.com 创建 API Key"}
                                     </span>
                                 </div>
                                 )}
