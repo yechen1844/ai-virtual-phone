@@ -52,6 +52,11 @@ server.on("upgrade", (req, socket, head) => {
 
   log(`upgrade ${url.split("?")[0]} → ${TARGET_HOST}`);
 
+  // 上下行字节计数：用来区分「服务器根本没发」和「发了但手机没弹通知」。
+  // 只记字节数，不看也不记内容。
+  let upBytes = 0;
+  let downBytes = 0;
+
   const upstream = tls.connect(
     { host: TARGET_HOST, port: TARGET_PORT, servername: TARGET_HOST },
     () => {
@@ -62,9 +67,38 @@ server.on("upgrade", (req, socket, head) => {
       }
       upstream.write(lines.join("\r\n") + "\r\n\r\n");
       if (head && head.length > 0) upstream.write(head);
-      // 握手之后就是纯字节管道
-      socket.pipe(upstream);
-      upstream.pipe(socket);
+      // 握手之后就是纯字节管道（手动转发，便于计数与逐帧记录）
+      socket.on("data", (chunk) => {
+        upBytes += chunk.length;
+        upstream.write(chunk);
+      });
+      // WebSocket 帧级日志：先吃掉 101 响应头，之后每帧记字节数。
+      // 作用：能看出「Supabase 到底往这台手机推了没有」——心跳帧约 50~120 字节，
+      // 真正的推送帧会明显更大。默认不打印帧内容（避免聊天内容落进日志）。
+      let headerDone = false;
+      let headerBuf = Buffer.alloc(0);
+      let frames = 0;
+      upstream.on("data", (chunk) => {
+        downBytes += chunk.length;
+        if (!headerDone) {
+          headerBuf = Buffer.concat([headerBuf, chunk]);
+          const end = headerBuf.indexOf("\r\n\r\n");
+          if (end < 0) {
+            socket.write(chunk);
+            return;
+          }
+          headerDone = true;
+          log(`握手完成（${headerBuf.length} 字节响应头）`);
+          const rest = headerBuf.subarray(end + 4);
+          headerBuf = Buffer.alloc(0);
+          socket.write(chunk);
+          if (rest.length > 0) frames += 1, log(`↓ 帧#${frames} ${rest.length} 字节`);
+          return;
+        }
+        frames += 1;
+        log(`↓ 帧#${frames} ${chunk.length} 字节`);
+        socket.write(chunk);
+      });
     },
   );
 
@@ -72,7 +106,7 @@ server.on("upgrade", (req, socket, head) => {
   const shutdown = (reason) => {
     if (closed) return;
     closed = true;
-    log(`关闭连接（${reason}）`);
+    log(`关闭连接（${reason}）↑上行 ${upBytes} 字节 / ↓下行 ${downBytes} 字节`);
     socket.destroy();
     upstream.destroy();
   };

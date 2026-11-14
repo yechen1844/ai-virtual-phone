@@ -567,6 +567,15 @@ function geminiContentFromParts(content: string | LLMContentPart[]): unknown[] {
     });
 }
 
+function shouldUseServerProxy(baseUrl: string): boolean {
+    try {
+        const host = new URL(baseUrl).hostname.toLowerCase();
+        return host === "pg.chajianreader.cc.cd";
+    } catch {
+        return false;
+    }
+}
+
 function buildOpenAICompatibleRequest(
     config: ApiConfig,
     preset: PresetConfig | null,
@@ -634,6 +643,7 @@ function buildOpenAICompatibleRequest(
         body,
         providerKind: "openai-compatible",
         messagesForLog: messages.map(messageForLog),
+        serverProxy: shouldUseServerProxy(baseUrl),
     };
 }
 

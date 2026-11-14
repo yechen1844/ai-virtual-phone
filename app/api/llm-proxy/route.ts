@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { proxyFetch } from "@/lib/proxy-fetch";
 
-export const maxDuration = 120;
+export const maxDuration = 300;
 
 function isPrivateIpv4(host: string): boolean {
     const parts = host.split(".").map(part => Number(part));
@@ -45,7 +45,7 @@ function blockedProxyUrlReason(rawUrl: string): string | null {
  * （逗号分隔的域名清单，置空表示不限制）。
  */
 function hostAllowed(host: string): boolean {
-    const raw = process.env.LLM_PROXY_ALLOWED_HOSTS || "opencode.ai,api.opencode.ai";
+    const raw = process.env.LLM_PROXY_ALLOWED_HOSTS || "opencode.ai,api.opencode.ai,pg.chajianreader.cc.cd";
     const list = raw.split(",").map(item => item.trim().toLowerCase()).filter(Boolean);
     if (list.length === 0) return true;
     const normalized = host.toLowerCase().replace(/^\[|\]$/g, "");
@@ -100,7 +100,7 @@ export async function POST(req: NextRequest) {
     const rawBody = typeof parsed.body === "string" ? parsed.body : JSON.stringify(parsed.body ?? {});
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 120_000);
+    const timeout = setTimeout(() => controller.abort(), 300_000);
     try {
         const upstream = await proxyFetch(url, {
             method,
