@@ -68,13 +68,21 @@ function scoreDecodedTxt(text: string): number {
     const cjkCount = (sample.match(/[\u3400-\u9FFF\uF900-\uFAFF]/g) || []).length;
     const punctuationCount = (sample.match(/[，。！？；：“”‘’、（）《》…]/g) || []).length;
     const readableCount = (sample.match(/[A-Za-z0-9\s]/g) || []).length;
+    const newlineCount = (sample.match(/\n/g) || []).length;
+
+    // UTF-16 误解码会把换行整个吞掉（0 个换行），但解出来的仍是大量 CJK 字符、且没有替换符，
+    // 打分反而能超过正确的 UTF-8。实测一份 5MB 中文 TXT：utf-16be 得 38331，utf-8 只有 22212。
+    // 被判成 UTF-16 后整本书没有换行、没有章节标题 → 退化成「全文」单章 → 排版时卡死。
+    // 正常文本必然含换行，因此对「一个换行都没有」的候选重罚。
+    const newlinePenalty = newlineCount === 0 ? 500_000 : 0;
 
     return cjkCount * 3
         + punctuationCount * 2
         + readableCount * 0.15
         - replacementCount * 80
         - nulCount * 100
-        - controlCount * 20;
+        - controlCount * 20
+        - newlinePenalty;
 }
 
 /**
