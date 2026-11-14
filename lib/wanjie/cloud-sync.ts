@@ -106,7 +106,10 @@ export async function uploadFloatMessages(
         }
     })();
 
+    // 只排除「剧情(story)」；VN / 地图 / 游戏 / 日记 / 朋友圈 / 小红书 /
+    // 查手机 / 星露谷 / 采访 / 共创 / 自定义 App 一律保留。
     const toUpload = items.filter((item) => {
+        if (item.sourceApp === "story") return false;
         const ts = new Date(item.createdAt).getTime();
         if (lastUploadTs > 0 && ts <= lastUploadTs) return false;
         return true;
@@ -116,9 +119,33 @@ export async function uploadFloatMessages(
         return { success: true, uploadedCount: 0, totalFound: items.length };
     }
 
+    // D1 单行有大小上限：把可能撑爆行的字段清掉，并给每条做一个大小兜底。
+    // - mediaData 常带 base64 图/音频，云端同步不需要，直接不发
+    // - data: 开头的 mediaUrl 同理
+    // - 正文过长就截断，宁可少字也不要整批失败
+    const MAX_ROW_CHARS = 180_000;
+    const stripHeavyMeta = (meta: Record<string, unknown>): Record<string, unknown> => {
+        const next = { ...meta };
+        delete next.mediaData;
+        if (typeof next.mediaUrl === "string"
+            && (next.mediaUrl.startsWith("data:") || next.mediaUrl.length > 2048)) {
+            delete next.mediaUrl;
+        }
+        return next;
+    };
+    const fitMessage = (message: CanalMessage): CanalMessage => {
+        const next: CanalMessage = { ...message, meta: stripHeavyMeta(message.meta as Record<string, unknown>) };
+        if (JSON.stringify(next).length <= MAX_ROW_CHARS) return next;
+        let content = next.content || "";
+        while (content.length > 0 && JSON.stringify({ ...next, content }).length > MAX_ROW_CHARS) {
+            content = content.slice(0, Math.floor(content.length / 2));
+        }
+        return { ...next, content: content ? `${content}…[内容过大已截断]` : "[内容过大已省略]" };
+    };
+
     const canalMessages: CanalMessage[] = toUpload.map((item) => {
         const ts = new Date(item.createdAt).getTime();
-        return {
+        return fitMessage({
             id: `float:${characterId}:${item.id}`,
             source: "float",
             char_id: characterId,
@@ -130,44 +157,74 @@ export async function uploadFloatMessages(
                 kind: item.kind,
                 sourceApp: item.sourceApp,
                 mediaType: item.mediaType,
-                mediaData: item.mediaData,
                 mediaUrl: item.mediaUrl,
             },
-        };
+        });
     });
 
     // 分批上传，每批 100 条
     const BATCH_SIZE = 100;
     const totalBatches = Math.ceil(canalMessages.length / BATCH_SIZE);
     let insertedTotal = 0;
+    const postBatch = async (batch: CanalMessage[]) => {
+        const res = await fetchWithRetry(`${base}/api/sync/upload`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ source: "float", messages: batch }),
+        });
+        if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            throw new Error(`上传失败 (HTTP ${res.status}): ${err.message || "未知错误"}`);
+        }
+        return res.json();
+    };
+
+    // 超限自愈：整批失败就二分拆小重发，直到单条；单条还超限就砍到 1000 字再试，
+    // 仍不行就明确报出是第几条——绝不静默丢数据。
+    const postBatchResilient = async (batch: CanalMessage[]): Promise<number> => {
+        try {
+            const data = await postBatch(batch);
+            return data.inserted || batch.length;
+        } catch (e: any) {
+            if (!/TOOBIG|too big/i.test(String(e?.message || e))) throw e;
+            if (batch.length > 1) {
+                const mid = Math.ceil(batch.length / 2);
+                const left = await postBatchResilient(batch.slice(0, mid));
+                const right = await postBatchResilient(batch.slice(mid));
+                return left + right;
+            }
+            const only = batch[0];
+            const tiny: CanalMessage = {
+                ...only,
+                content: (only.content || "").slice(0, 1000),
+                meta: stripHeavyMeta(only.meta as Record<string, unknown>),
+            };
+            try {
+                const data = await postBatch([tiny]);
+                return data.inserted || 1;
+            } catch (retryError: any) {
+                throw new Error(
+                    `记录 ${only.id}（${new Date(only.timestamp).toLocaleString()}）超限，截断后仍失败：${retryError?.message || retryError}`,
+                );
+            }
+        }
+    };
+
     for (let i = 0; i < canalMessages.length; i += BATCH_SIZE) {
         const batchIndex = Math.floor(i / BATCH_SIZE) + 1;
         const batch = canalMessages.slice(i, i + BATCH_SIZE);
+        insertedTotal += await postBatchResilient(batch);
         options?.onProgress?.({
             current: i + batch.length,
             total: canalMessages.length,
             batchIndex,
             totalBatches,
         });
-
-        const res = await fetchWithRetry(`${base}/api/sync/upload`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                source: "float",
-                messages: batch,
-            }),
-        });
-        if (!res.ok) {
-            const err = await res.json().catch(() => ({}));
-            throw new Error(`上传失败 (HTTP ${res.status}): ${err.message || "未知错误"}`);
-        }
-        const data = await res.json();
-        insertedTotal += data.inserted || batch.length;
     }
 
-    // 记录最新上传时间戳
-    const maxTs = Math.max(...canalMessages.map((m) => m.timestamp));
+    // 记录最新上传时间戳（用全部条目的最大值，剧情被跳过也不会反复重扫）
+    // 用 reduce 而不是 Math.max(...)：历史条数上万时展开参数会爆调用栈
+    const maxTs = items.reduce((max, item) => Math.max(max, new Date(item.createdAt).getTime()), 0);
     try {
         localStorage.setItem(STORAGE_KEY_LAST_UPLOAD_TS + characterId, String(maxTs));
     } catch {}

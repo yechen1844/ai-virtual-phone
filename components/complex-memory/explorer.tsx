@@ -2234,6 +2234,7 @@ function MigrationTab({ characterId, characterName, notify }: {
   const [tempCanalUrl, setTempCanalUrl] = useState(canalServerUrl);
   const [canalLoading, setCanalLoading] = useState(false);
   const [canalUploading, setCanalUploading] = useState(false);
+  const [canalProgress, setCanalProgress] = useState<string | null>(null);
   const [canalPulling, setCanalPulling] = useState(false);
   const [canalPreview, setCanalPreview] = useState<{
     messages: CanalMessage[];
@@ -2313,8 +2314,12 @@ function MigrationTab({ characterId, characterName, notify }: {
 
   const handleUploadToCanal = async () => {
     setCanalUploading(true);
+    setCanalProgress(null);
     try {
-      const res = await uploadFloatMessages(characterId, characterName, { serverUrl: canalServerUrl });
+      const res = await uploadFloatMessages(characterId, characterName, {
+        serverUrl: canalServerUrl,
+        onProgress: (p) => setCanalProgress(`上传中 ${p.current}/${p.total}`),
+      });
       if (res.uploadedCount === 0) {
         notify({ kind: "ok", text: `本机经历已全部同步过（共扫描 ${res.totalFound} 条，无新记录需上传）` });
       } else {
@@ -2324,6 +2329,7 @@ function MigrationTab({ characterId, characterName, notify }: {
       notify({ kind: "err", text: `上传失败：${e?.message || e}` });
     } finally {
       setCanalUploading(false);
+      setCanalProgress(null);
     }
   };
 
@@ -2646,7 +2652,7 @@ function MigrationTab({ characterId, characterName, notify }: {
             style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: "0.35rem", padding: "0.5rem", fontWeight: 600 }}
           >
             <Upload size={14} />
-            {canalUploading ? "上传中…" : "⬆️ 上传 Float 记录"}
+            {canalUploading ? (canalProgress || "上传中…") : "⬆️ 上传 Float 记录"}
           </button>
           <button
             type="button"
