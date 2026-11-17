@@ -42,6 +42,7 @@ import { loadMemoryEntriesByType, saveMemoryEntry } from "./memory-storage";
 import type { MemoryEntry } from "./memory-types";
 import type { ComplexCoreEntry, ComplexEvent } from "./complex-memory/types";
 import { loadCharacters } from "./character-storage";
+import { getZonedDateIso, normalizeTimeZone } from "./character-time";
 import {
     deleteCalendarScheduleItem,
     loadCalendarWeekPlan,
@@ -1968,7 +1969,8 @@ async function executeCalendarTool(call: ToolCall, context?: ToolExecutionContex
 }
 
 function executeCalendarListTool(args: Record<string, unknown>, characterId: string): ToolResult {
-    const date = normalizeCalendarDate(args.date ?? args.weekDate ?? args.week_date, { fallbackToToday: true });
+    const timeZone = normalizeTimeZone(loadCharacters().find(c => c.id === characterId)?.timeZone);
+    const date = normalizeCalendarDate(args.date ?? args.weekDate ?? args.week_date, { fallbackTodayIso: resolveCharacterTodayIso(characterId) });
     if (!date) return calendarToolFailure("查看日程", "日期格式无效，请使用 YYYY-MM-DD", "日期格式无效");
     const weekStart = getWeekStartIso(parseIsoDate(date));
     const plan = loadCalendarWeekPlan("character", characterId, weekStart);
@@ -1979,6 +1981,7 @@ function executeCalendarListTool(args: Record<string, unknown>, characterId: str
             ownerType: "character",
             ownerId: characterId,
             weekStart,
+            timeZone: timeZone || undefined,
             dates: getWeekDates(weekStart),
             items: sortScheduleItems(plan?.items ?? []).map(formatCalendarItemForTool),
         })),
@@ -2082,14 +2085,20 @@ function parseCalendarDraft(args: Record<string, unknown>): CalendarDraftParseRe
     };
 }
 
-function normalizeCalendarDate(value: unknown, options?: { fallbackToToday?: boolean }): string | null {
+function normalizeCalendarDate(value: unknown, options?: { fallbackToToday?: boolean; fallbackTodayIso?: string }): string | null {
     const rawInput = cleanToolString(value, 24);
-    const raw = rawInput || (options?.fallbackToToday ? formatIsoDate(new Date()) : "");
+    const raw = rawInput || options?.fallbackTodayIso || (options?.fallbackToToday ? formatIsoDate(new Date()) : "");
     if (!raw) return null;
     if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) return null;
     const date = parseIsoDate(raw);
     if (Number.isNaN(date.getTime())) return null;
     return formatIsoDate(date) === raw ? raw : null;
+}
+
+/** 角色日程的"今天"按角色本地时区算，否则跨时区时会落到错误日期 */
+function resolveCharacterTodayIso(characterId: string): string {
+    const timeZone = normalizeTimeZone(loadCharacters().find(c => c.id === characterId)?.timeZone);
+    return timeZone ? getZonedDateIso(new Date(), timeZone) : formatIsoDate(new Date());
 }
 
 function findCalendarItemByArgs(

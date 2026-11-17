@@ -20,6 +20,7 @@ import { simpleLLMCall } from "./api-helpers";
 import type { ApiConfig, PresetConfig, RegexConfig, WorldBookConfig } from "./settings-types";
 import { buildCalendarScheduleMarker } from "./calendar-storage";
 import { getWeekStartIso } from "./calendar-utils";
+import { getZonedWeekStartIso } from "./character-time";
 import {
   executeCoCreateToolCalls,
   finalizeCoCreateToolArtifacts,
@@ -514,7 +515,12 @@ export async function generateCoCreateReply(
     appTags,
     longTermMemories: memories ? formatLongTermMemories(memories) : "",
     coreMemories: coreMemories ? formatCoreMemories(coreMemories) : "",
-    scheduleSummary: buildCalendarScheduleMarker("character", runtime.character.id, getWeekStartIso(new Date())),
+    scheduleSummary: buildCalendarScheduleMarker(
+      "character",
+      runtime.character.id,
+      runtime.character.timeZone ? getZonedWeekStartIso(new Date(), runtime.character.timeZone) : getWeekStartIso(new Date()),
+      runtime.character.timeZone,
+    ),
     worldBookActivationContext: cocreateActivationContext,
     recentBlocks,
     unifiedRecentItems,
@@ -797,7 +803,12 @@ export async function previewCoCreatePromptPayload(
     appTags,
     longTermMemories: memories ? formatLongTermMemories(memories) : "",
     coreMemories: coreMemories ? formatCoreMemories(coreMemories) : "",
-    scheduleSummary: buildCalendarScheduleMarker("character", runtime.character.id, getWeekStartIso(new Date())),
+    scheduleSummary: buildCalendarScheduleMarker(
+      "character",
+      runtime.character.id,
+      runtime.character.timeZone ? getZonedWeekStartIso(new Date(), runtime.character.timeZone) : getWeekStartIso(new Date()),
+      runtime.character.timeZone,
+    ),
     worldBookActivationContext: cocreateActivationContext,
     recentBlocks,
     unifiedRecentItems,

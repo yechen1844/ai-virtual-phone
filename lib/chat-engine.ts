@@ -73,7 +73,7 @@ import { getActiveAppTags } from "./content-tag-utils";
 import { isNeteaseConfigured, getUserPlaylists, getPlaylistTracks, checkLoginStatus, loadMusicApiConfig } from "./music-service";
 import { buildCalendarScheduleMarker, getCurrentCalendarScheduleForPrompt } from "./calendar-storage";
 import { getWeekStartIso } from "./calendar-utils";
-import { buildCharacterTimeContext } from "./character-time";
+import { buildCharacterTimeContext, getZonedWeekStartIso } from "./character-time";
 import { getPromptTimestampOptionsForTimeContext } from "./prompt-time";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 import { pushApiLog } from "./api-log-store";
@@ -2106,8 +2106,11 @@ export async function buildChatPromptMessages(
         longTermMemories = memResults ? formatLongTermMemories(memResults) : "";
         coreMemories = coreResults ? formatCoreMemories(coreResults) : "";
     }
-    const scheduleSummary = buildCalendarScheduleMarker("character", character.id, getWeekStartIso(now));
-    const currentSchedule = getCurrentCalendarScheduleForPrompt("character", character.id, now);
+    // 角色日程按角色本地时区解释：周起始、当前进行中的日程都用角色本地时间
+    const scheduleTimeZone = character.timeZone;
+    const scheduleWeekStart = scheduleTimeZone ? getZonedWeekStartIso(now, scheduleTimeZone) : getWeekStartIso(now);
+    const scheduleSummary = buildCalendarScheduleMarker("character", character.id, scheduleWeekStart, scheduleTimeZone);
+    const currentSchedule = getCurrentCalendarScheduleForPrompt("character", character.id, now, scheduleTimeZone);
     const musicOnlineHint = isNeteaseConfigured() ? "- 你可以推荐任何歌曲，系统会在线搜索并播放。不局限于用户本地音乐库。\n" : "\n";
     const pluginPrompt = await runChatPluginTransform("prompt.system", {
         sessionId: session.id,

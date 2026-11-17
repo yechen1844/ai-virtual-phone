@@ -57,7 +57,7 @@ import { getCustomStickerExample, getCustomStickerNames, resolveCustomStickerMap
 import { getChatImageFromIndexedDB } from "./chat-asset-storage";
 import { buildCalendarScheduleMarker, getCurrentCalendarScheduleForPrompt } from "./calendar-storage";
 import { getWeekStartIso } from "./calendar-utils";
-import { buildCharacterTimeContext } from "./character-time";
+import { buildCharacterTimeContext, getZonedWeekStartIso } from "./character-time";
 import { isNeteaseConfigured } from "./music-service";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 import { getWeixinCloudDeployedAt } from "./cloud-deploy-status";
@@ -1110,8 +1110,13 @@ async function buildWeixinCloudPromptContext(params: {
     initialStateValues: getLatestCharacterStateValues(params.character.id),
     longTermMemories: memResults ? formatLongTermMemories(memResults) : "",
     coreMemories: coreResults ? formatCoreMemories(coreResults) : "",
-    scheduleSummary: buildCalendarScheduleMarker("character", params.character.id, getWeekStartIso(now)),
-    currentSchedule: getCurrentCalendarScheduleForPrompt("character", params.character.id, now),
+    scheduleSummary: buildCalendarScheduleMarker(
+      "character",
+      params.character.id,
+      params.character.timeZone ? getZonedWeekStartIso(now, params.character.timeZone) : getWeekStartIso(now),
+      params.character.timeZone,
+    ),
+    currentSchedule: getCurrentCalendarScheduleForPrompt("character", params.character.id, now, params.character.timeZone),
     customStickerNames: getCustomStickerNames(params.character.id),
     customStickerExample: getCustomStickerExample(params.character.id),
     customStickerMap,

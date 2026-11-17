@@ -85,7 +85,7 @@ import { parseOfflineResponse, extractThinkingTag, type ParsedOfflineResponse } 
 import { buildProviderRequest, nativeToolProtocolForConfig, toLlmRequestMessages, type LlmRequestMessage, type LlmToolCall } from "./llm-provider-adapter";
 import type { DebugPromptSnapshot } from "./debug-store";
 import { throwIfAborted } from "./abort-utils";
-import { buildCharacterTimeContext, buildGroupTimeContext } from "./character-time";
+import { buildCharacterTimeContext, buildGroupTimeContext, getZonedWeekStartIso } from "./character-time";
 import { getPromptTimestampOptionsForTimeContext } from "./prompt-time";
 
 function stripGroupFinancialActionsForMetadataRepair(text: string): string {
@@ -342,8 +342,11 @@ async function buildGroupChatPromptMessages(
         if (!character) return null;
         const memberTimeContext = buildCharacterTimeContext(character.timeZone, now);
         memberTimeContexts[charId] = memberTimeContext;
-        const scheduleSummary = buildCalendarScheduleMarker("character", charId, getWeekStartIso(now));
-        const currentSchedule = getCurrentCalendarScheduleForPrompt("character", charId, now);
+        // 日程按该角色自己的时区解释（周起始与"当前进行中"都用角色本地时钟）
+        const memberScheduleTimeZone = character.timeZone;
+        const memberWeekStart = memberScheduleTimeZone ? getZonedWeekStartIso(now, memberScheduleTimeZone) : getWeekStartIso(now);
+        const scheduleSummary = buildCalendarScheduleMarker("character", charId, memberWeekStart, memberScheduleTimeZone);
+        const currentSchedule = getCurrentCalendarScheduleForPrompt("character", charId, now, memberScheduleTimeZone);
         const charSlot = resolveBinding(bindings, charId, "group_chat");
         const worldBooks = promptProfile?.enableWorldBooks === false
             ? []

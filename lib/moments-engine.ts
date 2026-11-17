@@ -46,6 +46,7 @@ import { prepareShortTermContext } from "./short-term-assembler";
 import { parseActionTags, dispatchActions } from "./action-parser";
 import { buildCalendarScheduleMarker } from "./calendar-storage";
 import { getWeekStartIso } from "./calendar-utils";
+import { getZonedWeekStartIso } from "./character-time";
 import { getCustomStickerNames, getCustomStickerExample } from "./custom-sticker-storage";
 import { previewMessagesForApi, sendLLMRequest } from "./chat-engine";
 import { bgSetInterval } from "./bg-timer";
@@ -258,8 +259,15 @@ async function resolveAssemblerInput(
     const isNPC = task === "npc" || task === "npc_reply";
     const { recentBlocks, wbActivationContext, unifiedRecentItems } = prepareShortTermContext(characterId, "moments");
 
-    // Calendar schedule (NPC doesn't get character's schedule)
-    const scheduleSummary = isNPC ? undefined : buildCalendarScheduleMarker("character", characterId, getWeekStartIso(new Date()));
+    // Calendar schedule (NPC doesn't get character's schedule)，按角色本地时区解释
+    const scheduleSummary = isNPC
+      ? undefined
+      : buildCalendarScheduleMarker(
+        "character",
+        characterId,
+        character.timeZone ? getZonedWeekStartIso(new Date(), character.timeZone) : getWeekStartIso(new Date()),
+        character.timeZone,
+      );
 
     const input: AssemblerInput = {
         character,

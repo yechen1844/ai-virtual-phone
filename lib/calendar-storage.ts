@@ -3,7 +3,6 @@ import {
   formatIsoDate,
   getOwnerStorageKey,
   getWeekDates,
-  getWeekStartIso,
   getWeekdayLabel,
   isCalendarColorKey,
   isCalendarTimeRangeAllowed,
@@ -13,6 +12,13 @@ import {
   sortScheduleItems,
   timeToMinutes,
 } from "./calendar-utils";
+import {
+  getWeekStartIsoFromDateText,
+  getZonedClockTime,
+  getZonedDateIso,
+  getZonedMinutesOfDay,
+  normalizeTimeZone,
+} from "./character-time";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 
 const STORAGE_KEY = "ai_phone_calendar_plans_v1";
@@ -248,10 +254,16 @@ export function getCurrentCalendarScheduleForPrompt(
   ownerType: CalendarOwnerType,
   ownerId: string,
   now = new Date(),
+  timeZone?: string | null,
 ): string {
-  const date = formatIsoDate(now);
-  const weekStart = getWeekStartIso(now);
-  const currentMinute = now.getHours() * 60 + now.getMinutes();
+  // 角色日程一律按角色本地时间解释：日期、当前分钟、周起始都取角色所在时区。
+  // 否则北京时间 20:00 会被当成角色本地 20:00，注入成"正在吃晚饭"（伦敦其实才中午）。
+  const ownerTimeZone = ownerType === "character" ? normalizeTimeZone(timeZone) : undefined;
+  const date = ownerTimeZone ? getZonedDateIso(now, ownerTimeZone) : formatIsoDate(now);
+  const weekStart = getWeekStartIsoFromDateText(date);
+  const currentMinute = ownerTimeZone
+    ? getZonedMinutesOfDay(now, ownerTimeZone)
+    : now.getHours() * 60 + now.getMinutes();
   const plan = loadCalendarWeekPlan(ownerType, ownerId, weekStart);
   if (!plan) return "无";
 
@@ -264,7 +276,9 @@ export function getCurrentCalendarScheduleForPrompt(
   });
 
   if (activeItems.length === 0) return "无";
-  return activeItems.map(formatCalendarScheduleItemForPrompt).join("；");
+  const summary = activeItems.map(formatCalendarScheduleItemForPrompt).join("；");
+  if (!ownerTimeZone) return summary;
+  return `${summary}（角色本地时间 ${getZonedClockTime(now, ownerTimeZone)}，${ownerTimeZone}）`;
 }
 
 /**
@@ -304,13 +318,17 @@ export function buildCalendarScheduleMarker(
   ownerType: CalendarOwnerType,
   ownerId: string,
   weekStart: string,
+  timeZone?: string | null,
 ): string {
   const ownerLabel = ownerType === "user" ? "用户" : "角色";
-  return [
-    `当前查看周起始日期：${weekStart}`,
-    `${ownerLabel}本周日程：`,
-    formatCalendarScheduleForPrompt(ownerType, ownerId, weekStart),
-  ].join("\n");
+  // 角色日程的时间都是角色本地时钟；不标时区时模型会拿系统时间直接对比
+  const ownerTimeZone = ownerType === "character" ? normalizeTimeZone(timeZone) : undefined;
+  const lines = [`当前查看周起始日期：${weekStart}`];
+  if (ownerTimeZone) {
+    lines.push(`以下日期与时间均为角色本地时间（${ownerTimeZone}），不要换算成其他时区。`);
+  }
+  lines.push(`${ownerLabel}本周日程：`, formatCalendarScheduleForPrompt(ownerType, ownerId, weekStart));
+  return lines.join("\n");
 }
 
 export function normalizeGeneratedScheduleItems(

@@ -19,6 +19,7 @@ import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
 import { prepareShortTermContext } from "./short-term-assembler";
 import { buildCalendarScheduleMarker } from "./calendar-storage";
 import { getWeekStartIso } from "./calendar-utils";
+import { getZonedWeekStartIso } from "./character-time";
 
 // ── Resolve configs (same pattern as story-engine) ──
 
@@ -77,7 +78,12 @@ async function buildDwellingMessages(
         userIdentity,
         appId: "dwelling",
         appTags,
-        scheduleSummary: buildCalendarScheduleMarker("character", characterId, getWeekStartIso(new Date())),
+        scheduleSummary: buildCalendarScheduleMarker(
+            "character",
+            characterId,
+            character.timeZone ? getZonedWeekStartIso(new Date(), character.timeZone) : getWeekStartIso(new Date()),
+            character.timeZone,
+        ),
         coreMemories: coreMemories ? formatCoreMemories(coreMemories) : "",
         longTermMemories: memories ? formatLongTermMemories(memories) : "",
         worldBookActivationContext: wbActivationContext,

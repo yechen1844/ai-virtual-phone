@@ -102,6 +102,42 @@ export function getZonedWeekday(date: Date, timeZone: string): string {
   }
 }
 
+/** 指定时区下的 YYYY-MM-DD */
+export function getZonedDateIso(date: Date, timeZone: string): string {
+  const parts = getDateParts(date, timeZone);
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
+/** 指定时区下，当天 00:00 起的分钟数 */
+export function getZonedMinutesOfDay(date: Date, timeZone: string): number {
+  const parts = getDateParts(date, timeZone);
+  return Number(parts.hour) * 60 + Number(parts.minute);
+}
+
+/** 指定时区下的 HH:MM */
+export function getZonedClockTime(date: Date, timeZone: string): string {
+  const parts = getDateParts(date, timeZone);
+  return `${parts.hour}:${parts.minute}`;
+}
+
+/** 以 dateIso 所在周的周一（纯日期运算，任何时区结果一致） */
+export function getWeekStartIsoFromDateText(dateIso: string): string {
+  const [year, month, day] = dateIso.split("-").map(Number);
+  if (!year || !month || !day) return dateIso;
+  const date = new Date(Date.UTC(year, month - 1, day));
+  const weekday = date.getUTCDay();
+  date.setUTCDate(date.getUTCDate() + (weekday === 0 ? -6 : 1 - weekday));
+  const y = date.getUTCFullYear();
+  const m = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(date.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+/** 指定时区下这一周的周一 */
+export function getZonedWeekStartIso(date: Date, timeZone: string): string {
+  return getWeekStartIsoFromDateText(getZonedDateIso(date, timeZone));
+}
+
 export function hasTimeZoneDifference(date: Date, characterTimeZone: string, systemTimeZone = getSystemTimeZone()): boolean {
   const systemParts = getDateParts(date, systemTimeZone);
   const characterParts = getDateParts(date, characterTimeZone);

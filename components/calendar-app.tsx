@@ -30,6 +30,7 @@ import {
   pickScheduleColorKey,
   sanitizeScheduleEmoji,
 } from "@/lib/calendar-utils";
+import { getZonedDateIso, normalizeTimeZone } from "@/lib/character-time";
 import {
   buildMenstrualDayMap,
   cancelFinishCurrentPeriod,
@@ -54,6 +55,8 @@ type OwnerOption = {
   ownerId: string;
   name: string;
   avatar?: string | null;
+  /** 角色时区：角色日程的"今天/本周"按角色本地时钟定位 */
+  timeZone?: string;
 };
 
 const CALENDAR_THEMES: Array<{ id: (typeof CALENDAR_THEME_IDS)[number]; name: string }> = [
@@ -82,6 +85,7 @@ function buildOwnerOptions(): OwnerOption[] {
       ownerId: char.id,
       name: char.name,
       avatar: char.avatar,
+      timeZone: char.timeZone,
     });
   }
   return options;
@@ -131,11 +135,11 @@ export function PhoneCalendarApp({
   onClose: () => void;
   onNotice?: (text: string) => void;
 }) {
-  const todayIso = formatIsoDate(new Date());
+  const systemTodayIso = formatIsoDate(new Date());
   const [owners, setOwners] = useState<OwnerOption[]>(() => buildOwnerOptions());
   const [selectedKey, setSelectedKey] = useState<string>(() => owners[0]?.key ?? "user:me");
   const [view, setView] = useState<"month" | "detail">("month");
-  const [selectedDate, setSelectedDate] = useState<string>(todayIso);
+  const [selectedDate, setSelectedDate] = useState<string>(systemTodayIso);
   const [detailKey, setDetailKey] = useState(0);
   const [ownerPlans, setOwnerPlans] = useState<CalendarWeekPlan[]>([]);
   const [config, setConfig] = useState(() => loadCalendarConfig());
@@ -197,6 +201,11 @@ export function PhoneCalendarApp({
     () => owners.find(owner => owner.key === selectedKey) ?? owners[0] ?? null,
     [owners, selectedKey],
   );
+  // 角色日程的"今天"按角色本地时区算；用户自己的日程仍按系统时区
+  const todayIso = useMemo(() => {
+    const ownerTimeZone = selectedOwner?.ownerType === "character" ? normalizeTimeZone(selectedOwner.timeZone) : undefined;
+    return ownerTimeZone ? getZonedDateIso(new Date(), ownerTimeZone) : systemTodayIso;
+  }, [selectedOwner, systemTodayIso]);
   const weekStart = useMemo(() => getWeekStartIso(parseIsoDate(selectedDate)), [selectedDate]);
 
   const itemsByDate = useMemo(() => {
@@ -505,7 +514,9 @@ export function PhoneCalendarApp({
           onClick={() => {
             setFabMenuOpen(false);
             setSelectedKey(owner.key);
-            setSelectedDate(todayIso);
+            // 切到角色时定位到角色本地的"今天"，避免跨时区时周次错位
+            const ownerTimeZone = owner.ownerType === "character" ? normalizeTimeZone(owner.timeZone) : undefined;
+            setSelectedDate(ownerTimeZone ? getZonedDateIso(new Date(), ownerTimeZone) : formatIsoDate(new Date()));
           }}
         >
           <Avatar src={owner.avatar || undefined} name={owner.name} size="md" />

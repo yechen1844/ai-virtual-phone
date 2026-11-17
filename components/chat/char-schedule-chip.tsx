@@ -10,17 +10,22 @@ import { createPortal } from "react-dom";
 import type { CalendarScheduleItem } from "@/lib/calendar-types";
 import { useCharTodaySchedule } from "./use-char-today-schedule";
 import { formatIsoDate, getWeekdayLabel, parseIsoDate } from "@/lib/calendar-utils";
+import { getZonedDateIso, normalizeTimeZone } from "@/lib/character-time";
 
 type ChipProps = {
     contactId: string;
     /** 角色名，用于弹层标题 */
     charName: string;
+    /** 角色时区：顶栏的"今天/现在"按角色本地时钟判断 */
+    timeZone?: string | null;
 };
 
-export function CharScheduleChip({ contactId, charName }: ChipProps) {
-    const { items, current, next } = useCharTodaySchedule(contactId);
+export function CharScheduleChip({ contactId, charName, timeZone }: ChipProps) {
+    const { items, current, next } = useCharTodaySchedule(contactId, timeZone);
     const [open, setOpen] = useState(false);
     const shown = current ?? next;
+    const ownerTimeZone = normalizeTimeZone(timeZone);
+    const todayIso = ownerTimeZone ? getZonedDateIso(new Date(), ownerTimeZone) : formatIsoDate(new Date());
 
     // 今日没有任何日程 → 不占用顶栏空间
     if (!shown || items.length === 0) return null;
@@ -55,6 +60,7 @@ export function CharScheduleChip({ contactId, charName }: ChipProps) {
                     charName={charName}
                     items={items}
                     currentId={current?.id}
+                    todayIso={todayIso}
                     onClose={() => setOpen(false)}
                 />,
                 document.body,
@@ -67,10 +73,12 @@ type SheetProps = {
     charName: string;
     items: CalendarScheduleItem[];
     currentId?: string;
+    /** 角色本地的"今天" */
+    todayIso: string;
     onClose: () => void;
 };
 
-function CharScheduleSheet({ charName, items, currentId, onClose }: SheetProps) {
+function CharScheduleSheet({ charName, items, currentId, todayIso, onClose }: SheetProps) {
     useEffect(() => {
         const onKey = (e: KeyboardEvent) => {
             if (e.key === "Escape") onClose();
@@ -79,9 +87,8 @@ function CharScheduleSheet({ charName, items, currentId, onClose }: SheetProps) 
         return () => window.removeEventListener("keydown", onKey);
     }, [onClose]);
 
-    const today = formatIsoDate(new Date());
-    const date = parseIsoDate(today);
-    const headerLabel = `${date.getMonth() + 1}月${date.getDate()}日 · ${getWeekdayLabel(today)}`;
+    const date = parseIsoDate(todayIso);
+    const headerLabel = `${date.getMonth() + 1}月${date.getDate()}日 · ${getWeekdayLabel(todayIso)}`;
 
     return (
         <div className="char-schedule-overlay" onClick={onClose}>

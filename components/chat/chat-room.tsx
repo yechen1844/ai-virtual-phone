@@ -5762,6 +5762,7 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                             <CharScheduleChip
                                 contactId={session.contactId}
                                 charName={session.alias || character?.name || "对方"}
+                                timeZone={character?.timeZone}
                             />
                         )}
                     </div>

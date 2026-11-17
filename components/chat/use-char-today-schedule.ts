@@ -8,12 +8,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { CalendarScheduleItem } from "@/lib/calendar-types";
 import { loadCalendarWeekPlan } from "@/lib/calendar-storage";
-import {
-    formatIsoDate,
-    getWeekStartIso,
-    sortScheduleItems,
-    timeToMinutes,
-} from "@/lib/calendar-utils";
+import { formatIsoDate, sortScheduleItems, timeToMinutes } from "@/lib/calendar-utils";
+import { getWeekStartIsoFromDateText, getZonedDateIso, getZonedMinutesOfDay, normalizeTimeZone } from "@/lib/character-time";
 
 export type CharScheduleSnapshot = {
     /** 今日全部日程（按开始时间正序） */
@@ -25,8 +21,7 @@ export type CharScheduleSnapshot = {
     refresh: () => void;
 };
 
-function pickActiveItems(items: CalendarScheduleItem[], now: Date) {
-    const minute = now.getHours() * 60 + now.getMinutes();
+function pickActiveItems(items: CalendarScheduleItem[], minute: number) {
     let current: CalendarScheduleItem | undefined;
     let next: CalendarScheduleItem | undefined;
     for (const item of items) {
@@ -42,7 +37,7 @@ function pickActiveItems(items: CalendarScheduleItem[], now: Date) {
     return { current, next };
 }
 
-export function useCharTodaySchedule(contactId: string): CharScheduleSnapshot {
+export function useCharTodaySchedule(contactId: string, timeZone?: string | null): CharScheduleSnapshot {
     const [items, setItems] = useState<CalendarScheduleItem[]>([]);
     const nowRef = useRef(new Date());
 
@@ -53,11 +48,13 @@ export function useCharTodaySchedule(contactId: string): CharScheduleSnapshot {
         }
         const now = new Date();
         nowRef.current = now;
-        const today = formatIsoDate(now);
-        const plan = loadCalendarWeekPlan("character", contactId, getWeekStartIso(now));
+        // 角色的"今天"按角色时区算：伦敦还在周日晚上时，北京已经是周一
+        const ownerTimeZone = normalizeTimeZone(timeZone);
+        const today = ownerTimeZone ? getZonedDateIso(now, ownerTimeZone) : formatIsoDate(now);
+        const plan = loadCalendarWeekPlan("character", contactId, getWeekStartIsoFromDateText(today));
         const todays = sortScheduleItems((plan?.items ?? []).filter(item => item.date === today));
         setItems(todays);
-    }, [contactId]);
+    }, [contactId, timeZone]);
 
     useEffect(() => {
         refresh();
@@ -65,6 +62,10 @@ export function useCharTodaySchedule(contactId: string): CharScheduleSnapshot {
         return () => window.clearInterval(timer);
     }, [refresh]);
 
-    const { current, next } = pickActiveItems(items, nowRef.current);
+    const currentMinute = (() => {
+        const ownerTimeZone = normalizeTimeZone(timeZone);
+        return ownerTimeZone ? getZonedMinutesOfDay(nowRef.current, ownerTimeZone) : nowRef.current.getHours() * 60 + nowRef.current.getMinutes();
+    })();
+    const { current, next } = pickActiveItems(items, currentMinute);
     return { items, current, next, refresh };
 }

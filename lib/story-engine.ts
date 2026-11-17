@@ -17,6 +17,7 @@ import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
 import { prepareShortTermContext } from "./short-term-assembler";
 import { buildCalendarScheduleMarker, getCurrentCalendarScheduleForPrompt } from "./calendar-storage";
 import { getWeekStartIso } from "./calendar-utils";
+import { getZonedWeekStartIso } from "./character-time";
 import { parseStoryResponse } from "./story-parser";
 import { STORY_PARSER_VERSION } from "./story-parser";
 import { loadStoryMessages, replaceStoryMessages, type StoryMessage } from "./story-storage";
@@ -257,6 +258,7 @@ async function buildStoryPromptMessages(
   ]);
 
   const now = new Date();
+  const scheduleWeekStart = character.timeZone ? getZonedWeekStartIso(now, character.timeZone) : getWeekStartIso(now);
 
   return assemblePromptPayload({
     character,
@@ -266,8 +268,8 @@ async function buildStoryPromptMessages(
     regexes,
     userIdentity,
     appId: "story",
-    scheduleSummary: buildCalendarScheduleMarker("character", characterId, getWeekStartIso(now)),
-    currentSchedule: getCurrentCalendarScheduleForPrompt("character", characterId, now),
+    scheduleSummary: buildCalendarScheduleMarker("character", characterId, scheduleWeekStart, character.timeZone),
+    currentSchedule: getCurrentCalendarScheduleForPrompt("character", characterId, now, character.timeZone),
     coreMemories: coreMemories ? formatCoreMemories(coreMemories) : "",
     longTermMemories: memories ? formatLongTermMemories(memories) : "",
     worldBookActivationContext: wbActivationContext,

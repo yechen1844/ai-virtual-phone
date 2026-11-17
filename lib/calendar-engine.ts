@@ -36,6 +36,7 @@ type CalendarAssemblerResolved = {
   regexes: RegexConfig[];
   llmMessages: LLMMessage[];
   ownerName: string;
+  ownerTimeZone?: string;
 };
 
 function buildSyntheticUserCharacter(identity: UserIdentity | null): Character {
@@ -59,13 +60,20 @@ function buildSyntheticUserCharacter(identity: UserIdentity | null): Character {
   };
 }
 
-function buildCalendarTriggerInstruction(ownerName: string, weekDates: string[]): string {
-  return [
+function buildCalendarTriggerInstruction(ownerName: string, weekDates: string[], timeZone?: string): string {
+  const lines = [
     `请为${ownerName}生成 ${weekDates[0]} 到 ${weekDates[6]} 这一周的日程安排。`,
     "请参考已有日程，生成这一周的完整日程安排。",
+  ];
+  // 角色日程按角色本地时区填写：否则模型会拿系统时钟编排，导致"他十二点在吃早饭"这种错位
+  if (timeZone) {
+    lines.push(`日期与开始/结束时间一律按角色本地时区（${timeZone}）填写，不要换算成系统时区；作息按角色本地时钟安排。`);
+  }
+  lines.push(
     "每行一条，格式：YYYY-MM-DD|周几|开始时间|结束时间|地点|emoji|事项。emoji 段填一个最贴合该事项的表情符号。",
     "作息时间不受限制（早起、夜跑、通宵都可以安排），但每一天最多 5 条日程，宁缺毋滥。",
-  ].join("\n");
+  );
+  return lines.join("\n");
 }
 
 function stripCodeFences(text: string): string {
@@ -199,7 +207,7 @@ async function resolveCalendarAssemblerInput(
     longTermMemories = formatLongTermMemories(longResults);
   }
 
-  const scheduleSummary = buildCalendarScheduleMarker(ownerType, ownerId, weekStart);
+  const scheduleSummary = buildCalendarScheduleMarker(ownerType, ownerId, weekStart, character.timeZone);
   const llmMessages = assemblePromptPayload({
     character,
     history: [],
@@ -224,6 +232,7 @@ async function resolveCalendarAssemblerInput(
     regexes,
     llmMessages,
     ownerName: character.name,
+    ownerTimeZone: ownerType === "character" ? character.timeZone : undefined,
   };
 }
 
@@ -242,7 +251,7 @@ export async function generateWeeklyCalendarSchedule(
   try {
     const resolved = await resolveCalendarAssemblerInput(ownerType, ownerId, weekStart);
     const weekDates = getWeekDates(weekStart);
-    const triggerInstruction = buildCalendarTriggerInstruction(resolved.ownerName, weekDates);
+    const triggerInstruction = buildCalendarTriggerInstruction(resolved.ownerName, weekDates, resolved.ownerTimeZone);
 
     const messages: LLMMessage[] = [
       ...resolved.llmMessages,
@@ -287,7 +296,7 @@ export async function previewCalendarPromptPayload(
   }
   const resolved = await resolveCalendarAssemblerInput(ownerType, ownerId, weekStart);
   const weekDates = getWeekDates(weekStart);
-  const triggerInstruction = buildCalendarTriggerInstruction(resolved.ownerName, weekDates);
+  const triggerInstruction = buildCalendarTriggerInstruction(resolved.ownerName, weekDates, resolved.ownerTimeZone);
 
   const messages: LLMMessage[] = [
     ...resolved.llmMessages,

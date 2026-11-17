@@ -65,6 +65,7 @@ import {
 } from "./character-world-storage";
 import { buildCalendarScheduleMarker } from "./calendar-storage";
 import { getWeekStartIso } from "./calendar-utils";
+import { getZonedWeekStartIso } from "./character-time";
 import {
   loadApiConfigs,
   loadBindingConfig,
@@ -145,7 +146,12 @@ async function buildCheckPhoneManifestMessages(
     userIdentity,
     appId: "checkphone",
     appTags: getCheckPhonePromptTags("manifest"),
-    scheduleSummary: buildCalendarScheduleMarker("character", characterId, getWeekStartIso(new Date())),
+    scheduleSummary: buildCalendarScheduleMarker(
+      "character",
+      characterId,
+      character.timeZone ? getZonedWeekStartIso(new Date(), character.timeZone) : getWeekStartIso(new Date()),
+      character.timeZone,
+    ),
     coreMemories: coreMemories ? formatCoreMemories(coreMemories) : "",
     longTermMemories: memories ? formatLongTermMemories(memories) : "",
     worldBookActivationContext: wbActivationContext,
@@ -1203,7 +1209,12 @@ async function buildCheckPhoneAppMessages(
     userIdentity,
     appId: "checkphone",
     appTags: getCheckPhonePromptTags(appId),
-    scheduleSummary: buildCalendarScheduleMarker("character", characterId, getWeekStartIso(new Date())),
+    scheduleSummary: buildCalendarScheduleMarker(
+      "character",
+      characterId,
+      character.timeZone ? getZonedWeekStartIso(new Date(), character.timeZone) : getWeekStartIso(new Date()),
+      character.timeZone,
+    ),
     coreMemories: coreMemories ? formatCoreMemories(coreMemories) : "",
     longTermMemories: memories ? formatLongTermMemories(memories) : "",
     worldBookActivationContext: wbActivationContext,

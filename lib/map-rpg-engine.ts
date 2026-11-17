@@ -15,6 +15,7 @@ import { loadMemoryConfig } from "./memory-storage";
 import { prepareShortTermContext } from "./short-term-assembler";
 import { buildCalendarScheduleMarker } from "./calendar-storage";
 import { getWeekStartIso } from "./calendar-utils";
+import { getZonedWeekStartIso } from "./character-time";
 import { estimateTokens } from "./token-counter";
 import { loadAdventureInteractionConfig, loadDMTokenConfig } from "./map-storage";
 import { DEFAULT_ADVENTURE_BILINGUAL_PROMPT, resolveBilingualPrompt } from "./bilingual-prompt-defaults";
@@ -1073,7 +1074,12 @@ async function buildCompanionDeclarePromptPayload(
   ]);
   const longTermMemories = memResults ? formatLongTermMemories(memResults) : "";
   const coreMemories = coreResults ? formatCoreMemories(coreResults) : "";
-  const scheduleSummary = buildCalendarScheduleMarker("character", characterId, getWeekStartIso(new Date()));
+  const scheduleSummary = buildCalendarScheduleMarker(
+    "character",
+    characterId,
+    character.timeZone ? getZonedWeekStartIso(new Date(), character.timeZone) : getWeekStartIso(new Date()),
+    character.timeZone,
+  );
 
   const llmMessages = assemblePromptPayload({
     character, history: truncatedHistory, preset, worldBooks, regexes, userIdentity, appId: "adventure",
