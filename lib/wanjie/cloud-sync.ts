@@ -106,10 +106,11 @@ export async function uploadFloatMessages(
         }
     })();
 
-    // 只排除「剧情(story)」；VN / 地图 / 游戏 / 日记 / 朋友圈 / 小红书 /
+    // 只排除「剧情(story)」与「外来同步记录」；VN / 地图 / 游戏 / 日记 / 朋友圈 / 小红书 /
     // 查手机 / 星露谷 / 采访 / 共创 / 自定义 App 一律保留。
     const toUpload = items.filter((item) => {
         if (item.sourceApp === "story") return false;
+        if (item.id.startsWith("chat:wanjie:") || item.id.startsWith("tl:wanjie:")) return false;
         const ts = new Date(item.createdAt).getTime();
         if (lastUploadTs > 0 && ts <= lastUploadTs) return false;
         return true;
@@ -253,6 +254,7 @@ export async function pullCloudMessages(
         limit?: number;
         serverUrl?: string;
         targetSource?: string;
+        targetCharName?: string;
         onProgress?: (count: number) => void;
     }
 ): Promise<{ messages: CanalMessage[]; latestTimestamp: number; count: number }> {
@@ -295,8 +297,14 @@ export async function pullCloudMessages(
         const batch: CanalMessage[] = data.messages || [];
         if (batch.length === 0) break;
 
-        // 严格安全守卫：剔除任何早于 2026-10-03 的脏数据
-        const validBatch = batch.filter((m) => m.timestamp >= OCT3_2026_TS);
+        // 严格安全守卫：剔除任何早于 2026-10-03 的脏数据，并过滤其它测试角色
+        const targetName = options?.targetCharName?.trim().toLowerCase();
+        const validBatch = batch.filter((m) => {
+            if (m.timestamp < OCT3_2026_TS) return false;
+            if (m.char_id === "test") return false;
+            if (targetName && m.char_name && m.char_name.trim().toLowerCase() !== targetName) return false;
+            return true;
+        });
         allMessages.push(...validBatch);
 
         const newLatest = data.latest_timestamp || batch[batch.length - 1].timestamp || currentSince;

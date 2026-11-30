@@ -119,6 +119,7 @@ export async function exportShortTerm(
         const msgs = loadChatMessages(session.id);
         for (const m of msgs) {
             if (m.isRetracted) continue;
+            if (m.id.startsWith("wanjie:")) continue; // 严防回流：外来同步记录绝不再次导出
             if (m.role !== "user" && m.role !== "assistant") continue;
             let content = (m.content ?? "").trim();
             let kind: "text" | "card" = "text";

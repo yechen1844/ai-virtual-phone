@@ -1021,11 +1021,11 @@ function DailyTab({ characterId, characterName, notify, refresh }: {
                       </div>
                     </>
                   ) : (
-                      <>
-                        <Translatable text={d.content} textClass="cm-daily-content" />
-                        <SourceMaterialsView materials={d.sourceMaterials} />
-                        <div className="cm-card-actions">
-                          <span className="cm-meta-text">情绪 {d.emotionVector.valence.toFixed(2)} / {d.emotionVector.arousal.toFixed(2)}</span>
+                    <>
+                      <Translatable text={d.content} textClass="cm-daily-content" />
+                      <SourceMaterialsView materials={d.sourceMaterials} />
+                      <div className="cm-card-actions">
+                        <span className="cm-meta-text">情绪 {d.emotionVector.valence.toFixed(2)} / {d.emotionVector.arousal.toFixed(2)}</span>
                         <span className="cm-spacer" />
                         <button type="button" className="ui-btn ui-btn-outline ts-12" onClick={() => void handleRegenerate(d)} disabled={busy}>
                           <RefreshCw size={14} /> 重新总结
@@ -2340,7 +2340,11 @@ function MigrationTab({ characterId, characterName, notify }: {
       const sinceTs = filterPullPreOct3 && pullSinceDate
         ? Math.max(new Date(`${pullSinceDate}T00:00:00`).getTime(), OCT3_2026_TS)
         : undefined;
-      const res = await pullCloudMessages(characterId, { serverUrl: canalServerUrl, since: sinceTs });
+      const res = await pullCloudMessages(characterId, {
+        serverUrl: canalServerUrl,
+        since: sinceTs,
+        targetCharName: characterName,
+      });
       if (res.count === 0) {
         notify({ kind: "ok", text: "云端暂无可同步的 SullyOS 新记录" });
       } else {
