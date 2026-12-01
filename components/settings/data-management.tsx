@@ -43,6 +43,13 @@ import { getRuntimePwaDisplayMode } from "@/lib/pwa-display-mode";
 import { listCloudBackups, loadCloudBackupState, restoreFromCloudManifest, runCloudBackup, type CloudBackupListItem, type CloudBackupState } from "@/lib/cloud-backup/engine";
 import { CloudDownload } from "lucide-react";
 import {
+  getNativeVaultSummary,
+  isNativeVaultAvailable,
+  restoreFromNativeVault,
+  runNativeVaultBackup,
+  type NativeVaultSummary,
+} from "@/lib/native-vault/engine";
+import {
   clearModules,
   createBackupBlob,
   downloadBackupBlob,
@@ -94,7 +101,8 @@ type ConfirmRequest =
   | { type: "import"; moduleIds: DataModuleId[]; labels: string; overwrite: boolean }
   | { type: "clear"; moduleIds: DataModuleId[]; labels: string }
   | { type: "media-maintenance" }
-  | { type: "orphan-theme" };
+  | { type: "orphan-theme" }
+  | { type: "vault-restore" };
 
 type DataManagementProps = {
   onNotice?: (message: string) => void;
@@ -313,6 +321,10 @@ export function DataManagement({ onNotice }: DataManagementProps) {
   const [cloudBackingUp, setCloudBackingUp] = useState(false);
   const [cloudProgress, setCloudProgress] = useState<{ percent: number; detail: string } | null>(null);
   const [cloudState, setCloudState] = useState<CloudBackupState>({});
+  const [vaultAvailable, setVaultAvailable] = useState(false);
+  const [vaultSummary, setVaultSummary] = useState<NativeVaultSummary>({ available: false });
+  const [vaultBusy, setVaultBusy] = useState(false);
+  const [vaultProgress, setVaultProgress] = useState<{ percent: number; detail: string } | null>(null);
   const [showRestore, setShowRestore] = useState(false);
   const [restoreLoading, setRestoreLoading] = useState(false);
   const [restoreList, setRestoreList] = useState<CloudBackupListItem[]>([]);
@@ -334,6 +346,11 @@ export function DataManagement({ onNotice }: DataManagementProps) {
   useEffect(() => {
     setCloudConfig(loadCloudBackupConfig());
     setCloudState(loadCloudBackupState());
+    const available = isNativeVaultAvailable();
+    setVaultAvailable(available);
+    if (available) {
+      setVaultSummary(getNativeVaultSummary());
+    }
   }, []);
 
   useEffect(() => {
@@ -651,6 +668,44 @@ export function DataManagement({ onNotice }: DataManagementProps) {
     return `已删除 ${result.deletedAssets} 个未引用主题素材，预计释放 ${formatBytes(result.freedBytes)}。`;
   });
 
+  const runVaultBackupNow = async () => {
+    if (vaultBusy || busy) return;
+    setVaultBusy(true);
+    try {
+      const result = await runNativeVaultBackup({ force: true, onProgress: setVaultProgress });
+      setVaultSummary(getNativeVaultSummary());
+      if (result.status === "anomaly") {
+        onNotice?.(result.error || "检测到关键数据异常减少，已保护既有保险箱不被覆盖。");
+      } else if (result.status === "skipped") {
+        onNotice?.("本地保险箱已是最新，无需重复写入。");
+      } else {
+        onNotice?.(`已存入手机安全保险箱：${result.totalRecords} 项，${formatBytes(result.totalBytes)}。`);
+      }
+    } catch (error) {
+      onNotice?.(error instanceof Error ? error.message : "保险箱备份失败。");
+    } finally {
+      setVaultBusy(false);
+      setVaultProgress(null);
+    }
+  };
+
+  const confirmVaultRestore = () => runAction("恢复中", async () => {
+    try {
+      const result = await restoreFromNativeVault(setVaultProgress);
+      const restoredCount = result.added + result.overwritten;
+      if (restoredCount === 0 && result.errors.length > 0) {
+        throw new Error(`保险箱恢复失败：${result.errors[0]}`);
+      }
+      const errorNote = result.errors.length > 0 ? `，${result.errors.length} 项出错` : "";
+      setRestartNotice({
+        title: result.errors.length > 0 ? "保险箱恢复部分完成，请彻底重启应用" : "保险箱恢复完成，请彻底重启应用",
+        summary: `已从手机本地保险箱恢复：新增 ${result.added}，覆盖 ${result.overwritten}，跳过 ${result.skipped}${errorNote}。`,
+      });
+    } finally {
+      setVaultProgress(null);
+    }
+  });
+
   const handleConfirmRequest = () => {
     if (!confirmRequest) return;
     const request = confirmRequest;
@@ -669,6 +724,10 @@ export function DataManagement({ onNotice }: DataManagementProps) {
     }
     if (request.type === "orphan-theme") {
       void executeOrphanThemeCleanup();
+      return;
+    }
+    if (request.type === "vault-restore") {
+      void confirmVaultRestore();
       return;
     }
     void executeClearSelected(request.moduleIds);
@@ -708,6 +767,48 @@ export function DataManagement({ onNotice }: DataManagementProps) {
               <Toggle checked={Boolean(persisted)} onChange={handlePersistToggle} disabled={!persistSupported || Boolean(busy && !persisted)} />
             </span>
           </div>
+
+          {vaultAvailable && (
+            <div className="data-cloud-form" style={{ borderTop: "1px solid var(--c-border-subtle, rgba(0,0,0,0.06))" }}>
+              <div className="menu-label-group" style={{ marginBottom: 8 }}>
+                <span className="menu-label">手机本地保险箱（全量防丢底稿）</span>
+                <span className="menu-desc">
+                  与云端备份完全一致的全部 11 个模块 + 所有图片音频，单独存放在安卓壳私有目录里，不受系统网页缓存被清的影响。
+                </span>
+              </div>
+              <div className="data-cloud-status" style={{ marginBottom: 8 }}>
+                {vaultSummary.available
+                  ? `上次存档：${formatTime(vaultSummary.createdAt)} · ${vaultSummary.totalRecords ?? 0} 项 · 原始 ${formatBytes(vaultSummary.totalBytes ?? 0)}${vaultSummary.vaultDiskBytes ? `（保险箱占 ${formatBytes(vaultSummary.vaultDiskBytes)}）` : ""}`
+                  : "暂未写入本地保险箱（应用后台定时也会自动增量保存）"}
+              </div>
+              <div className="data-cloud-actions">
+                <button
+                  type="button"
+                  className={`ui-btn ui-btn-primary ${vaultBusy ? "is-busy" : ""}`}
+                  onClick={() => void runVaultBackupNow()}
+                  disabled={vaultBusy || Boolean(busy)}
+                >
+                  {vaultBusy ? <><Loader2 size={16} className="animate-spin" /> 存入中…</> : <><ShieldCheck size={16} /> 立即存入保险箱</>}
+                </button>
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-outline"
+                  onClick={() => setConfirmRequest({ type: "vault-restore" })}
+                  disabled={vaultBusy || Boolean(busy) || !vaultSummary.available}
+                >
+                  <RotateCcw size={16} /> 从保险箱恢复
+                </button>
+              </div>
+              {(vaultBusy || busy === "恢复中") && vaultProgress && (
+                <div className="data-cloud-progress" role="status" style={{ marginTop: 8 }}>
+                  <div className="data-cloud-progress-track">
+                    <div className="data-cloud-progress-fill" style={{ width: `${Math.min(100, Math.round(vaultProgress.percent))}%` }} />
+                  </div>
+                  <span className="data-cloud-progress-text">{vaultProgress.detail} · {Math.round(vaultProgress.percent)}%</span>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
@@ -1207,7 +1308,9 @@ export function DataManagement({ onNotice }: DataManagementProps) {
                   ? "确认立即清理媒体？"
                   : confirmRequest.type === "orphan-theme"
                     ? "确认清理未引用主题素材？"
-                    : "确认清理模块？"
+                    : confirmRequest.type === "vault-restore"
+                      ? "确认从本地保险箱恢复？"
+                      : "确认清理模块？"
           }
           message={
             confirmRequest.type === "export"
@@ -1220,9 +1323,11 @@ export function DataManagement({ onNotice }: DataManagementProps) {
                   ? "将按规则压缩/清理过期动态媒体：4 天以上压缩图片，7 天以上清理聊天图片、朋友圈/小红书真实图和本地音乐，并清理确定无引用的旧主题素材。壁纸、图标、dock、字体等仍在引用的常驻资源不会删除。是否继续？"
                   : confirmRequest.type === "orphan-theme"
                     ? "将扫描当前仍被引用的主题素材，只删除确定无引用的旧图片、旧字体、旧 dock、旧图标皮肤等素材。是否继续？"
-                    : `清理 ${confirmRequest.labels} 会删除对应数据。建议先备份。是否继续？`
+                    : confirmRequest.type === "vault-restore"
+                      ? "将把手机安全保险箱里保存的最近一次全量备份写回本机（覆盖同 ID 数据，包含全部角色、聊天、壁纸、表情包和设置）。是否继续？"
+                      : `清理 ${confirmRequest.labels} 会删除对应数据。建议先备份。是否继续？`
           }
-          icon={confirmRequest.type === "export" ? Download : confirmRequest.type === "import" ? Upload : confirmRequest.type === "media-maintenance" ? Archive : AlertTriangle}
+          icon={confirmRequest.type === "export" ? Download : confirmRequest.type === "import" ? Upload : confirmRequest.type === "media-maintenance" ? Archive : confirmRequest.type === "vault-restore" ? ShieldCheck : AlertTriangle}
           variant={confirmRequest.type === "clear" || confirmRequest.type === "media-maintenance" || confirmRequest.type === "orphan-theme" || (confirmRequest.type === "import" && confirmRequest.overwrite) ? "danger" : "action"}
           confirmLabel={
             confirmRequest.type === "export"
@@ -1231,7 +1336,9 @@ export function DataManagement({ onNotice }: DataManagementProps) {
                 ? confirmRequest.overwrite ? "确认覆盖" : "确认导入"
                 : confirmRequest.type === "media-maintenance"
                   ? "立即执行"
-                  : "确认清理"
+                  : confirmRequest.type === "vault-restore"
+                    ? "确认恢复"
+                    : "确认清理"
           }
           onConfirm={handleConfirmRequest}
           onCancel={() => setConfirmRequest(null)}

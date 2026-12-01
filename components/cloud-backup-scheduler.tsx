@@ -4,6 +4,7 @@ import { useEffect } from "react";
 
 import { isCloudBackupConfigured, loadCloudBackupConfig } from "@/lib/cloud-backup/config";
 import { loadCloudBackupState, runCloudBackup } from "@/lib/cloud-backup/engine";
+import { isVaultRecoveryPending } from "@/lib/native-vault/engine";
 
 // Module-level guard so overlapping timers/mounts never run two backups at once.
 let backupRunning = false;
@@ -28,7 +29,7 @@ export function CloudBackupScheduler() {
     };
 
     const tick = () => {
-      if (cancelled || backupRunning) return;
+      if (cancelled || backupRunning || isVaultRecoveryPending()) return;
       const config = loadCloudBackupConfig();
       if (!config.enabled || !isCloudBackupConfigured(config)) return;
 

@@ -60,7 +60,7 @@ function isSourceBackup(value: unknown): value is SourceBackup {
   ));
 }
 
-function isModulePayload(value: unknown): value is ModulePayload {
+export function isModulePayload(value: unknown): value is ModulePayload {
   if (!value || typeof value !== "object") return false;
   const payload = value as Partial<ModulePayload>;
   return typeof payload.moduleId === "string"
@@ -161,10 +161,10 @@ export type BackupOptions = {
 };
 
 /** 云服务连接信息的附加数据源：挂在「设置与规则」模块下，导入时按普通键值写回 */
-const CLOUD_CREDENTIAL_SOURCE: DataSource = { type: "kv", label: "云服务连接信息", keys: CLOUD_CREDENTIAL_KV_KEYS };
-const CLOUD_CREDENTIAL_MODULE: DataModuleId = "settings";
+export const CLOUD_CREDENTIAL_SOURCE: DataSource = { type: "kv", label: "云服务连接信息", keys: CLOUD_CREDENTIAL_KV_KEYS };
+export const CLOUD_CREDENTIAL_MODULE: DataModuleId = "settings";
 /** 文件名里的序号远离正常数据源的下标，导入时与它们互不冲突 */
-const CLOUD_CREDENTIAL_SOURCE_INDEX = 900;
+export const CLOUD_CREDENTIAL_SOURCE_INDEX = 900;
 
 // Modules whose media is kept even in "exclude media" mode (avatars are identity).
 const MEDIA_KEEP_MODULE_IDS = new Set<DataModuleId>(["characters"]);
@@ -212,7 +212,7 @@ function stripMediaFromSource(payload: SourceBackup): SourceBackup {
 }
 
 
-function countSourceRecords(sourcePayload: SourceBackup): number {
+export function countSourceRecords(sourcePayload: SourceBackup): number {
   if (sourcePayload.type === "indexeddb") {
     return sourcePayload.stores.reduce((sum, store) => sum + store.records.length, 0);
   }

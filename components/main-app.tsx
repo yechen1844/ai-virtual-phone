@@ -5,13 +5,22 @@ import { ArrowRight } from "lucide-react";
 
 import { AccountGate } from "@/components/auth/account-gate";
 import { CloudBackupScheduler } from "@/components/cloud-backup-scheduler";
+import { NativeVaultScheduler } from "@/components/native-vault-scheduler";
 import { RealityBridgeScheduler } from "@/components/reality-bridge-scheduler";
 import { MediaMaintenanceScheduler } from "@/components/media-maintenance-scheduler";
 import { DesktopShell } from "./desktop-shell";
 import { OfflinePushRevampAnnouncement } from "./offline-push-revamp-announcement";
 import { SplashAnimation } from "./splash-animation";
 import { MusicProvider } from "@/lib/music-context";
-import { hydrateKvDb, isKvHydrated } from "@/lib/kv-db";
+import { hydrateKvDb, isKvHydrated, kvGet } from "@/lib/kv-db";
+import {
+  getNativeVaultSummary,
+  hasLocalCoreUserData,
+  isNativeVaultAvailable,
+  restoreFromNativeVault,
+  setVaultRecoveryPending,
+  type NativeVaultSummary,
+} from "@/lib/native-vault/engine";
 import { installWanjieBridge } from "@/lib/wanjie/bridge";
 import { installWanjieChatExporter } from "@/lib/wanjie/export-chat";
 import { getThemeAssetMap, readThemeProfile } from "@/lib/theme-storage";
@@ -234,6 +243,11 @@ export function MainApp() {
   const [splashDismissed, setSplashDismissed] = useState(false);
   const [kvHydrateFailed, setKvHydrateFailed] = useState(false);
   const [initAttempt, setInitAttempt] = useState(0);
+  const [vaultRecoverySummary, setVaultRecoverySummary] = useState<NativeVaultSummary | null>(null);
+  const [vaultRecoveryDismissed, setVaultRecoveryDismissed] = useState(false);
+  const [vaultRestoring, setVaultRestoring] = useState(false);
+  const [vaultRestoreProgress, setVaultRestoreProgress] = useState<{ percent: number; detail: string } | null>(null);
+  const [vaultRestoreError, setVaultRestoreError] = useState<string>("");
 
   useEffect(() => {
     let cancelled = false;
@@ -252,6 +266,18 @@ export function MainApp() {
         return;
       }
       setKvHydrateFailed(false);
+
+      // 若检测到系统清零了网页本地库，但安卓本地保险箱有完好备份，拦截进入并提示一键还原
+      const isFreshWipedWebView = !vaultRecoveryDismissed && !hasLocalCoreUserData() && !kvGet("ai_phone_theme_profile_v1");
+      if (isFreshWipedWebView && isNativeVaultAvailable()) {
+        const summary = getNativeVaultSummary();
+        if (summary.available && (summary.totalRecords ?? 0) > 0) {
+          setVaultRecoveryPending(true);
+          setVaultRecoverySummary(summary);
+          return;
+        }
+      }
+      setVaultRecoveryPending(false);
 
       // 万界壳对接门：把「列出角色 / 导出聊天记录 / 导入外来消息 / 触发内化」
       // 挂到 window.__wanjie。必须等 KV 水合完成后再挂（否则角色/会话读不到）。
@@ -317,6 +343,71 @@ export function MainApp() {
     );
   }
 
+  if (vaultRecoverySummary) {
+    const timeLabel = vaultRecoverySummary.createdAt
+      ? new Date(vaultRecoverySummary.createdAt).toLocaleString("zh-CN")
+      : "最近一次";
+    const handleRecover = async () => {
+      if (vaultRestoring) return;
+      setVaultRestoring(true);
+      setVaultRestoreError("");
+      try {
+        await restoreFromNativeVault(setVaultRestoreProgress);
+        setVaultRecoveryPending(false);
+        window.location.reload();
+      } catch (err) {
+        setVaultRestoreError(err instanceof Error ? err.message : "保险箱恢复失败");
+        setVaultRestoring(false);
+      }
+    };
+    const handleSkip = () => {
+      if (vaultRestoring) return;
+      setVaultRecoveryDismissed(true);
+      setVaultRecoveryPending(false);
+      setVaultRecoverySummary(null);
+      setInitAttempt((n) => n + 1);
+    };
+    return (
+      <main className="app-root" style={{ display: "flex", alignItems: "center", justifyContent: "center", minHeight: "100dvh", padding: "0 24px", background: "#0c0c12", color: "#e8e8ef" }}>
+        <div style={{ maxWidth: 360, width: "100%", textAlign: "center", padding: "24px 20px", borderRadius: 20, background: "rgba(255,255,255,0.05)", border: "1px solid rgba(255,255,255,0.12)" }}>
+          <div style={{ fontSize: 17, fontWeight: 700, marginBottom: 10 }}>检测到本机网页缓存被清空</div>
+          <div style={{ fontSize: 13, lineHeight: 1.75, opacity: 0.8, marginBottom: 18 }}>
+            手机安全保险箱里留着你上次的完整备份（共 {vaultRecoverySummary.totalRecords ?? 0} 项数据，保存于 {timeLabel}），包含角色、聊天记录、壁纸、表情包和所有设置。
+          </div>
+          {vaultRestoring && vaultRestoreProgress && (
+            <div style={{ marginBottom: 16, textAlign: "left" }}>
+              <div style={{ height: 6, borderRadius: 99, background: "rgba(255,255,255,0.12)", overflow: "hidden", marginBottom: 6 }}>
+                <div style={{ height: "100%", width: `${Math.min(100, vaultRestoreProgress.percent)}%`, background: "#ec4899" }} />
+              </div>
+              <div style={{ fontSize: 12, opacity: 0.75 }}>{vaultRestoreProgress.detail} · {Math.round(vaultRestoreProgress.percent)}%</div>
+            </div>
+          )}
+          {vaultRestoreError && (
+            <div style={{ fontSize: 12, color: "#f87171", marginBottom: 12 }}>{vaultRestoreError}</div>
+          )}
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <button
+              type="button"
+              onClick={() => void handleRecover()}
+              disabled={vaultRestoring}
+              style={{ padding: "11px 20px", borderRadius: 99, border: "none", background: "#ec4899", color: "#fff", fontSize: 14, fontWeight: 600, cursor: "pointer" }}
+            >
+              {vaultRestoring ? "正在还原全部数据…" : "一键从保险箱恢复"}
+            </button>
+            <button
+              type="button"
+              onClick={handleSkip}
+              disabled={vaultRestoring}
+              style={{ padding: "9px 20px", borderRadius: 99, border: "1px solid rgba(255,255,255,0.18)", background: "transparent", color: "rgba(255,255,255,0.72)", fontSize: 13, cursor: "pointer" }}
+            >
+              暂不恢复，空白进入
+            </button>
+          </div>
+        </div>
+      </main>
+    );
+  }
+
   return (
     <AccountGate>
       {!splashDismissed ? (
@@ -330,6 +421,7 @@ export function MainApp() {
             />
             <OfflinePushRevampAnnouncement />
             <CloudBackupScheduler />
+            <NativeVaultScheduler />
             <RealityBridgeScheduler />
             <MediaMaintenanceScheduler />
           </MusicProvider>
