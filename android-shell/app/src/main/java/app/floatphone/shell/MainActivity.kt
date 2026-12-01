@@ -453,5 +453,79 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         }
+
+        // ── 原生全量防丢保险箱桥接（存储于 filesDir/float_vault，独立于系统 WebView 缓存） ──
+
+        @JavascriptInterface
+        fun vaultGetSummaryJson(): String = NativeVaultStore.getSummaryJson(this@MainActivity)
+
+        @JavascriptInterface
+        fun vaultBeginWrite(): Boolean = NativeVaultStore.beginWrite(this@MainActivity)
+
+        @JavascriptInterface
+        fun vaultHasSource(sourceKey: String): Boolean =
+            NativeVaultStore.hasSource(this@MainActivity, sourceKey)
+
+        @JavascriptInterface
+        fun vaultHasMedia(ref: String): Boolean =
+            NativeVaultStore.hasMedia(this@MainActivity, ref)
+
+        @JavascriptInterface
+        fun vaultBeginSourceWrite(sourceKey: String): String =
+            NativeVaultStore.beginSourceWrite(this@MainActivity, sourceKey)
+
+        @JavascriptInterface
+        fun vaultAppendSourceChunk(handleId: String, utf8Chunk: String): Boolean =
+            NativeVaultStore.appendSourceChunk(handleId, utf8Chunk)
+
+        @JavascriptInterface
+        fun vaultFinishSourceWrite(handleId: String): Boolean =
+            NativeVaultStore.finishSourceWrite(handleId)
+
+        @JavascriptInterface
+        fun vaultBeginMediaWrite(ref: String): Boolean =
+            NativeVaultStore.beginMediaWrite(this@MainActivity, ref)
+
+        @JavascriptInterface
+        fun vaultAppendMediaChunk(ref: String, base64Chunk: String): Boolean =
+            NativeVaultStore.appendMediaChunk(ref, base64Chunk)
+
+        @JavascriptInterface
+        fun vaultFinishMediaWrite(ref: String): Boolean =
+            NativeVaultStore.finishMediaWrite(ref)
+
+        @JavascriptInterface
+        fun vaultCommitManifest(manifestJson: String, force: Boolean): String =
+            NativeVaultStore.commitManifest(this@MainActivity, manifestJson, force)
+
+        @JavascriptInterface
+        fun vaultReadManifestJson(): String =
+            NativeVaultStore.readManifestJson(this@MainActivity)
+
+        @JavascriptInterface
+        fun vaultReadSourceOpen(sourceKey: String): String =
+            NativeVaultStore.readSourceOpen(this@MainActivity, sourceKey)
+
+        @JavascriptInterface
+        fun vaultReadSourceChunk(handleId: String, maxChars: Int): String =
+            NativeVaultStore.readSourceChunk(handleId, maxChars)
+
+        @JavascriptInterface
+        fun vaultReadSourceClose(handleId: String) {
+            NativeVaultStore.readSourceClose(handleId)
+        }
+
+        @JavascriptInterface
+        fun vaultReadMediaOpen(ref: String): String =
+            NativeVaultStore.readMediaOpen(this@MainActivity, ref)
+
+        @JavascriptInterface
+        fun vaultReadMediaChunk(handleId: String, maxBytes: Int): String =
+            NativeVaultStore.readMediaChunk(handleId, maxBytes)
+
+        @JavascriptInterface
+        fun vaultReadMediaClose(handleId: String) {
+            NativeVaultStore.readMediaClose(handleId)
+        }
     }
 }
