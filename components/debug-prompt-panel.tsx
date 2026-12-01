@@ -409,48 +409,59 @@ export function DebugPromptPanel() {
         if (!activeChatSession) return;
         setError(null);
         setLoading(true);
+        const withPreviewTimeout = <T,>(task: Promise<T>): Promise<T> => new Promise<T>((resolve, reject) => {
+            const timer = setTimeout(() => {
+                reject(new Error("提示词加载超时（可能是外部向量/网络请求卡住），请稍后重试。"));
+            }, 18_000);
+            task.then(
+                (val) => { clearTimeout(timer); resolve(val); },
+                (err) => { clearTimeout(timer); reject(err); },
+            );
+        });
         try {
-            if (offlinePreviewMode) {
-                // 线下模式：历史来自「线下轮次」，assistant 内容为 <content>+摘要 XML，
-                // 与 chat-room 真实线下生成完全一致（appTags 带 offline）。
-                // 空历史也允许预览：看的就是首条线下消息发出前的完整提示词
-                const offlineTurns = loadChatOfflineTurns(activeChatSession.id);
-                const offlineHistory = buildOfflinePromptHistory(activeChatSession, offlineTurns, offlinePendingText);
-                if (activeChatSession.isGroup) {
-                    await previewGroupPromptRequestSnapshot(activeChatSession, offlineHistory, {
-                        appTags: ["group_chat", "offline"],
-                        excludeOfflineSessionId: activeChatSession.id,
-                        disableTools: true,
-                    });
-                } else {
-                    await previewPromptRequestSnapshot(activeChatSession, offlineHistory, {
-                        appTags: ["chat", "offline"],
-                        excludeOfflineSessionId: activeChatSession.id,
-                    });
-                }
-            } else {
-                const latestMessages = loadChatMessages(activeChatSession.id);
-                if (activeChatSession.isGroup) {
-                    // 逐个角色模式：真实链路是每个角色各调一次，这里预览选中角色那一次
-                    if (activeChatSession.groupReplyMode === "serial") {
-                        await previewGroupSerialPromptSnapshot(activeChatSession, latestMessages, serialPreviewCharacterId);
+            await withPreviewTimeout((async () => {
+                if (offlinePreviewMode) {
+                    // 线下模式：历史来自「线下轮次」，assistant 内容为 <content>+摘要 XML，
+                    // 与 chat-room 真实线下生成完全一致（appTags 带 offline）。
+                    // 空历史也允许预览：看的就是首条线下消息发出前的完整提示词
+                    const offlineTurns = loadChatOfflineTurns(activeChatSession.id);
+                    const offlineHistory = buildOfflinePromptHistory(activeChatSession, offlineTurns, offlinePendingText);
+                    if (activeChatSession.isGroup) {
+                        await previewGroupPromptRequestSnapshot(activeChatSession, offlineHistory, {
+                            appTags: ["group_chat", "offline"],
+                            excludeOfflineSessionId: activeChatSession.id,
+                            disableTools: true,
+                        });
                     } else {
-                        await previewGroupPromptRequestSnapshot(activeChatSession, latestMessages);
+                        await previewPromptRequestSnapshot(activeChatSession, offlineHistory, {
+                            appTags: ["chat", "offline"],
+                            excludeOfflineSessionId: activeChatSession.id,
+                        });
                     }
                 } else {
-                    // 星露谷会话按真实发送给模型的参数预览（appId=stardew），否则会按默认 chat 预览导致提示词不对
-                    const isStardewSession = activeChatSession.id?.startsWith("sess_stardew_");
-                    await previewPromptRequestSnapshot(
-                        activeChatSession,
-                        latestMessages,
-                        followUpMode
-                            ? { followUpAuto: true, appTags: ["chat", "text", "followup"] }
-                            : (isStardewSession
-                                ? { appId: "stardew", appTags: ["stardew"], forceEnableTools: true }
-                                : { appTags: ["chat", "text"] })
-                    );
+                    const latestMessages = loadChatMessages(activeChatSession.id);
+                    if (activeChatSession.isGroup) {
+                        // 逐个角色模式：真实链路是每个角色各调一次，这里预览选中角色那一次
+                        if (activeChatSession.groupReplyMode === "serial") {
+                            await previewGroupSerialPromptSnapshot(activeChatSession, latestMessages, serialPreviewCharacterId);
+                        } else {
+                            await previewGroupPromptRequestSnapshot(activeChatSession, latestMessages);
+                        }
+                    } else {
+                        // 星露谷会话按真实发送给模型的参数预览（appId=stardew），否则会按默认 chat 预览导致提示词不对
+                        const isStardewSession = activeChatSession.id?.startsWith("sess_stardew_");
+                        await previewPromptRequestSnapshot(
+                            activeChatSession,
+                            latestMessages,
+                            followUpMode
+                                ? { followUpAuto: true, appTags: ["chat", "text", "followup"] }
+                                : (isStardewSession
+                                    ? { appId: "stardew", appTags: ["stardew"], forceEnableTools: true }
+                                    : { appTags: ["chat", "text"] })
+                        );
+                    }
                 }
-            }
+            })());
             setExpandedIdx(new Set()); setBadgesShownIdx(new Set());
             requestAnimationFrame(() => { scrollRef.current?.scrollTo(0, 0); });
         } catch (e) {

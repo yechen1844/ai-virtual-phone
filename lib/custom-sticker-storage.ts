@@ -12,6 +12,7 @@ import {
     checkAnimatedAssetSize,
 } from "./theme-storage";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
+import { buildGifStoryboardFromBlob, enqueueGifStoryboardPrebake } from "./gif-storyboard";
 
 const PACKS_KEY = "ai_phone_sticker_packs_v1";
 const ASSIGN_KEY = "ai_phone_sticker_assign_v1";
@@ -156,6 +157,11 @@ export async function addStickerToPack(packId: string, name: string, imageBlob: 
     };
     pack.stickers.push(item);
     writePacks(packs);
+    if (isAnimatedImageBlob(prepared)) {
+        void getThemeAssetDataUrl(assetId)
+            .then(dataUrl => (dataUrl ? buildGifStoryboardFromBlob(prepared, { keyHint: dataUrl }) : null))
+            .catch(() => {});
+    }
     return item;
 }
 
@@ -174,16 +180,19 @@ export async function addStickersToPack(
     if (!pack) return { added: 0, failed: items.length };
     let added = 0;
     let failed = 0;
+    const prebakeLocalJobs: Array<{ assetId: string; blob: Blob }> = [];
     for (let i = 0; i < items.length; i++) {
         try {
             const src = items[i].blob;
-            const prepared = isAnimatedImageBlob(src) ? src : await compressStickerImage(src);
+            const animated = isAnimatedImageBlob(src);
+            const prepared = animated ? src : await compressStickerImage(src);
             const assetId = await saveThemeAssetFromBlob(prepared, "sticker");
             pack.stickers.push({
                 id: `stk_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`,
                 name: items[i].name,
                 assetId,
             });
+            if (animated) prebakeLocalJobs.push({ assetId, blob: prepared });
             added++;
         } catch {
             failed++;
@@ -191,6 +200,16 @@ export async function addStickersToPack(
         onProgress?.(i + 1, items.length);
     }
     writePacks(packs);
+    if (prebakeLocalJobs.length > 0) {
+        void Promise.resolve().then(async () => {
+            for (const job of prebakeLocalJobs) {
+                const dataUrl = await getThemeAssetDataUrl(job.assetId).catch(() => null);
+                if (dataUrl) {
+                    await buildGifStoryboardFromBlob(job.blob, { keyHint: dataUrl }).catch(() => null);
+                }
+            }
+        });
+    }
     return { added, failed };
 }
 
@@ -211,6 +230,7 @@ export function addStickerByUrlToPack(packId: string, name: string, url: string)
     };
     pack.stickers.push(item);
     writePacks(packs);
+    enqueueGifStoryboardPrebake([url]);
     return item;
 }
 

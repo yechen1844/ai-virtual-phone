@@ -346,6 +346,8 @@ export type ChatPromptBuildOptions = {
     forceEnableTools?: boolean;
     /** 预览等只求看结果的场景置 true：跳过复杂记忆重排序（LLM），只做向量召回，避免等一次慢排序 */
     skipMemoryRerank?: boolean;
+    /** 预览场景置 true：跳过图片拉网下载/GIF 拼图编码，避免打开提示词查看器被外链或解码卡死 */
+    skipVisionImageResolve?: boolean;
 };
 
 function matchesPromptProfileRef(prompt: { identifier: string; name?: string }, refs: Set<string>): boolean {
@@ -2021,10 +2023,8 @@ export async function buildChatPromptMessages(
         session.visionImagePromptLimit,
     );
 
-    if (config.enableImageRecognition) {
-        for (const msg of promptHistory) {
-            await prepareVisionPromptImageMessage(msg);
-        }
+    if (config.enableImageRecognition && !options?.skipVisionImageResolve) {
+        await Promise.all(promptHistory.map(msg => prepareVisionPromptImageMessage(msg)));
     }
 
     const [musicLocal, musicCloud] = await Promise.all([
@@ -3031,7 +3031,7 @@ export async function previewPromptRequestSnapshot(
         effectiveHistory = annotated;
     }
 
-    const { llmMessages, character, config, preset, userIdentity, toolsEnabled } = await buildChatPromptMessages(session, effectiveHistory, { ...options, skipMemoryRerank: true });
+    const { llmMessages, character, config, preset, userIdentity, toolsEnabled } = await buildChatPromptMessages(session, effectiveHistory, { ...options, skipMemoryRerank: true, skipVisionImageResolve: true });
     const requestMessages = toLlmRequestMessages(llmMessages);
     const enabledTools = toolsEnabled ? getEnabledTools(options?.appId ?? "chat") : [];
     const meta = { characterName: character.name, userName: userIdentity?.name };

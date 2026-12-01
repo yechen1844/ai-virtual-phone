@@ -75,14 +75,22 @@ export async function generateEmbedding(
     };
 
     try {
-        const res = await fetch(url, {
-            method: "POST",
-            headers,
-            body: JSON.stringify({
-                model: embeddingModel,
-                input: text,
-            }),
-        });
+        const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), 8_000) : null;
+        let res: Response;
+        try {
+            res = await fetch(url, {
+                method: "POST",
+                headers,
+                body: JSON.stringify({
+                    model: embeddingModel,
+                    input: text,
+                }),
+                ...(controller ? { signal: controller.signal } : {}),
+            });
+        } finally {
+            if (timer !== null) clearTimeout(timer);
+        }
         if (!res.ok) {
             const errText = await res.text().catch(() => "");
             log(`[API 错误 ${res.status}] ${errText.slice(0, 1000)}`);

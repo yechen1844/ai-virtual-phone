@@ -287,6 +287,8 @@ export type GroupChatPromptBuildOptions = {
     apiConfigId?: string;
     /** 预览等只求看结果的场景置 true：跳过复杂记忆重排序（LLM），只做向量召回 */
     skipMemoryRerank?: boolean;
+    /** 预览场景置 true：跳过图片拉网下载/GIF 拼图编码，避免打开提示词查看器被外链或解码卡死 */
+    skipVisionImageResolve?: boolean;
     /** 跳过重排时的向量召回条数上限（默认沿用 rerankKeepMax 配置） */
     maxRecallEntries?: number;
 };
@@ -440,10 +442,8 @@ async function buildGroupChatPromptMessages(
         truncatedAnnotatedHistory.map(msg => ({ ...msg, content: trimGroupFeedContent(msg) })),
         session.visionImagePromptLimit,
     );
-    if (config.enableImageRecognition) {
-        for (const msg of promptHistory) {
-            await prepareVisionPromptImageMessage(msg);
-        }
+    if (config.enableImageRecognition && !options?.skipVisionImageResolve) {
+        await Promise.all(promptHistory.map(msg => prepareVisionPromptImageMessage(msg)));
     }
 
     const stickerRows = members.map(m => {
@@ -1533,7 +1533,7 @@ export async function previewGroupPromptPayload(
     history: ChatMessage[],
 ): Promise<{ messages: LLMMessage[]; characterName: string; model: string; presetName: string }> {
     // Use the SAME shared builder as generateGroupChatCompletion
-    const { llmMessages, config, preset } = await buildGroupChatPromptMessages(session, history, { skipMemoryRerank: true });
+    const { llmMessages, config, preset } = await buildGroupChatPromptMessages(session, history, { skipMemoryRerank: true, skipVisionImageResolve: true });
 
     const apiMessages = previewMessagesForApi(config, preset, llmMessages);
 
@@ -1550,7 +1550,7 @@ export async function previewGroupPromptRequestSnapshot(
     history: ChatMessage[],
     options?: GroupChatPromptBuildOptions,
 ): Promise<DebugPromptSnapshot> {
-    const { llmMessages, config, preset, memberNames, enabledTools, userName, appTags } = await buildGroupChatPromptMessages(session, history, { ...options, skipMemoryRerank: true });
+    const { llmMessages, config, preset, memberNames, enabledTools, userName, appTags } = await buildGroupChatPromptMessages(session, history, { ...options, skipMemoryRerank: true, skipVisionImageResolve: true });
     const requestMessages = toLlmRequestMessages(llmMessages);
     const meta = { characterName: `群聊:${session.groupName || "群聊"}`, userName };
 

@@ -1,10 +1,13 @@
 /**
- * GIF 多帧拼图（Storyboard Sprite Sheet）与安全拉图工具：
- *  - 为多模态大模型提供兼顾“动作完整性”和“小体积高兼容性”的 GIF 看图方案
- *  - 若直连外链图床遇到 CORS 拦截，自动通过 /api/tool-proxy 服务端代理抓取
- *  - 利用原生 ImageDecoder 均匀抽取最多 9 帧关键画面（<= 9 帧全保留），
- *    按时间顺序从左到右、从上到下拼成带序号的静态 JPEG 网格图，并做体积兜底压缩
+ * GIF 多帧拼图（Storyboard Sprite Sheet）与持久化缓存工具：
+ *  - 主路径使用纯 TypeScript GIF87a/89a 多帧解码（避免安卓 WebView ImageDecoder 挂起死锁）
+ *  - 若直连外链图床遇到 CORS 拦截，自动通过 /api/tool-proxy 服务端代理抓取（均带超时保护）
+ *  - 均匀抽取最多 9 帧关键画面拼成带序号的静态 JPEG 网格图，并做体积兜底压缩
+ *  - 持久化缓存于 IndexedDB（AiPhoneGifStoryboardDB），导入时后台预转、平时秒读免重复下载
  */
+
+import Dexie from "dexie";
+import { decodeGifFramesPureJs } from "./gif-decoder";
 
 const MAX_STORYBOARD_FRAMES = 9;
 const DEFAULT_MAX_CANVAS_SIDE = 768;
@@ -13,12 +16,41 @@ const GRID_GAP_PX = 3;
 const GRID_PADDING_PX = 4;
 const TARGET_MAX_DATAURL_LENGTH = 260_000; // ~195KB 二进制上限，避免超限拒读
 const MAX_CACHE_ENTRIES = 64;
+const MAX_PERSISTENT_CACHE_ENTRIES = 500;
 
 export interface GifStoryboardResult {
     dataUrl: string;
     isStoryboard: boolean;
     frameCount: number;
     sampledCount: number;
+}
+
+interface PersistentStoryboardEntry {
+    key: string;
+    dataUrl: string;
+    isStoryboard: boolean;
+    frameCount: number;
+    sampledCount: number;
+    updatedAt: number;
+}
+
+class GifStoryboardDatabase extends Dexie {
+    entries!: Dexie.Table<PersistentStoryboardEntry, string>;
+
+    constructor() {
+        super("AiPhoneGifStoryboardDB");
+        this.version(1).stores({
+            entries: "key, updatedAt",
+        });
+    }
+}
+
+let storyboardDb: GifStoryboardDatabase | null = null;
+
+function getPersistentDb(): GifStoryboardDatabase | null {
+    if (typeof indexedDB === "undefined") return null;
+    if (!storyboardDb) storyboardDb = new GifStoryboardDatabase();
+    return storyboardDb;
 }
 
 interface ImageDecoderLike {
@@ -46,9 +78,22 @@ type ImageDecoderCtor = new (init: {
 const storyboardCache = new Map<string, GifStoryboardResult>();
 const inFlightCache = new Map<string, Promise<GifStoryboardResult | null>>();
 
+function fnv1a64Hex(input: string): string {
+    let h1 = 0x811c9dc5;
+    let h2 = 0xcbf29ce4;
+    for (let i = 0; i < input.length; i += 1) {
+        const code = input.charCodeAt(i);
+        h1 ^= code & 0xff;
+        h1 = Math.imul(h1, 0x01000193);
+        h2 ^= (code >>> 8) ^ (i & 0xff);
+        h2 = Math.imul(h2, 0x01000193);
+    }
+    return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+}
+
 function getCacheKey(keyHint: string, maxCanvasSide: number): string {
     const prefix = keyHint.length > 220
-        ? `${keyHint.slice(0, 64)}:${keyHint.length}:${keyHint.slice(-48)}`
+        ? `h:${keyHint.length}:${fnv1a64Hex(keyHint)}`
         : keyHint;
     return `${maxCanvasSide}:${prefix}`;
 }
@@ -61,6 +106,48 @@ function setBoundedCache(key: string, value: GifStoryboardResult): void {
         if (oldestKey) storyboardCache.delete(oldestKey);
     }
     storyboardCache.set(key, value);
+}
+
+async function readPersistentCache(key: string): Promise<GifStoryboardResult | null> {
+    if (!key) return null;
+    const db = getPersistentDb();
+    if (!db) return null;
+    try {
+        const row = await db.entries.get(key);
+        if (!row?.dataUrl) return null;
+        return {
+            dataUrl: row.dataUrl,
+            isStoryboard: Boolean(row.isStoryboard),
+            frameCount: Number(row.frameCount) || 1,
+            sampledCount: Number(row.sampledCount) || 1,
+        };
+    } catch {
+        return null;
+    }
+}
+
+async function writePersistentCache(key: string, value: GifStoryboardResult): Promise<void> {
+    if (!key || !value.dataUrl) return;
+    const db = getPersistentDb();
+    if (!db) return;
+    try {
+        await db.entries.put({
+            key,
+            dataUrl: value.dataUrl,
+            isStoryboard: value.isStoryboard,
+            frameCount: value.frameCount,
+            sampledCount: value.sampledCount,
+            updatedAt: Date.now(),
+        });
+        const total = await db.entries.count();
+        if (total > MAX_PERSISTENT_CACHE_ENTRIES) {
+            const overflow = total - MAX_PERSISTENT_CACHE_ENTRIES;
+            const oldestKeys = await db.entries.orderBy("updatedAt").limit(overflow).primaryKeys();
+            if (oldestKeys.length > 0) await db.entries.bulkDelete(oldestKeys);
+        }
+    } catch {
+        // Ignore IndexedDB quota/private-mode errors
+    }
 }
 
 function blobToDataUrl(blob: Blob): Promise<string> {
@@ -115,8 +202,39 @@ async function hasGifHeader(blob: Blob): Promise<boolean> {
     }
 }
 
+const DIRECT_FETCH_TIMEOUT_MS = 6_000;
+const PROXY_FETCH_TIMEOUT_MS = 10_000;
+const IMAGE_DECODER_READY_TIMEOUT_MS = 3_500;
+const IMAGE_DECODER_FRAME_TIMEOUT_MS = 2_500;
+const HTML_IMAGE_LOAD_TIMEOUT_MS = 4_000;
+
+function raceTimeout<T>(promise: Promise<T>, ms: number, label = "timeout"): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    return Promise.race([
+        promise.finally(() => {
+            if (timer !== null) clearTimeout(timer);
+        }),
+        new Promise<T>((_, reject) => {
+            timer = setTimeout(() => reject(new Error(label)), ms);
+        }),
+    ]);
+}
+
+async function fetchWithTimeout(input: string, init: RequestInit | undefined, timeoutMs: number): Promise<Response> {
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+        return await fetch(input, {
+            ...(init || {}),
+            ...(controller ? { signal: controller.signal } : {}),
+        });
+    } finally {
+        if (timer !== null) clearTimeout(timer);
+    }
+}
+
 /**
- * 拉取远程图片 Blob；若前端直连被图床 CORS 拦截，自动回退 /api/tool-proxy 服务端代理获取。
+ * 拉取远程图片 Blob；若前端直连被图床 CORS 拦截，自动回退 /api/tool-proxy 服务端代理获取（均带超时保护）。
  */
 export async function fetchImageBlobWithProxyFallback(rawUrl: string): Promise<Blob | null> {
     if (typeof fetch === "undefined") return null;
@@ -128,9 +246,9 @@ export async function fetchImageBlobWithProxyFallback(rawUrl: string): Promise<B
         : url;
 
     try {
-        const directRes = await fetch(absUrl);
+        const directRes = await fetchWithTimeout(absUrl, undefined, DIRECT_FETCH_TIMEOUT_MS);
         if (directRes.ok) {
-            const blob = await directRes.blob();
+            const blob = await raceTimeout(directRes.blob(), DIRECT_FETCH_TIMEOUT_MS, "blob_timeout");
             if (blob.size > 0) return blob;
         }
     } catch {
@@ -142,15 +260,15 @@ export async function fetchImageBlobWithProxyFallback(rawUrl: string): Promise<B
     }
 
     try {
-        const proxyRes = await fetch("/api/tool-proxy", {
+        const proxyRes = await fetchWithTimeout("/api/tool-proxy", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
                 url: absUrl,
                 method: "GET",
-                timeoutMs: 15_000,
+                timeoutMs: 9_000,
             }),
-        });
+        }, PROXY_FETCH_TIMEOUT_MS);
         if (!proxyRes.ok) return null;
         const ct = (proxyRes.headers.get("Content-Type") || "").toLowerCase();
         if (ct.includes("application/json")) {
@@ -175,11 +293,24 @@ function loadHtmlImageFromBlob(blob: Blob): Promise<HTMLImageElement> {
     return new Promise((resolve, reject) => {
         const url = URL.createObjectURL(blob);
         const img = new Image();
+        let settled = false;
+        const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            URL.revokeObjectURL(url);
+            reject(new Error("图片解码超时"));
+        }, HTML_IMAGE_LOAD_TIMEOUT_MS);
         img.onload = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
             URL.revokeObjectURL(url);
             resolve(img);
         };
         img.onerror = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
             URL.revokeObjectURL(url);
             reject(new Error("图片解码失败"));
         };
@@ -322,7 +453,7 @@ async function buildStoryboardViaImageDecoder(
             data: buffer,
             type: blob.type?.includes("gif") ? blob.type : "image/gif",
         });
-        await decoder.tracks.ready;
+        await raceTimeout(decoder.tracks.ready, IMAGE_DECODER_READY_TIMEOUT_MS, "tracks_ready_timeout");
         const totalFrames = Math.max(1, decoder.tracks.selectedTrack?.frameCount ?? 1);
         if (totalFrames <= 1) {
             return null;
@@ -331,7 +462,11 @@ async function buildStoryboardViaImageDecoder(
         const indices = sampleFrameIndices(totalFrames, MAX_STORYBOARD_FRAMES);
         const { cols, rows } = resolveGridShape(indices.length);
 
-        const firstResult = await decoder.decode({ frameIndex: indices[0] });
+        const firstResult = await raceTimeout(
+            decoder.decode({ frameIndex: indices[0] }),
+            IMAGE_DECODER_FRAME_TIMEOUT_MS,
+            "first_frame_timeout",
+        );
         const firstImg = firstResult.image;
         const srcW = Math.max(1, firstImg.displayWidth || firstImg.codedWidth || 200);
         const srcH = Math.max(1, firstImg.displayHeight || firstImg.codedHeight || 200);
@@ -384,7 +519,11 @@ async function buildStoryboardViaImageDecoder(
             }
 
             try {
-                const decoded = await decoder.decode({ frameIndex: indices[i] });
+                const decoded = await raceTimeout(
+                    decoder.decode({ frameIndex: indices[i] }),
+                    IMAGE_DECODER_FRAME_TIMEOUT_MS,
+                    "frame_timeout",
+                );
                 const frame = decoded.image;
                 try {
                     const fw = frame.displayWidth || frame.codedWidth || srcW;
@@ -425,8 +564,70 @@ async function buildStoryboardViaImageDecoder(
     }
 }
 
+async function buildStoryboardViaPureJs(
+    blob: Blob,
+    maxCanvasSide: number,
+): Promise<GifStoryboardResult | null> {
+    if (typeof document === "undefined") return null;
+    try {
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        const decoded = decodeGifFramesPureJs(bytes, MAX_STORYBOARD_FRAMES);
+        if (!decoded || decoded.frames.length <= 1) return null;
+
+        const { width: srcW, height: srcH, totalFrames, frames } = decoded;
+        const { cols, rows } = resolveGridShape(frames.length);
+
+        const availW = Math.max(120, maxCanvasSide - GRID_PADDING_PX * 2 - GRID_GAP_PX * (cols - 1));
+        const availH = Math.max(120, maxCanvasSide - GRID_PADDING_PX * 2 - GRID_GAP_PX * (rows - 1));
+        const maxCellW = Math.min(MAX_CELL_SIDE, Math.floor(availW / cols));
+        const maxCellH = Math.min(MAX_CELL_SIDE, Math.floor(availH / rows));
+        const cellScale = Math.min(maxCellW / Math.max(1, srcW), maxCellH / Math.max(1, srcH), 1.5);
+        const cellW = Math.max(48, Math.round(srcW * cellScale));
+        const cellH = Math.max(48, Math.round(srcH * cellScale));
+
+        const canvasW = GRID_PADDING_PX * 2 + cols * cellW + (cols - 1) * GRID_GAP_PX;
+        const canvasH = GRID_PADDING_PX * 2 + rows * cellH + (rows - 1) * GRID_GAP_PX;
+        const canvas = document.createElement("canvas");
+        canvas.width = canvasW;
+        canvas.height = canvasH;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return null;
+
+        const frameCanvas = document.createElement("canvas");
+        frameCanvas.width = srcW;
+        frameCanvas.height = srcH;
+        const frameCtx = frameCanvas.getContext("2d");
+        if (!frameCtx) return null;
+        const frameImgData = frameCtx.createImageData(srcW, srcH);
+
+        ctx.fillStyle = "#f8fafc";
+        ctx.fillRect(0, 0, canvasW, canvasH);
+
+        for (let i = 0; i < frames.length; i += 1) {
+            const frame = frames[i];
+            const col = i % cols;
+            const row = Math.floor(i / cols);
+            const cellX = GRID_PADDING_PX + col * (cellW + GRID_GAP_PX);
+            const cellY = GRID_PADDING_PX + row * (cellH + GRID_GAP_PX);
+
+            frameImgData.data.set(frame.rgba);
+            frameCtx.putImageData(frameImgData, 0, 0);
+            drawContainedFrame(ctx, frameCanvas, srcW, srcH, cellX, cellY, cellW, cellH, i + 1);
+        }
+
+        return {
+            dataUrl: exportCanvasCappedJpeg(canvas),
+            isStoryboard: true,
+            frameCount: totalFrames,
+            sampledCount: frames.length,
+        };
+    } catch {
+        return null;
+    }
+}
+
 /**
- * 将 GIF Blob 转为兼容所有大模型的静态拼图 JPEG（优先按时间序抽帧拼接，单帧或不支持时兜底首帧压缩）。
+ * 将 GIF Blob 转为兼容所有大模型的静态拼图 JPEG（优先纯 JS 拆帧 + 持久化缓存，零挂起卡死）。
  */
 export async function buildGifStoryboardFromBlob(
     blob: Blob,
@@ -439,16 +640,30 @@ export async function buildGifStoryboardFromBlob(
     }
 
     const run = async (): Promise<GifStoryboardResult | null> => {
+        if (cacheKey) {
+            const persisted = await readPersistentCache(cacheKey);
+            if (persisted) {
+                setBoundedCache(cacheKey, persisted);
+                return persisted;
+            }
+        }
         const isGif = await hasGifHeader(blob);
         if (isGif) {
-            const storyboard = await buildStoryboardViaImageDecoder(blob, maxCanvasSide);
+            const storyboard = (await buildStoryboardViaPureJs(blob, maxCanvasSide))
+                ?? (await buildStoryboardViaImageDecoder(blob, maxCanvasSide));
             if (storyboard) {
-                if (cacheKey) setBoundedCache(cacheKey, storyboard);
+                if (cacheKey) {
+                    setBoundedCache(cacheKey, storyboard);
+                    void writePersistentCache(cacheKey, storyboard);
+                }
                 return storyboard;
             }
         }
         const fallback = await rasterizeSingleStaticFrame(blob, maxCanvasSide);
-        if (fallback && cacheKey) setBoundedCache(cacheKey, fallback);
+        if (fallback && cacheKey) {
+            setBoundedCache(cacheKey, fallback);
+            void writePersistentCache(cacheKey, fallback);
+        }
         return fallback;
     };
 
@@ -464,7 +679,7 @@ export async function buildGifStoryboardFromBlob(
 }
 
 /**
- * 传入 GIF 的外链 URL 或 DataURL，自动完成拉图（含代理兜底）与多帧拼图。
+ * 传入 GIF 的外链 URL 或 DataURL，优先秒读本地持久缓存，未命中时拉图并多帧拼图后写入持久缓存。
  */
 export async function buildGifStoryboardFromRef(
     imageRef: string,
@@ -482,6 +697,11 @@ export async function buildGifStoryboardFromRef(
     if (pending) return pending;
 
     const promise = (async (): Promise<GifStoryboardResult | null> => {
+        const persisted = await readPersistentCache(cacheKey);
+        if (persisted) {
+            setBoundedCache(cacheKey, persisted);
+            return persisted;
+        }
         const blob = ref.startsWith("data:image/")
             ? dataUrlToImageBlob(ref)
             : await fetchImageBlobWithProxyFallback(ref);
@@ -492,4 +712,51 @@ export async function buildGifStoryboardFromRef(
     });
     inFlightCache.set(cacheKey, promise);
     return promise;
+}
+
+const prebakeQueue: string[] = [];
+const prebakeEnqueuedSet = new Set<string>();
+let prebakeRunning = false;
+
+async function drainPrebakeQueue(): Promise<void> {
+    if (prebakeRunning || typeof window === "undefined") return;
+    prebakeRunning = true;
+    try {
+        while (prebakeQueue.length > 0) {
+            const batch = prebakeQueue.splice(0, 2);
+            await Promise.allSettled(
+                batch.map(async (ref) => {
+                    prebakeEnqueuedSet.delete(ref);
+                    if (isGifImageRef(ref)) {
+                        await buildGifStoryboardFromRef(ref);
+                    }
+                }),
+            );
+            if (prebakeQueue.length > 0) {
+                await new Promise((r) => setTimeout(r, 40));
+            }
+        }
+    } finally {
+        prebakeRunning = false;
+    }
+}
+
+/**
+ * 后台静默预转换队列（导入 GIF 表情包后自动拉取、拆帧并永久缓存，不阻塞界面操作）。
+ */
+export function enqueueGifStoryboardPrebake(refs: string[]): void {
+    if (typeof window === "undefined" || refs.length === 0) return;
+    let added = false;
+    for (const raw of refs) {
+        const ref = (raw || "").trim();
+        if (!ref || !isGifImageRef(ref) || prebakeEnqueuedSet.has(ref)) continue;
+        const cacheKey = getCacheKey(ref, DEFAULT_MAX_CANVAS_SIDE);
+        if (storyboardCache.has(cacheKey)) continue;
+        prebakeEnqueuedSet.add(ref);
+        prebakeQueue.push(ref);
+        added = true;
+    }
+    if (added) {
+        setTimeout(() => { void drainPrebakeQueue(); }, 150);
+    }
 }
