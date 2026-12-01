@@ -84,8 +84,8 @@ import { buildScheduleNotePromptBlock } from "./schedule-note-storage";
 import { isMediaStoreRef, loadMediaBlob } from "./media-cache-storage";
 import {
     buildGifStoryboardFromBlob,
-    buildGifStoryboardFromRef,
     dataUrlToImageBlob,
+    getCachedGifStoryboardFromRef,
     isGifImageRef,
 } from "./gif-storyboard";
 import {
@@ -228,7 +228,8 @@ async function resolveVisionImageRefForApi(imageRef: string): Promise<VisionImag
     }
 
     if (isGifImageRef(imageRef)) {
-        const sb = await buildGifStoryboardFromRef(imageRef);
+        // 聊天期间绝不现场联网下载外链 GIF：仅秒读表情包库提前存好的本地逐帧缓存；未缓存时退回只传表情名称
+        const sb = await getCachedGifStoryboardFromRef(imageRef);
         return sb?.dataUrl
             ? { url: sb.dataUrl, storyboardFrames: sb.isStoryboard ? sb.sampledCount : undefined }
             : { drop: true };

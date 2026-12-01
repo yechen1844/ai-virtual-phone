@@ -2,9 +2,14 @@
 
 import { memo, useCallback, useState, useEffect, useRef, useMemo } from "react";
 import { createPortal } from "react-dom";
-import { Trash2, Plus, Smile, ImagePlus, Check, ChevronDown, ChevronRight, Info, Pencil, Sticker, Layers } from "lucide-react";
+import { Trash2, Plus, Smile, ImagePlus, Check, ChevronDown, ChevronRight, Info, Pencil, Sticker, Layers, Film } from "lucide-react";
 import { loadCharacters } from "@/lib/character-storage";
 import type { Character } from "@/lib/character-types";
+import {
+    buildGifStoryboardFromRefDetailed,
+    checkCachedGifStoryboardRefs,
+    isGifImageRef,
+} from "@/lib/gif-storyboard";
 import {
     loadStickerPacks,
     createStickerPack,
@@ -35,6 +40,7 @@ export function StickerManager({ onBack }: { onBack: () => void }) {
     const [packs, setPacks] = useState<StickerPack[]>([]);
     const [editingPack, setEditingPack] = useState<StickerPack | null>(null);
     const [showCreateDialog, setShowCreateDialog] = useState(false);
+    const [showPrebakeDialog, setShowPrebakeDialog] = useState(false);
     const [deletingPackId, setDeletingPackId] = useState<string | null>(null);
 
     const refresh = () => setPacks(loadStickerPacks());
@@ -57,7 +63,23 @@ export function StickerManager({ onBack }: { onBack: () => void }) {
     }
 
     return (
-        <PageShell title="表情包管理" onBack={onBack} className="absolute inset-0 z-[100]">
+        <PageShell
+            title="表情包管理"
+            onBack={onBack}
+            rightAction={
+                <button
+                    type="button"
+                    onClick={() => setShowPrebakeDialog(true)}
+                    disabled={packs.length === 0}
+                    aria-label="一键存储逐帧"
+                    title="一键存储逐帧"
+                    className="w-10 h-10 flex items-center justify-center rounded-full text-[var(--c-icon)] disabled:opacity-35 active:scale-95 transition-transform bg-transparent border-none cursor-pointer"
+                >
+                    <Film size={20} />
+                </button>
+            }
+            className="absolute inset-0 z-[100]"
+        >
             <div className="px-5 pt-4 pb-8 h-full overflow-y-auto">
                 <div className="grid grid-cols-2 gap-4">
                     {packs.map((pack, i) => {
@@ -148,6 +170,14 @@ export function StickerManager({ onBack }: { onBack: () => void }) {
                     confirmLabel="删除"
                     onConfirm={handleConfirmDeletePack}
                     onCancel={() => setDeletingPackId(null)}
+                />,
+                document.querySelector(".phone-shell") ?? document.body
+            )}
+
+            {showPrebakeDialog && createPortal(
+                <GifStoryboardPrebakeDialog
+                    packs={packs}
+                    onClose={() => setShowPrebakeDialog(false)}
                 />,
                 document.querySelector(".phone-shell") ?? document.body
             )}
@@ -1025,6 +1055,327 @@ function BatchAddStickerDialog({
                         disabled={!allValid || adding}
                     >
                         {adding ? `添加中 ${progress}%` : rows.length > 0 ? `全部添加 (${readyCount}/${rows.length})` : "全部添加"}
+                    </button>
+                </div>
+            </div>
+        </div>
+    );
+}
+
+type PrebakeCandidate = {
+    id: string;
+    name: string;
+    packName: string;
+    ref: string;
+    cached: boolean;
+};
+
+type PrebakeFailure = {
+    id: string;
+    name: string;
+    packName: string;
+    ref: string;
+    reason: string;
+};
+
+type PrebakeStats = {
+    total: number;
+    done: number;
+    converted: number;
+    alreadyCached: number;
+    notGif: number;
+    failed: number;
+};
+
+const ALL_PACKS_OPTION_ID = "__all_packs__";
+
+function GifStoryboardPrebakeDialog({
+    packs,
+    onClose,
+}: {
+    packs: StickerPack[];
+    onClose: () => void;
+}) {
+    const [selectedPackId, setSelectedPackId] = useState<string>(packs[0]?.id ?? ALL_PACKS_OPTION_ID);
+    const [scanning, setScanning] = useState(false);
+    const [candidates, setCandidates] = useState<PrebakeCandidate[]>([]);
+    const [staticCount, setStaticCount] = useState(0);
+    const [running, setRunning] = useState(false);
+    const [stats, setStats] = useState<PrebakeStats | null>(null);
+    const [failures, setFailures] = useState<PrebakeFailure[]>([]);
+    const stopRequestedRef = useRef(false);
+    const mountedRef = useRef(true);
+
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+            stopRequestedRef.current = true;
+        };
+    }, []);
+
+    const targetPacks = useMemo(() => (
+        selectedPackId === ALL_PACKS_OPTION_ID
+            ? packs
+            : packs.filter((p) => p.id === selectedPackId)
+    ), [packs, selectedPackId]);
+
+    const scanSelectedPacks = useCallback(async () => {
+        setScanning(true);
+        setStats(null);
+        setFailures([]);
+        try {
+            const gifItems: Array<Omit<PrebakeCandidate, "cached">> = [];
+            let nonGif = 0;
+
+            for (const pack of targetPacks) {
+                const needAssetLookup = pack.stickers.some((s) => !s.externalUrl?.trim() && s.assetId);
+                const resolvedMap = needAssetLookup ? await resolvePackStickerMap(pack) : {};
+                for (const s of pack.stickers) {
+                    const ref = (s.externalUrl?.trim() || resolvedMap[s.name] || "").trim();
+                    if (!ref) continue;
+                    if (isGifImageRef(ref)) {
+                        gifItems.push({
+                            id: `${pack.id}:${s.id}`,
+                            name: s.name,
+                            packName: pack.name,
+                            ref,
+                        });
+                    } else {
+                        nonGif += 1;
+                    }
+                }
+            }
+
+            const cachedSet = await checkCachedGifStoryboardRefs(gifItems.map((item) => item.ref));
+            if (!mountedRef.current) return;
+            setCandidates(gifItems.map((item) => ({ ...item, cached: cachedSet.has(item.ref) })));
+            setStaticCount(nonGif);
+        } finally {
+            if (mountedRef.current) setScanning(false);
+        }
+    }, [targetPacks]);
+
+    useEffect(() => {
+        if (!running) {
+            void scanSelectedPacks();
+        }
+    }, [scanSelectedPacks, running]);
+
+    const cachedCount = candidates.filter((c) => c.cached).length;
+    const pendingCandidates = candidates.filter((c) => !c.cached);
+
+    const runPrebake = async (onlyFailed = false) => {
+        if (running || scanning) return;
+        const failedIds = new Set(failures.map((f) => f.id));
+        const queue = onlyFailed
+            ? candidates.filter((c) => failedIds.has(c.id))
+            : pendingCandidates;
+        if (queue.length === 0) return;
+
+        stopRequestedRef.current = false;
+        setRunning(true);
+        setFailures([]);
+        const nextStats: PrebakeStats = {
+            total: queue.length,
+            done: 0,
+            converted: 0,
+            alreadyCached: 0,
+            notGif: 0,
+            failed: 0,
+        };
+        setStats({ ...nextStats });
+
+        const succeededIds = new Set<string>();
+        const failedList: PrebakeFailure[] = [];
+        let cursor = 0;
+        const workerCount = Math.min(2, queue.length);
+
+        const worker = async () => {
+            while (cursor < queue.length && !stopRequestedRef.current) {
+                const index = cursor;
+                cursor += 1;
+                const item = queue[index];
+                const outcome = await buildGifStoryboardFromRefDetailed(item.ref);
+                if (!mountedRef.current) return;
+
+                nextStats.done += 1;
+                if (outcome.status === "converted") {
+                    nextStats.converted += 1;
+                    succeededIds.add(item.id);
+                } else if (outcome.status === "cached") {
+                    nextStats.alreadyCached += 1;
+                    succeededIds.add(item.id);
+                } else if (outcome.status === "not_gif") {
+                    nextStats.notGif += 1;
+                    succeededIds.add(item.id);
+                } else {
+                    nextStats.failed += 1;
+                    failedList.push({
+                        id: item.id,
+                        name: item.name,
+                        packName: item.packName,
+                        ref: item.ref,
+                        reason: outcome.reason || "下载或拆帧失败",
+                    });
+                }
+                setStats({ ...nextStats });
+                if (failedList.length > 0) setFailures([...failedList]);
+            }
+        };
+
+        try {
+            await Promise.all(Array.from({ length: workerCount }, () => worker()));
+        } finally {
+            if (mountedRef.current) {
+                if (succeededIds.size > 0) {
+                    setCandidates((prev) => prev.map((c) => (succeededIds.has(c.id) ? { ...c, cached: true } : c)));
+                }
+                setRunning(false);
+            }
+        }
+    };
+
+    const progressPct = stats && stats.total > 0 ? Math.round((stats.done / stats.total) * 100) : 0;
+
+    return (
+        <div className="modal-overlay" data-ui="modal" onClick={running ? undefined : onClose}>
+            <div className="modal-dialog" onClick={(e) => e.stopPropagation()} style={{ width: "min(440px, 92vw)" }}>
+                <div className="modal-header">
+                    <h3 className="modal-title">一键存储逐帧（GIF 动图预缓存）</h3>
+                </div>
+
+                <div className="modal-body">
+                    <div className="flex flex-col gap-3.5 text-left w-full">
+                        <div className="flex flex-col gap-1.5">
+                            <label className="menu-desc ml-1">选择表情包合集</label>
+                            <div className="flex flex-wrap gap-2 max-h-[120px] overflow-y-auto p-0.5">
+                                {packs.length > 1 && (
+                                    <button
+                                        type="button"
+                                        disabled={running}
+                                        onClick={() => setSelectedPackId(ALL_PACKS_OPTION_ID)}
+                                        className="ui-chip"
+                                        {...(selectedPackId === ALL_PACKS_OPTION_ID ? { "data-selected": "" } : {})}
+                                    >
+                                        全部合集 ({packs.reduce((sum, p) => sum + p.stickers.length, 0)})
+                                    </button>
+                                )}
+                                {packs.map((pack) => (
+                                    <button
+                                        key={pack.id}
+                                        type="button"
+                                        disabled={running}
+                                        onClick={() => setSelectedPackId(pack.id)}
+                                        className="ui-chip"
+                                        {...(selectedPackId === pack.id ? { "data-selected": "" } : {})}
+                                    >
+                                        {pack.name} ({pack.stickers.length})
+                                    </button>
+                                ))}
+                            </div>
+                        </div>
+
+                        <div
+                            className="rounded-xl p-3 flex flex-col gap-1.5"
+                            style={{ background: "color-mix(in srgb, var(--c-icon) 6%, transparent)" }}
+                        >
+                            {scanning ? (
+                                <div className="ts-12 text-[var(--c-text)] opacity-75">正在扫描已存逐帧缓存...</div>
+                            ) : (
+                                <>
+                                    <div className="ts-13 font-semibold text-[var(--c-text-title)]">
+                                        GIF 动图 {candidates.length} 张 · 已存逐帧 {cachedCount} 张 · 待处理 {pendingCandidates.length} 张
+                                    </div>
+                                    <div className="ts-11 text-[var(--c-text)] opacity-65">
+                                        {staticCount > 0 ? `另有静态图 ${staticCount} 张无需拆帧；` : ""}
+                                        存完后聊天触发回复将只读本地缓存，绝不现场联网卡住。
+                                    </div>
+                                </>
+                            )}
+                        </div>
+
+                        {stats && (
+                            <div className="flex flex-col gap-1.5">
+                                <div className="flex items-center justify-between ts-12 text-[var(--c-text)]">
+                                    <span>{running ? `正在处理 ${stats.done}/${stats.total}...` : `处理结束 ${stats.done}/${stats.total}`}</span>
+                                    <span>{progressPct}%</span>
+                                </div>
+                                <div className="w-full h-2 rounded-full overflow-hidden bg-black/10 dark:bg-white/10">
+                                    <div
+                                        className="h-full transition-all duration-200"
+                                        style={{ width: `${progressPct}%`, background: "var(--c-icon-active)" }}
+                                    />
+                                </div>
+                                <div className="ts-11 text-[var(--c-text)] opacity-75">
+                                    新存储 {stats.converted} · 已有缓存 {stats.alreadyCached}
+                                    {stats.notGif > 0 ? ` · 非动图 ${stats.notGif}` : ""}
+                                    {stats.failed > 0 ? ` · 失败 ${stats.failed}` : ""}
+                                </div>
+                            </div>
+                        )}
+
+                        {failures.length > 0 && (
+                            <div className="flex flex-col gap-1.5">
+                                <div className="ts-12 font-semibold" style={{ color: "var(--c-danger)" }}>
+                                    失败明细（共 {failures.length} 张）
+                                </div>
+                                <div className="max-h-[160px] overflow-y-auto flex flex-col gap-2 pr-1">
+                                    {failures.map((item) => (
+                                        <div
+                                            key={item.id}
+                                            className="rounded-lg p-2 ts-11 flex flex-col gap-0.5"
+                                            style={{ background: "color-mix(in srgb, var(--c-danger) 8%, transparent)" }}
+                                        >
+                                            <div className="font-semibold text-[var(--c-text-title)] truncate">
+                                                [{item.packName}] {item.name}
+                                            </div>
+                                            <div style={{ color: "var(--c-danger)" }}>{item.reason}</div>
+                                            {/^https?:\/\//i.test(item.ref) && (
+                                                <div className="opacity-60 truncate text-[var(--c-text)]">{item.ref}</div>
+                                            )}
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+                        )}
+                    </div>
+                </div>
+
+                <div className="modal-footer">
+                    {running ? (
+                        <button
+                            type="button"
+                            className="ui-btn ui-btn-ghost"
+                            onClick={() => { stopRequestedRef.current = true; }}
+                        >
+                            停止
+                        </button>
+                    ) : (
+                        <button type="button" className="ui-btn ui-btn-ghost" onClick={onClose}>关闭</button>
+                    )}
+
+                    {!running && failures.length > 0 && (
+                        <button
+                            type="button"
+                            className="ui-btn ui-btn-ghost"
+                            onClick={() => { void runPrebake(true); }}
+                        >
+                            重试失败 ({failures.length})
+                        </button>
+                    )}
+
+                    <button
+                        type="button"
+                        className="ui-btn ui-btn-primary"
+                        disabled={running || scanning || pendingCandidates.length === 0}
+                        onClick={() => { void runPrebake(false); }}
+                    >
+                        {running
+                            ? `存储中 (${stats?.done ?? 0}/${stats?.total ?? 0})`
+                            : pendingCandidates.length === 0
+                                ? "已全部存完"
+                                : `一键存储 (${pendingCandidates.length})`}
                     </button>
                 </div>
             </div>
