@@ -185,6 +185,112 @@ function normalizeNativeToolMessageAdjacency(messages: LlmRequestMessage[]): Llm
     return result;
 }
 
+function hasNonEmptyMessageContent(content: string | LLMContentPart[]): boolean {
+    if (typeof content === "string") return content.trim().length > 0;
+    return content.some((part) => part.type === "image_url" || (part.type === "text" && part.text.trim().length > 0));
+}
+
+/**
+ * Gemini（含 OpenAI 兼容反代转 Gemini）严格要求：
+ * 每一条带 functionCall / tool_calls 的 model/assistant 回合，在忽略会被提取进
+ * systemInstruction 的 system 消息后，前面紧邻的必须是「非空 user 回合」或「tool/functionResponse 回合」，
+ * 绝不能紧跟在另一条 assistant 回合之后或没有任何前置 user 回合。
+ *
+ * 在 normalizeNativeToolMessageAdjacency 保证「tool_calls 后面紧跟 tool」之后执行：
+ * 1. 先把紧贴在 tool_calls 前、且中间没有被其他角色隔开的连续纯文本 assistant 气泡并入该条 tool_calls；
+ * 2. 若忽略中间的 system 消息后，前面仍无合法的 user/tool（例如前面仍是 assistant、或为空白 user、或开局就是工具调用），
+ *    在 tool_calls 前原位补一条轻量的 user 过渡回合（"[继续]"），绝不打乱 tool_calls 与其后 tool 结果的紧邻关系。
+ */
+export function normalizeNativeToolTurnOrdering(messages: LlmRequestMessage[]): LlmRequestMessage[] {
+    if (!messages.some((message) => message.role === "assistant" && message.toolCalls?.length)) {
+        return messages;
+    }
+
+    const out: LlmRequestMessage[] = [];
+    for (const message of messages) {
+        if (message.role !== "assistant" || !message.toolCalls?.length) {
+            out.push(message);
+            continue;
+        }
+
+        let current = message;
+        while (out.length > 0) {
+            const tail = out[out.length - 1];
+            if (tail.role !== "assistant" || tail.toolCalls?.length) break;
+            out.pop();
+            const mergedContent = [tail.content.trim(), current.content.trim()].filter(Boolean).join("\n\n");
+            current = {
+                ...current,
+                content: mergedContent,
+                reasoning: current.reasoning || tail.reasoning,
+                openRouterReasoningDetails: current.openRouterReasoningDetails || tail.openRouterReasoningDetails,
+                marker: mergeAdapterMarkers(tail.marker, current.marker),
+            };
+        }
+
+        let prevNonSystem: LlmRequestMessage | null = null;
+        for (let idx = out.length - 1; idx >= 0; idx -= 1) {
+            if (out[idx].role === "system") continue;
+            prevNonSystem = out[idx];
+            break;
+        }
+
+        const hasValidPrecedingTurn = Boolean(
+            prevNonSystem
+            && (
+                prevNonSystem.role === "tool"
+                || (prevNonSystem.role === "user" && hasNonEmptyMessageContent(prevNonSystem.content))
+            ),
+        );
+
+        if (!hasValidPrecedingTurn) {
+            out.push({
+                role: "user",
+                content: "[继续]",
+                marker: "protocol:user-before-tool-call",
+            });
+        }
+
+        out.push(current);
+    }
+
+    return out;
+}
+
+function mergeAdapterMarkers(base?: string, next?: string): string | undefined {
+    const parts = [base, next]
+        .flatMap((value) => (value ? value.split(" + ") : []))
+        .map((part) => part.trim())
+        .filter(Boolean);
+    if (parts.length === 0) return undefined;
+    return Array.from(new Set(parts)).join(" + ");
+}
+
+/**
+ * 在携带原生工具定义向 Gemini（含 OpenAI 反代）发起请求时，保证忽略末尾 system 后
+ * 最后一条非 system 消息是 user 或 tool，防止后台主动联系 / 续写时以 model 回合结尾触发 400。
+ */
+function ensureGeminiEndsWithUserOrToolTurn(messages: LlmRequestMessage[]): LlmRequestMessage[] {
+    let lastNonSystem: LlmRequestMessage | null = null;
+    for (let idx = messages.length - 1; idx >= 0; idx -= 1) {
+        if (messages[idx].role === "system") continue;
+        lastNonSystem = messages[idx];
+        break;
+    }
+    const validTail = Boolean(
+        lastNonSystem
+        && (
+            lastNonSystem.role === "tool"
+            || (lastNonSystem.role === "user" && hasNonEmptyMessageContent(lastNonSystem.content))
+        ),
+    );
+    if (validTail) return messages;
+    return [
+        ...messages,
+        { role: "user", content: "[继续]", marker: "protocol:gemini-user-turn" },
+    ];
+}
+
 function ensureProviderHasUserMessage(messages: LlmRequestMessage[]): LlmRequestMessage[] {
     if (messages.some((message) => message.role === "user")) return messages;
 
@@ -256,7 +362,16 @@ export function buildProviderRequest(
     // 图像识别关闭时的总闸：无论哪条路径塞入了 image_url part，一律降级为
     // "[图片]" 文本，避免不支持视觉的模型（如 DeepSeek）收到 multipart 返回 400。
     const guardedMessages = config.enableImageRecognition === true ? messages : stripVisionParts(messages);
-    const providerMessages = sanitizeMessageToolCalls(ensureProviderHasUserMessage(normalizeNativeToolMessageAdjacency(guardedMessages)));
+    let providerMessages = sanitizeMessageToolCalls(
+        ensureProviderHasUserMessage(
+            normalizeNativeToolTurnOrdering(
+                normalizeNativeToolMessageAdjacency(guardedMessages),
+            ),
+        ),
+    );
+    if (options.tools?.length && shouldStringifyToolSchemaEnums(config, baseUrl)) {
+        providerMessages = ensureGeminiEndsWithUserOrToolTurn(providerMessages);
+    }
 
     if (providerKind === "anthropic") {
         return buildAnthropicRequest(config, preset, baseUrl, providerMessages, options);
