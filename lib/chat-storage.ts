@@ -140,6 +140,7 @@ export type ChatMessage = {
         quotePreview?: string;    // 引用消息预览文本
         quoteRole?: ChatMessageRole; // 引用消息的 role
         stickerUrl?: string;      // 表情包图片路径
+        stickerStoryboardFrames?: number; // 仅提示词组装临时使用：GIF 拆帧拼图格数
         diceFace?: number;        // 骰子点数（1-6），气泡翻滚后定格并与全屏动效一致
         pokeSender?: string;      // 拍一拍发起人名字
         pokeTarget?: string;      // 拍一拍目标名字

@@ -15,10 +15,15 @@ import {
     setLastSummarizedTimestamp,
     incrementCoreMemoryCounter,
 } from "./memory-storage";
-import { resolveAuxiliaryApiConfig } from "./settings-storage";
-import { loadNativeTimeline, formatTimelineForSummarization, filterTimelineByAllowedSources } from "./short-term-assembler";
+import { resolveAuxiliaryApiConfig, resolveUserIdentity } from "./settings-storage";
+import {
+    loadNativeTimeline,
+    filterTimelineByAllowedSources,
+    formatTimelineEntryForSummarization,
+} from "./short-term-assembler";
+import { buildMultimodalTimelineForMemory } from "./memory-multimodal";
 import { generateEmbedding, resolveEmbeddingModel } from "./memory-embedding";
-import { simpleLLMCall } from "./api-helpers";
+import { simpleLLMCallWithMediaFallback } from "./api-helpers";
 import { maybeRunCoreMemoryPipeline } from "./core-memory-builder";
 import { isComplexMemoryEnabled } from "./complex-memory/config";
 import { validateSummaryOutput } from "./complex-memory/output-guard";
@@ -92,24 +97,33 @@ export async function runSummarizationPipeline(
         return { success: false, error: allEntries.length === 0 ? "没有可总结的事件" : "事件不足 4 条" };
     }
 
-    const formatted = formatTimelineForSummarization(allEntries);
-    if (!formatted) return { success: false, error: "格式化事件数据失败" };
+    const earliest = allEntries[0]?.timestamp;
+    const latest = allEntries[allEntries.length - 1]?.timestamp;
+    if (!earliest || !latest) return { success: false, error: "格式化事件数据失败" };
 
-    const { eventsText, earliest, latest } = formatted;
+    const mm = await buildMultimodalTimelineForMemory(
+        allEntries,
+        characterId,
+        (entry) => formatTimelineEntryForSummarization(entry),
+    );
+    const eventsText = mm.eventsText;
+    const userName = resolveUserIdentity(characterId)?.name?.trim() || "用户";
 
     // Use user-editable prompt template from config, with placeholder substitution
     const promptTemplate = config.summarizationPrompt?.trim() || DEFAULT_SUMMARIZATION_PROMPT;
     const summaryPrompt = promptTemplate
         .replace(/\{\{char\}\}/gi, characterName)
+        .replace(/\{\{user\}\}/gi, userName)
         .replace(/\{\{earliest\}\}/gi, earliest)
         .replace(/\{\{latest\}\}/gi, latest)
         .replace(/\{\{events\}\}/gi, eventsText);
 
-    // Call LLM for summarization — compatible with all providers
+    // Call LLM for summarization — compatible with all providers (带附图并在纯文本模型时自动降级)
     // label 用于在「底层调用大模型日志」中标识这是记忆总结调用
-    const result = await simpleLLMCall(
+    const result = await simpleLLMCallWithMediaFallback(
         apiConfig,
-        [{ role: "user", content: summaryPrompt }],
+        summaryPrompt,
+        mm.attachments,
         { temperature: 0.3, label: `记忆总结·${characterName}` },
     );
 

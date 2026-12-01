@@ -9,7 +9,7 @@ import {
     getLastCoreSummarizedTimestamp,
     setLastCoreSummarizedTimestamp,
 } from "./memory-storage";
-import { resolveAuxiliaryApiConfig } from "./settings-storage";
+import { resolveAuxiliaryApiConfig, resolveUserIdentity } from "./settings-storage";
 import { simpleLLMCall } from "./api-helpers";
 import { isComplexMemoryEnabled } from "./complex-memory/config";
 
@@ -75,9 +75,11 @@ export async function runCoreMemoryPipeline(
     if (!formatted) return { success: false, error: "格式化核心记忆数据失败" };
 
     const { eventsText, earliest, latest } = formatted;
+    const userName = resolveUserIdentity(characterId)?.name?.trim() || "用户";
     const promptTemplate = config.coreMemoryPrompt?.trim() || DEFAULT_CORE_MEMORY_PROMPT;
     const prompt = promptTemplate
         .replace(/\{\{char\}\}/gi, characterName)
+        .replace(/\{\{user\}\}/gi, userName)
         .replace(/\{\{earliest\}\}/gi, earliest)
         .replace(/\{\{latest\}\}/gi, latest)
         .replace(/\{\{events\}\}/gi, eventsText)

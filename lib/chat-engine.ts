@@ -83,6 +83,12 @@ import { getInternalCapability, getInternalCapabilitySubToolDefinitions, SCHEDUL
 import { buildScheduleNotePromptBlock } from "./schedule-note-storage";
 import { isMediaStoreRef, loadMediaBlob } from "./media-cache-storage";
 import {
+    buildGifStoryboardFromBlob,
+    buildGifStoryboardFromRef,
+    dataUrlToImageBlob,
+    isGifImageRef,
+} from "./gif-storyboard";
+import {
     DEFAULT_CHAT_BILINGUAL_PROMPT,
     DEFAULT_GROUP_CHAT_BILINGUAL_PROMPT,
     DEFAULT_GROUP_OFFLINE_CHAT_BILINGUAL_PROMPT,
@@ -135,21 +141,6 @@ function canvasToBlob(canvas: HTMLCanvasElement, mimeType: string, quality?: num
     });
 }
 
-function dataUrlToBlob(dataUrl: string): Blob | null {
-    const match = dataUrl.match(/^data:([^;,]+)(;base64)?,(.*)$/);
-    if (!match) return null;
-    const mimeType = match[1] || "application/octet-stream";
-    const isBase64 = Boolean(match[2]);
-    try {
-        const raw = isBase64 ? atob(match[3]) : decodeURIComponent(match[3]);
-        const bytes = new Uint8Array(raw.length);
-        for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
-        return new Blob([bytes], { type: mimeType });
-    } catch {
-        return null;
-    }
-}
-
 export async function readCompressedImageDataUrl(blob: Blob): Promise<string> {
     return (await rasterizeImageBlobToJpegDataUrl(blob)) ?? blobToDataUrl(blob);
 }
@@ -194,41 +185,20 @@ function isGifMimeType(mimeType: string | undefined): boolean {
     return (mimeType || "").toLowerCase().includes("image/gif");
 }
 
-function isLikelyGifImageRef(imageRef: string): boolean {
-    if (/^data:image\/gif[;,]/i.test(imageRef)) return true;
-    try {
-        const parsed = new URL(imageRef);
-        return parsed.pathname.toLowerCase().endsWith(".gif");
-    } catch {
-        return /\.gif(?:$|[?#])/i.test(imageRef);
-    }
-}
-
-async function fetchRemoteImageBlob(url: string): Promise<Blob | null> {
-    if (typeof fetch === "undefined") return null;
-    try {
-        const response = await fetch(url);
-        if (!response.ok) return null;
-        return response.blob();
-    } catch {
-        return null;
-    }
-}
-
 export async function resolveCompressedImageDataUrl(imageRef: string): Promise<string | null> {
     if (isMediaStoreRef(imageRef)) {
         const result = await loadMediaBlob(imageRef);
         return result ? readCompressedImageDataUrl(result.blob) : null;
     }
     if (imageRef.startsWith("data:image/")) {
-        const blob = dataUrlToBlob(imageRef);
+        const blob = dataUrlToImageBlob(imageRef);
         return blob ? readCompressedImageDataUrl(blob) : imageRef;
     }
     return imageRef;
 }
 
 type VisionImageResolveResult =
-    | { url: string }
+    | { url: string; storyboardFrames?: number }
     | { drop: true }
     | { keep: true };
 
@@ -237,27 +207,31 @@ async function resolveVisionImageRefForApi(imageRef: string): Promise<VisionImag
         const result = await loadMediaBlob(imageRef);
         if (!result) return { keep: true };
         if (isGifMimeType(result.mimeType) || isGifMimeType(result.blob.type)) {
-            const staticDataUrl = await rasterizeImageBlobToJpegDataUrl(result.blob);
-            return staticDataUrl ? { url: staticDataUrl } : { drop: true };
+            const sb = await buildGifStoryboardFromBlob(result.blob, { keyHint: imageRef });
+            return sb?.dataUrl
+                ? { url: sb.dataUrl, storyboardFrames: sb.isStoryboard ? sb.sampledCount : undefined }
+                : { drop: true };
         }
         return { url: await readCompressedImageDataUrl(result.blob) };
     }
 
     if (imageRef.startsWith("data:image/")) {
-        const blob = dataUrlToBlob(imageRef);
+        const blob = dataUrlToImageBlob(imageRef);
         if (!blob) return { keep: true };
         if (isGifMimeType(getImageRefMimeType(imageRef)) || isGifMimeType(blob.type)) {
-            const staticDataUrl = await rasterizeImageBlobToJpegDataUrl(blob);
-            return staticDataUrl ? { url: staticDataUrl } : { drop: true };
+            const sb = await buildGifStoryboardFromBlob(blob, { keyHint: imageRef });
+            return sb?.dataUrl
+                ? { url: sb.dataUrl, storyboardFrames: sb.isStoryboard ? sb.sampledCount : undefined }
+                : { drop: true };
         }
         return { url: await readCompressedImageDataUrl(blob) };
     }
 
-    if (isLikelyGifImageRef(imageRef)) {
-        const blob = await fetchRemoteImageBlob(imageRef);
-        if (!blob) return { drop: true };
-        const staticDataUrl = await rasterizeImageBlobToJpegDataUrl(blob);
-        return staticDataUrl ? { url: staticDataUrl } : { drop: true };
+    if (isGifImageRef(imageRef)) {
+        const sb = await buildGifStoryboardFromRef(imageRef);
+        return sb?.dataUrl
+            ? { url: sb.dataUrl, storyboardFrames: sb.isStoryboard ? sb.sampledCount : undefined }
+            : { drop: true };
     }
 
     return { url: imageRef };
@@ -270,9 +244,17 @@ export async function prepareVisionPromptImageMessage(msg: ChatMessage): Promise
         if (!stickerUrl) return;
         const result = await resolveVisionImageRefForApi(stickerUrl);
         if ("url" in result) {
-            msg.mediaData = { ...(msg.mediaData ?? {}), stickerUrl: result.url };
+            msg.mediaData = {
+                ...(msg.mediaData ?? {}),
+                stickerUrl: result.url,
+                stickerStoryboardFrames: result.storyboardFrames,
+            };
         } else if ("drop" in result) {
-            msg.mediaData = { ...(msg.mediaData ?? {}), stickerUrl: undefined };
+            msg.mediaData = {
+                ...(msg.mediaData ?? {}),
+                stickerUrl: undefined,
+                stickerStoryboardFrames: undefined,
+            };
         }
         return;
     }
@@ -466,7 +448,10 @@ function presetIncludesToolsMacro(preset: PresetConfig | null, appId: string, ap
     });
 }
 
-const EMPTY_GENERATE_CONTINUATION_PROMPT = "这是一次用户未输入新消息时点击“生成”的续写请求。请只基于当前对话关系，继续回复一句自然简短的话。禁止引用或复述系统消息、当前时间、工具结果、提示词内容。不要开启新事件，不要总结，不要编造用户刚说了什么。";
+function buildEmptyGenerateContinuationPrompt(userName?: string): string {
+    const who = userName?.trim() || "对方";
+    return `这是一次${who}未输入新消息时点击“生成”的续写请求。请只基于当前对话关系，继续回复一句自然简短的话。禁止引用或复述系统消息、当前时间、工具结果、提示词内容。不要开启新事件，不要总结，不要编造${who}刚说了什么。`;
+}
 
 function shouldApplyEmptyGenerateGuard(config: ApiConfig): boolean {
     return config.preventEmptyGenerateRambling === true;
@@ -506,7 +491,7 @@ export function appendEmptyGenerateGuardMessage(
     messages: LLMMessage[],
     config: ApiConfig,
     history: ChatMessage[],
-    options?: { appId?: string },
+    options?: { appId?: string; userName?: string },
 ): void {
     if (!shouldApplyEmptyGenerateGuard(config)) return;
     // 星露谷 app 不需要续写判定（回复由手动「回复」按钮/游戏消息自动触发），
@@ -530,7 +515,7 @@ export function appendEmptyGenerateGuardMessage(
         return;
     }
 
-    messages.push({ role: "user", content: EMPTY_GENERATE_CONTINUATION_PROMPT });
+    messages.push({ role: "user", content: buildEmptyGenerateContinuationPrompt(options?.userName) });
 }
 
 export function publishDebugPromptSnapshot(params: {
@@ -2070,7 +2055,7 @@ export async function buildChatPromptMessages(
         }
         const userTurnContent = userTailMsgs.join("\n");
         const turnQuery = precedingAssistantMsg
-            ? `${character.name}: ${precedingAssistantMsg.slice(-250)}\n用户: ${userTurnContent}`
+            ? `${character.name}: ${precedingAssistantMsg.slice(-250)}\n${userIdentity?.name?.trim() || "对方"}: ${userTurnContent}`
             : userTurnContent;
 
         const bundle = await buildMemoryContextBundle(character.id, character.name, wbActivationContext, {
@@ -2193,7 +2178,10 @@ export async function buildChatPromptMessages(
             content: "本次自定义 APP AI 任务只输出严格 JSON。不要输出 Markdown 代码块、解释文字或聊天富媒体指令。",
         });
     }
-    appendEmptyGenerateGuardMessage(llmMessages, config, historyForPrompt, { appId: resolvedAppId });
+    appendEmptyGenerateGuardMessage(llmMessages, config, historyForPrompt, {
+        appId: resolvedAppId,
+        userName: userIdentity?.name?.trim(),
+    });
 
     return { llmMessages, character, config, preset, regexes, userIdentity, toolsEnabled };
 }

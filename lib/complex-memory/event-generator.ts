@@ -2,9 +2,10 @@
 // 复杂记忆系统 · L2 事件记忆生成与向量化。
 // 读取水位线之后的时间线 → LLM 压缩为第一人称叙事 → 向量化 → 入库 → 镜像 float。
 
-import { simpleLLMCall } from "../api-helpers";
+import { simpleLLMCall, simpleLLMCallWithMediaFallback } from "../api-helpers";
 import { resolveAuxiliaryApiConfig } from "../settings-storage";
-import { formatTimelineForSummarization, type NativeTimelineEntry } from "../short-term-assembler";
+import { formatTimelineEntryForSummarization, type NativeTimelineEntry } from "../short-term-assembler";
+import { buildMultimodalTimelineForMemory } from "../memory-multimodal";
 import { generateEmbedding, resolveEmbeddingModel } from "../memory-embedding";
 import {
   acquireGenerationLock,
@@ -185,21 +186,27 @@ async function generateEventForWindow(
   opts?: { suppressMirror?: boolean; migrated?: boolean; contextDate?: string },
 ): Promise<{ event: ComplexEvent | null; error?: string }> {
   const config = loadComplexMemoryConfig();
-  const formatted = formatTimelineForSummarization(windowEntries);
-  if (!formatted) return { event: null, error: "窗口素材为空，无法生成" };
+  if (windowEntries.length === 0) return { event: null, error: "窗口素材为空，无法生成" };
+  const earliest = windowEntries[0].timestamp;
+  const latest = windowEntries[windowEntries.length - 1].timestamp;
 
   // 注入参考上下文：人设/规则/user人设/世界观 + 核心记忆 + 活跃周期 + 昨日日记（与正常生成机制一致）
   const ctx = buildGenerationContext(characterId);
-  const [coreView, activePeriods] = await Promise.all([
+  const [coreView, activePeriods, mm] = await Promise.all([
     getCurrentCoreView(characterId),
     loadActivePeriods(characterId),
+    buildMultimodalTimelineForMemory(
+      windowEntries,
+      characterId,
+      (entry) => formatTimelineEntryForSummarization(entry),
+    ),
   ]);
   const coreText = coreView.text;
   const periodsText = activePeriods.map((p) => `【${p.title}】${p.startTime} 起${p.endTime ? `至 ${p.endTime}` : "至今"}：${p.summary}`).join("\n");
   // 昨日日记：正常机制读真实日历昨天；迁移回放时读「窗口时间点的前一天」，保持与当时一致
   const yesterdayDaily = await getDaily(characterId, opts?.contextDate ? prevDateStr(opts.contextDate) : dateString(-1));
 
-  const { eventsText, earliest, latest } = formatted;
+  const eventsText = mm.eventsText;
   // 给模型看本地时间而非 UTC 尾缀 Z，避免模型把时间跨度写错/换算错位
   const localEarliest = formatLocalDateTime(earliest);
   const localLatest = formatLocalDateTime(latest);
@@ -207,7 +214,7 @@ async function generateEventForWindow(
   const prompt = renderMemoryPrompt(template, characterName, getUserName(characterId), {
     earliest: localEarliest,
     latest: localLatest,
-    eventCount: String(formatted.count),
+    eventCount: String(windowEntries.length),
     length: String(targetLength),
     events: eventsText,
     persona: ctx.persona,
@@ -223,9 +230,10 @@ async function generateEventForWindow(
   const apiConfig = resolveAuxiliaryApiConfig("complexMemoryApiConfigId");
   if (!apiConfig) return { event: null, error: "未配置复杂记忆生成 API" };
 
-  const result = await simpleLLMCall(
+  const result = await simpleLLMCallWithMediaFallback(
     apiConfig,
-    [{ role: "user", content: prompt }],
+    prompt,
+    mm.attachments,
     { temperature: 0.3, label: `复杂记忆·事件·${characterName}` },
   );
   // 投喂审计：记录本次事件生成实际发给模型的完整 prompt
@@ -288,7 +296,7 @@ async function generateEventForWindow(
     importanceScore: parsed.importanceScore,
     embedding,
     // 原始素材截断存储（供查看器回查「总结的原始记录」）
-    sourceMaterials: capSourceMaterials(eventsText),
+    sourceMaterials: capSourceMaterials(mm.plainEventsText),
     migrated: opts?.migrated === true ? true : undefined,
     lastAccessedAt: now,
     createdAt: now,
@@ -297,7 +305,7 @@ async function generateEventForWindow(
 
   if (config.mirrorToFloatEnabled && !opts?.suppressMirror) {
     try {
-      await mirrorEventToFloat(event, { earliest, latest, entryCount: formatted.count });
+      await mirrorEventToFloat(event, { earliest, latest, entryCount: windowEntries.length });
     } catch (err) {
       console.warn("[ComplexMemory] 事件镜像 float 失败（不影响事件本身入库）:", err);
     }

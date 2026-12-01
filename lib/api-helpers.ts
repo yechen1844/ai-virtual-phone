@@ -10,6 +10,51 @@ const SIMPLE_ANTHROPIC_AUTO_MAX_TOKENS = 8192;
 /** simpleLLMCall 默认请求超时：LLM 挂起时终止并报错，避免生成任务无限等待。 */
 const SIMPLE_LLM_TIMEOUT_MS = 120_000;
 
+export type SimpleLLMContentPart =
+    | { type: "text"; text: string }
+    | { type: "image_url"; image_url: { url: string } };
+
+export type SimpleLLMMessage = {
+    role: string;
+    content: string | SimpleLLMContentPart[];
+};
+
+function summarizeContentForLog(content: string | SimpleLLMContentPart[]): string {
+    if (typeof content === "string") return content;
+    return content
+        .map(part => (part.type === "text" ? part.text : "[附图]"))
+        .join("\n");
+}
+
+function parseBase64DataUrl(url: string): { mimeType: string; data: string } | null {
+    const match = url.match(/^data:([^;,]+);base64,(.+)$/i);
+    if (!match) return null;
+    return { mimeType: match[1], data: match[2] };
+}
+
+function toAnthropicContent(content: string | SimpleLLMContentPart[]): string | unknown[] {
+    if (typeof content === "string") return content;
+    return content.flatMap<unknown>((part) => {
+        if (part.type === "text") return part.text ? [{ type: "text", text: part.text }] : [];
+        const parsed = parseBase64DataUrl(part.image_url.url);
+        if (!parsed) return [{ type: "text", text: "[附图: 外部链接暂未转编码]" }];
+        return [{
+            type: "image",
+            source: { type: "base64", media_type: parsed.mimeType, data: parsed.data },
+        }];
+    });
+}
+
+function toGeminiParts(content: string | SimpleLLMContentPart[]): unknown[] {
+    if (typeof content === "string") return content ? [{ text: content }] : [];
+    return content.flatMap<unknown>((part) => {
+        if (part.type === "text") return part.text ? [{ text: part.text }] : [];
+        const parsed = parseBase64DataUrl(part.image_url.url);
+        if (!parsed) return [{ text: "[附图: 外部链接暂未转编码]" }];
+        return [{ inlineData: { mimeType: parsed.mimeType, data: parsed.data } }];
+    });
+}
+
 /**
  * Resolve the base URL for an API config.
  * Priority: user-configured baseUrl > provider default.
@@ -126,7 +171,7 @@ export function isNativeGoogleApi(config: ApiConfig): boolean {
  */
 export async function simpleLLMCall(
     config: ApiConfig,
-    messages: { role: string; content: string }[],
+    messages: SimpleLLMMessage[],
     options?: {
         temperature?: number;
         max_tokens?: number;
@@ -175,12 +220,12 @@ export async function simpleLLMCall(
             fetchUrl = `${baseUrl.replace(/\/$/, "")}/messages`;
             const anthropicMessages = messages
                 .filter(m => m.role !== "system")
-                .map(m => ({ role: m.role === "assistant" ? "assistant" : "user", content: m.content }));
+                .map(m => ({ role: m.role === "assistant" ? "assistant" : "user", content: toAnthropicContent(m.content) }));
             const systemMsg = messages.find(m => m.role === "system");
             body = JSON.stringify({
                 model: config.defaultModel,
                 messages: anthropicMessages,
-                ...(systemMsg ? { system: systemMsg.content } : {}),
+                ...(systemMsg ? { system: summarizeContentForLog(systemMsg.content) } : {}),
                 temperature,
                 // Anthropic requires max_tokens. Keep this helper aligned with
                 // the main chat engine instead of silently capping output low.
@@ -193,7 +238,7 @@ export async function simpleLLMCall(
             delete headers["Authorization"];
             const parts = messages.map(m => ({
                 role: m.role === "assistant" ? "model" : "user",
-                parts: [{ text: m.content }],
+                parts: toGeminiParts(m.content),
             }));
             body = JSON.stringify({
                 contents: parts,
@@ -236,7 +281,7 @@ export async function simpleLLMCall(
                 source: "background",
                 model: config.defaultModel,
                 durationMs: durationMs(),
-                messages: messages.map(m => ({ role: m.role, content: m.content })),
+                messages: messages.map(m => ({ role: m.role, content: summarizeContentForLog(m.content) })),
                 rawResponse: `[API 错误 ${res.status}] ${errText.slice(0, 2000)}`,
             });
             return { content: null, error: `API 错误 ${res.status}: ${errText.slice(0, 200)}` };
@@ -257,7 +302,7 @@ export async function simpleLLMCall(
             source: "background",
             model: config.defaultModel,
             durationMs: durationMs(),
-            messages: messages.map(m => ({ role: m.role, content: m.content })),
+            messages: messages.map(m => ({ role: m.role, content: summarizeContentForLog(m.content) })),
             rawResponse: content ?? describeEmptyLLMResponse(data, finishReason, wasTruncated, config),
             usage: extractUsage(data),
         });
@@ -275,13 +320,54 @@ export async function simpleLLMCall(
             source: "background",
             model: config.defaultModel,
             durationMs: durationMs(),
-            messages: messages.map(m => ({ role: m.role, content: m.content })),
+            messages: messages.map(m => ({ role: m.role, content: summarizeContentForLog(m.content) })),
             rawResponse: `[请求失败] ${err instanceof Error ? err.message : String(err)}`,
         });
         return { content: null, error: `请求失败: ${err instanceof Error ? err.message : String(err)}` };
     } finally {
         if (timeoutTimer) clearTimeout(timeoutTimer);
     }
+}
+
+export type SimpleLLMImageAttachment = {
+    caption: string;
+    dataUrl: string;
+};
+
+/**
+ * 带图调用 simpleLLMCall；若附带图片但模型/代理拒收报错，自动降级为纯文本重试一次，
+ * 保证总结任务在任何模型配置下都不会因附图而彻底失败。
+ */
+export async function simpleLLMCallWithMediaFallback(
+    config: ApiConfig,
+    promptText: string,
+    attachments: SimpleLLMImageAttachment[],
+    options?: Parameters<typeof simpleLLMCall>[2],
+): Promise<Awaited<ReturnType<typeof simpleLLMCall>>> {
+    if (!attachments.length) {
+        return simpleLLMCall(config, [{ role: "user", content: promptText }], options);
+    }
+
+    const parts: SimpleLLMContentPart[] = [{ type: "text", text: promptText }];
+    for (const att of attachments) {
+        parts.push({ type: "text", text: att.caption });
+        parts.push({ type: "image_url", image_url: { url: att.dataUrl } });
+    }
+
+    const primary = await simpleLLMCall(config, [{ role: "user", content: parts }], options);
+    if (primary.content || options?.signal?.aborted) {
+        return primary;
+    }
+
+    console.warn("[simpleLLMCallWithMediaFallback] Multimodal call failed, retrying text-only:", primary.error);
+    return simpleLLMCall(
+        config,
+        [{ role: "user", content: promptText }],
+        {
+            ...options,
+            label: options?.label ? `${options.label}·纯文回退` : undefined,
+        },
+    );
 }
 
 export function extractUsage(data: Record<string, unknown>): { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } | undefined {

@@ -52,6 +52,42 @@ function formatPhotoDirectiveForPrompt(msg: ChatMessage): string {
     return `[照片:${mode}:${description}]`;
 }
 
+export type NativeTimelineMediaItem = {
+    kind: "image" | "sticker";
+    url?: string;
+    label?: string;
+    stickerCharId?: string;
+    dedupKey: string;
+};
+
+function extractChatMessageMediaForTimeline(
+    msg: ChatMessage,
+    fallbackCharId?: string,
+): NativeTimelineMediaItem[] | undefined {
+    if (msg.mediaType === "image" && msg.mediaUrl?.trim()) {
+        const url = msg.mediaUrl.trim();
+        return [{ kind: "image", url, label: msg.mediaData?.label, dedupKey: `img:${url}` }];
+    }
+    if (msg.mediaType === "media_file" && msg.mediaData?.fileType === "image" && msg.mediaUrl?.trim()) {
+        const url = msg.mediaUrl.trim();
+        return [{ kind: "image", url, label: msg.mediaData?.fileName, dedupKey: `img:${url}` }];
+    }
+    if (msg.mediaType === "sticker") {
+        const stickerUrl = (msg.mediaData?.stickerUrl || msg.mediaUrl || "").trim();
+        const label = (msg.mediaData?.label || "").trim();
+        const keyPart = stickerUrl || label;
+        if (!keyPart) return undefined;
+        return [{
+            kind: "sticker",
+            ...(stickerUrl ? { url: stickerUrl } : {}),
+            ...(label ? { label } : {}),
+            stickerCharId: msg.senderCharacterId || fallbackCharId,
+            dedupKey: `sticker:${label || stickerUrl}`,
+        }];
+    }
+    return undefined;
+}
+
 export type NativeTimelineEntry = {
     id: string;
     sourceApp: "chat" | "moments" | "story" | "vn" | "map" | "game" | "diary" | "xiaohongshu" | "interview_magazine" | "cocreate" | "checkphone" | "custom_app" | "stardew";
@@ -63,6 +99,7 @@ export type NativeTimelineEntry = {
     groupName?: string;      // for group chat: display name of the group
     timestamp: string; // ISO date
     content: string;   // formatted content for display / summarization
+    media?: NativeTimelineMediaItem[];
     momentsMeta?: NativeMomentMeta;
     customAppId?: string;
     customAppName?: string;
@@ -290,6 +327,7 @@ export function loadNativeTimeline(
 
             if (!content.trim()) continue;
 
+            const media = extractChatMessageMediaForTimeline(msg, gs.participantIds?.[0] || characterId);
             entries.push({
                 id: msg.id,
                 sourceApp: "chat",
@@ -298,6 +336,7 @@ export function loadNativeTimeline(
                 groupName: gs.groupName || "群聊",
                 timestamp: msg.createdAt,
                 content: `${msgLabel} ${sender}: ${content}`,
+                ...(media ? { media } : {}),
             });
         }
     }
@@ -417,12 +456,14 @@ export function loadNativeTimeline(
             const feedContent = applyTranslationFeedMode(content.trim(), translationMode);
             if (!feedContent.trim()) continue;
 
+            const media = extractChatMessageMediaForTimeline(msg, characterId);
             entries.push({
                 id: msg.id,
                 sourceApp: "chat",
                 sourceDetail: "direct",
                 timestamp: msg.createdAt,
                 content: `${msgLabel} ${sender}: ${feedContent}`,
+                ...(media ? { media } : {}),
             });
         }
     }
@@ -532,6 +573,9 @@ export function loadNativeTimeline(
             });
         }
 
+        const momentMedia: NativeTimelineMediaItem[] | undefined = post.photoUrl?.trim()
+            ? [{ kind: "image", url: post.photoUrl.trim(), label: post.photoDescription, dedupKey: `img:${post.photoUrl.trim()}` }]
+            : undefined;
         entries.push({
             id: post.id,
             sourceApp: "moments",
@@ -539,6 +583,7 @@ export function loadNativeTimeline(
             postAuthorType,
             timestamp: eventTimestamp,
             content: lines.join("\n"),
+            ...(momentMedia ? { media: momentMedia } : {}),
             momentsMeta: {
                 author: authorName,
                 content: post.content,
@@ -1549,6 +1594,18 @@ export function prepareGroupShortTermContext(
  * Format timeline entries for the summarization pipeline.
  * Returns the formatted event text and time range.
  */
+export function formatTimelineEntryForSummarization(
+    entry: NativeTimelineEntry,
+    timeAware?: boolean,
+): string {
+    const resolvedTimeAware = resolvePromptTimeAware(timeAware);
+    return `- ${resolvedTimeAware ? entry.content : formatStoredPromptEventContent(entry.content, {
+        label: "事件",
+        timestamp: entry.timestamp,
+        timeAware: resolvedTimeAware,
+    })}`;
+}
+
 export function formatTimelineForSummarization(
     entries: NativeTimelineEntry[],
     options?: { timeAware?: boolean },
@@ -1557,11 +1614,7 @@ export function formatTimelineForSummarization(
 
     const timeAware = resolvePromptTimeAware(options?.timeAware);
     const eventsText = entries
-        .map(e => `- ${timeAware ? e.content : formatStoredPromptEventContent(e.content, {
-            label: "事件",
-            timestamp: e.timestamp,
-            timeAware,
-        })}`)
+        .map(e => formatTimelineEntryForSummarization(e, timeAware))
         .join("\n");
     return {
         eventsText,

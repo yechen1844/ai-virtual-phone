@@ -332,8 +332,16 @@ function getXhsVisionImageUrls(msg: ChatMessage, history?: ChatMessage[]): strin
         .filter((url): url is string => typeof url === "string" && url.startsWith("data:image/"));
 }
 
+function formatStickerStoryboardSuffix(msg: ChatMessage): string {
+    const frames = msg.mediaData?.stickerStoryboardFrames;
+    if (!frames || frames <= 1) return "";
+    return `（注：该动图已按时间顺序从左到右、从上到下拆帧拼为 1~${frames} 格静态连环图，请连贯阅读画面与文字变化）`;
+}
+
 function formatDirectVisionBody(msg: ChatMessage, userName: string, charName: string): string {
-    if (msg.mediaType === "sticker") return formatRichMediaForHistory(msg, userName, charName);
+    if (msg.mediaType === "sticker") {
+        return `${formatRichMediaForHistory(msg, userName, charName)}${formatStickerStoryboardSuffix(msg)}`;
+    }
     return isImageGenerationMediaMessage(msg)
         ? formatImageGenerationDirective(msg)
         : formatPhotoDirective(msg);
@@ -347,7 +355,7 @@ function getAnnotatedSenderPrefix(body: string, msg: ChatMessage): string {
 function formatAnnotatedVisionBody(msg: ChatMessage, body: string): string {
     const prefix = getAnnotatedSenderPrefix(body, msg);
     if (msg.mediaType === "sticker") {
-        return `${prefix}${formatRichMediaForHistory(msg, "", "", true)}`;
+        return `${prefix}${formatRichMediaForHistory(msg, "", "", true)}${formatStickerStoryboardSuffix(msg)}`;
     }
     return isImageGenerationMediaMessage(msg)
         ? formatImageGenerationDirective(msg, prefix)

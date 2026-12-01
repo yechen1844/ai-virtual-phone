@@ -2,7 +2,8 @@
 // 复杂记忆系统 · L3 每日日记生成（补生成语义）+ 周期开合判定。
 // 调度器每分钟检查：发现"最近已结束且有活动、日记未生成、已静默 X 分钟"的日期即补生成。
 
-import { simpleLLMCall } from "../api-helpers";
+import { simpleLLMCallWithMediaFallback } from "../api-helpers";
+import { buildMultimodalTimelineForMemory } from "../memory-multimodal";
 import { resolveAuxiliaryApiConfig } from "../settings-storage";
 import { generateEmbedding, resolveEmbeddingModel } from "../memory-embedding";
 import {
@@ -133,9 +134,12 @@ export async function generateDaily(
 
     // 当日时间线直接展示原始聊天（标时间，不标成“事件”），让模型看清当天真实聊了什么；
     // 避免 1~3 条消息被 formatTimelineForSummarization 标成“- 事件:”后，模型误以为“只有事件记忆、没有实质聊天”而写不出日记。
-    const timelineText = dayTimeline
-      .map((e) => `- [${e.timestamp.slice(11, 16)}] ${e.content}`)
-      .join("\n");
+    const mm = await buildMultimodalTimelineForMemory(
+      dayTimeline,
+      characterId,
+      (e) => `- [${e.timestamp.slice(11, 16)}] ${e.content}`,
+    );
+    const timelineText = mm.eventsText;
     const eventsText = dayEvents.map((e) => `- ${e.content}`).join("\n");
     const coreText = core.text;
     const periodsText = activePeriods.map((p) => `【${p.title}】(id: ${p.id}) ${p.startTime} 起${p.endTime ? `至 ${p.endTime}` : "至今"}：${p.summary}`).join("\n");
@@ -161,9 +165,10 @@ export async function generateDaily(
       rollingAppendMax: String(config.rollingAppendMax),
     }, date);
 
-    const result = await simpleLLMCall(
+    const result = await simpleLLMCallWithMediaFallback(
       apiConfig,
-      [{ role: "user", content: prompt }],
+      prompt,
+      mm.attachments,
       { temperature: 0.4, label: `复杂记忆·日记·${characterName}` },
     );
     // 投喂审计：记录本次日记生成实际发给模型的完整 prompt
@@ -202,7 +207,7 @@ export async function generateDaily(
       voltage: 1,
       // 原始素材截断存储（供查看器回查「总结的原始记录」）
       sourceMaterials: capSourceMaterials(
-        [timelineText && `[当日时间线]\n${timelineText}`, eventsText && `[当日事件记忆]\n${eventsText}`]
+        [mm.plainEventsText && `[当日时间线]\n${mm.plainEventsText}`, eventsText && `[当日事件记忆]\n${eventsText}`]
           .filter(Boolean)
           .join("\n\n"),
       ),
