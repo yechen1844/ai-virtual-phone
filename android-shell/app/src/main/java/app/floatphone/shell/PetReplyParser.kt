@@ -12,11 +12,94 @@ import org.json.JSONObject
  */
 object PetReplyParser {
 
+    data class OutputRegexRule(
+        val pattern: String,
+        val flags: String = "",
+        val replace: String = "",
+        val trimStrings: List<String> = emptyList(),
+    )
+
     private val STICKER_TAG_RE = Regex("""\[(?:表情包|表情)\s*[:：]\s*([^\]\n]+)\]""")
     private val VOICE_TAG_RE = Regex("""\[语音条\s*[:：]\s*([^\]\n]+)\]""")
     private val PHOTO_TAG_RE = Regex("""\[(?:照片|拍照|使用参考图)\s*[:：]\s*([^\]\n]+)\]""")
     private val QUOTE_PREFIX_RE = Regex("""^\[引用\s*[:：][^\]]+\]\s*""")
     private val CJK_RE = Regex("""[\u3400-\u9FFF]""")
+    private val REPLACE_REF_RE = Regex("""\$(\d+)|\$<([^>]+)>""")
+
+    fun parseOutputRegexRules(arr: JSONArray?): List<OutputRegexRule> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val out = ArrayList<OutputRegexRule>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val pattern = obj.optString("pattern", "")
+            if (pattern.isEmpty()) continue
+            val trimsArr = obj.optJSONArray("trimStrings")
+            val trims = if (trimsArr != null) {
+                (0 until trimsArr.length()).mapNotNull { trimsArr.optString(it, "").takeIf { s -> s.isNotEmpty() } }
+            } else {
+                emptyList()
+            }
+            out.add(
+                OutputRegexRule(
+                    pattern = pattern,
+                    flags = obj.optString("flags", ""),
+                    replace = obj.optString("replace", ""),
+                    trimStrings = trims,
+                ),
+            )
+        }
+        return out
+    }
+
+    private fun renderRegexReplacement(match: MatchResult, rule: OutputRegexRule): String {
+        if (rule.replace.isEmpty()) return ""
+        return REPLACE_REF_RE.replace(rule.replace) { ref ->
+            val rawCapture = if (ref.groupValues[1].isNotEmpty()) {
+                val idx = ref.groupValues[1].toIntOrNull() ?: -1
+                if (idx >= 0) match.groupValues.getOrNull(idx).orEmpty() else ""
+            } else {
+                val name = ref.groupValues[2]
+                if (name.isNotEmpty()) runCatching { match.groups[name]?.value }.getOrNull().orEmpty() else ""
+            }
+            var trimmed = rawCapture
+            for (ts in rule.trimStrings) {
+                if (ts.isNotEmpty()) trimmed = trimmed.replace(ts, "")
+            }
+            trimmed
+        }
+    }
+
+    fun applyOutputRegexRules(raw: String, rules: List<OutputRegexRule>?): String {
+        if (raw.isEmpty() || rules.isNullOrEmpty()) return raw
+        var s = raw
+        for (rule in rules) {
+            if (rule.pattern.isEmpty()) continue
+            val opts = mutableSetOf<RegexOption>()
+            if ('i' in rule.flags) opts.add(RegexOption.IGNORE_CASE)
+            if ('m' in rule.flags) opts.add(RegexOption.MULTILINE)
+            if ('s' in rule.flags) opts.add(RegexOption.DOT_MATCHES_ALL)
+            val rx = runCatching { Regex(rule.pattern, opts) }.getOrNull() ?: continue
+            s = runCatching {
+                if ('g' in rule.flags) {
+                    rx.replace(s) { m -> renderRegexReplacement(m, rule) }
+                } else {
+                    val m = rx.find(s)
+                    if (m != null) s.replaceRange(m.range, renderRegexReplacement(m, rule)) else s
+                }
+            }.getOrDefault(s)
+        }
+        return s
+    }
+
+    fun cleanNativeTurnForPrompt(
+        raw: String,
+        extraThinkingTag: String? = null,
+        stripTexts: List<String>? = null,
+        outputRegexRules: List<OutputRegexRule>? = null,
+    ): String {
+        val afterRegex = applyOutputRegexRules(raw, outputRegexRules)
+        return cleanHiddenBlocks(afterRegex, extraThinkingTag, stripTexts)
+    }
 
     fun cleanHiddenBlocks(
         raw: String,
@@ -27,18 +110,19 @@ object PetReplyParser {
             .replace("\r\n", "\n")
             .replace("\r", "\n")
 
-        // 清理默认及预设配置的思维链标签（支持 <tag>...</tag> 及预填开启时的纯闭合前缀 ...</tag>）
-        val thinkingTags = linkedSetOf("think", "thinking", "thought")
+        // 优先清理预设自定义的思维链标签，再清理默认标签（避免自定义标签内偶现 </think> 提前截断）
+        val thinkingTags = linkedSetOf<String>()
         extraThinkingTag?.trim()?.takeIf { it.isNotEmpty() }?.let { thinkingTags.add(it) }
+        thinkingTags.addAll(listOf("think", "thinking", "thought"))
         for (tag in thinkingTags) {
             val escaped = Regex.escape(tag)
-            s = s.replace(Regex("""<$escaped\b[^>]*>[\s\S]*?</$escaped\s*>""", RegexOption.IGNORE_CASE), "")
+            s = s.replace(Regex("""<$escaped(?=[\s>])[^>]*>[\s\S]*?</$escaped\s*>""", RegexOption.IGNORE_CASE), "")
             val closeRe = Regex("""</$escaped\s*>""", RegexOption.IGNORE_CASE)
             val closeMatch = closeRe.find(s)
             if (closeMatch != null) {
                 s = s.substring(closeMatch.range.last + 1)
             }
-            s = s.replace(Regex("""<$escaped\b[^>]*>""", RegexOption.IGNORE_CASE), "")
+            s = s.replace(Regex("""<$escaped(?=[\s>])[^>]*>""", RegexOption.IGNORE_CASE), "")
         }
 
         if (!stripTexts.isNullOrEmpty()) {
@@ -69,8 +153,10 @@ object PetReplyParser {
         maxLen: Int = 120,
         extraThinkingTag: String? = null,
         stripTexts: List<String>? = null,
+        outputRegexRules: List<OutputRegexRule>? = null,
     ): String {
-        val cleaned = cleanHiddenBlocks(raw, extraThinkingTag, stripTexts)
+        val afterRegex = applyOutputRegexRules(raw, outputRegexRules)
+        val cleaned = cleanHiddenBlocks(afterRegex, extraThinkingTag, stripTexts)
             .replace(STICKER_TAG_RE) { m -> "[${m.groupValues[1].trim()}]" }
             .replace(VOICE_TAG_RE) { m -> "[语音] ${m.groupValues[1].trim()}" }
             .replace(PHOTO_TAG_RE) { m -> "[照片: ${m.groupValues[1].trim()}]" }
@@ -86,9 +172,11 @@ object PetReplyParser {
         isUser: Boolean = false,
         extraThinkingTag: String? = null,
         stripTexts: List<String>? = null,
+        outputRegexRules: List<OutputRegexRule>? = null,
     ): JSONArray {
         val out = JSONArray()
-        val cleaned = cleanHiddenBlocks(raw, extraThinkingTag, stripTexts)
+        val afterRegex = applyOutputRegexRules(raw, outputRegexRules)
+        val cleaned = cleanHiddenBlocks(afterRegex, extraThinkingTag, stripTexts)
         if (cleaned.isBlank()) return out
 
         val segments = cleaned.split(Regex("""\n\n+"""))

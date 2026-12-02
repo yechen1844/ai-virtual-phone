@@ -42,7 +42,10 @@ import {
     suppressIdleReconnectUntil,
     type IdleReconnectRule,
 } from "./idle-reconnect-storage";
-import { loadFollowUpConfig, loadApiConfigs, loadBindingConfig, loadPresets, resolveBinding, resolveUserIdentity } from "./settings-storage";
+import { applyOutputRegex, serializeOutputRegexRulesForNative } from "./llm-prompt-assembler";
+import { MacroEngine } from "./macro-engine";
+import type { RegexConfig } from "./settings-types";
+import { loadFollowUpConfig, loadApiConfigs, loadBindingConfig, loadPresets, loadRegexes, resolveBinding, resolveUserIdentity } from "./settings-storage";
 import { parseAIResponse } from "./rich-message-parser";
 import type { ParsedMessagePart } from "./rich-message-parser";
 import { getStatusRegionConfig, isCustomStatusRegionActive } from "./chat-status-region";
@@ -468,25 +471,53 @@ function saveReconciledNativeIdSet(set: Set<string>): void {
 
 let reconcileNativeQueue: Promise<void> = Promise.resolve();
 
-function extractAndStripSessionThinking(
-    rawText: string,
-    sessionId: string,
-): { cleanedText: string; reasoningText?: string } {
-    if (!rawText) return { cleanedText: "" };
+function resolveChatPresetAndRegexes(sessionId: string) {
     const sess = loadChatSessions().find(s => s.id === sessionId);
     const binding = loadBindingConfig();
     const presets = loadPresets();
-    const slot = sess ? resolveBinding(binding, sess.contactId, "chat") : undefined;
+    const rawContactId = sess?.contactId;
+    const contactId = typeof rawContactId === "string" && rawContactId.startsWith("stardew:")
+        ? rawContactId.slice("stardew:".length)
+        : rawContactId;
+    const slot = contactId ? resolveBinding(binding, contactId, "chat") : undefined;
     const preset = (slot?.presetId ? presets.find(p => p.id === slot.presetId) : undefined)
         ?? presets.find(p => p.builtIn)
         ?? presets[0];
+    const allRegexes = loadRegexes();
+    const regexes = (slot?.regexIds || [])
+        .map(id => allRegexes.find(r => r.id === id))
+        .filter((r): r is RegexConfig => Boolean(r));
+    return { sess, contactId, preset, regexes };
+}
+
+function extractAndStripSessionThinking(
+    rawText: string,
+    sessionId: string,
+    options?: { runOutputRegex?: boolean },
+): { cleanedText: string; reasoningText?: string } {
+    if (!rawText) return { cleanedText: "" };
+    const { contactId, preset, regexes } = resolveChatPresetAndRegexes(sessionId);
 
     let text = rawText;
+    if (options?.runOutputRegex && regexes.length > 0) {
+        const char = contactId ? loadCharacters().find(c => c.id === contactId) : undefined;
+        const userIdentity = contactId ? resolveUserIdentity(contactId, "chat") : undefined;
+        const macroEngine = new MacroEngine(char?.name ?? "", userIdentity?.name?.trim() || "用户");
+        text = applyOutputRegex(text, regexes, { macroEngine });
+    }
+
     let reasoningText = "";
     const configuredTag = preset?.online_thinking_tag?.trim() || "thinking";
     if (preset?.online_thinking_enabled === true) {
         reasoningText = extractThinkingTag(text, configuredTag);
         text = stripOnlineThinkingTag(text, configuredTag);
+        if (!/^(thinking|think|thought)$/i.test(configuredTag) && /<\s*\/?\s*(?:thinking|think|thought)\b/i.test(text)) {
+            for (const fallbackTag of ["thinking", "think", "thought"]) {
+                const extra = extractThinkingTag(text, fallbackTag);
+                if (extra && !reasoningText) reasoningText = extra;
+                text = stripOnlineThinkingTag(text, fallbackTag);
+            }
+        }
     } else if (/<\s*\/?\s*(?:thinking|think|thought)\b/i.test(text)) {
         // 即使未拿到预设开启标记，也自动剥离模型显式吐出的 <thinking>/<think>/<thought> 思维链块
         for (const fallbackTag of ["thinking", "think", "thought"]) {
@@ -651,7 +682,9 @@ export function reconcileNativeDeliveredWakes(): Promise<void> {
                     }
                 }
                 const history = loadChatMessages(item.sessionId, 200);
-                const { cleanedText, reasoningText } = extractAndStripSessionThinking(item.replyText, item.sessionId);
+                const { cleanedText, reasoningText } = extractAndStripSessionThinking(item.replyText, item.sessionId, {
+                runOutputRegex: true,
+            });
                 const isFloatPetTurn = kind === "pet_assistant" || kind === "pet_proactive" || kind === "indulgence";
                 await parseAndSaveResponse(
                     cleanedText,
@@ -719,6 +752,14 @@ async function buildNativeRequestSpec(
         guardianBundle?.definitions.length ? { tools: guardianBundle.definitions } : {},
     );
     const streamEnabled = isSessionStreamingEnabled(session, true);
+    const nativeMacroEngine = new MacroEngine(
+        built.character.name || "",
+        built.userIdentity?.name?.trim() || "用户",
+    );
+    const outputRegexRules = serializeOutputRegexRulesForNative(built.regexes, {
+        macroEngine: nativeMacroEngine,
+    });
+
     return {
         url: payload.url,
         headers: payload.headers,
@@ -730,6 +771,7 @@ async function buildNativeRequestSpec(
             ? { onlineThinkingTag: built.preset.online_thinking_tag?.trim() || "thinking" }
             : {}),
         ...(built.preset?.strip_texts?.length ? { stripTexts: built.preset.strip_texts } : {}),
+        ...(outputRegexRules.length ? { outputRegexRules } : {}),
     };
 }
 
@@ -1630,7 +1672,7 @@ export async function parseAndSaveResponse(
     },
 ): Promise<{ hasVisible: boolean; newCount: number; stateValues: StateValue[] }> {
     const responseBatchId = options?.responseBatchId || createResponseBatchId();
-    const fallbackThinking = !options?.reasoningText && /<\s*\/?\s*(?:thinking|think|thought)\b/i.test(rawText)
+    const fallbackThinking = !options?.reasoningText
         ? extractAndStripSessionThinking(rawText, sessionId)
         : null;
     const effectiveRawText = fallbackThinking ? fallbackThinking.cleanedText : rawText;

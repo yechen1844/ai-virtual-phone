@@ -204,7 +204,7 @@ function extractXmlField(rawText: string, tags: string[]): string {
         .filter((tag, index, list) => list.indexOf(tag) === index);
     for (const tag of candidates) {
         const escaped = escapeTagName(tag);
-        const match = rawText.match(new RegExp(`<${escaped}>([\\s\\S]*?)</${escaped}>`, "i"));
+        const match = rawText.match(new RegExp(`<${escaped}(?=[\\s>])[^>]*>([\\s\\S]*?)</${escaped}\\s*>`, "i"));
         const content = match?.[1]?.trim();
         if (content) return content;
     }
@@ -214,7 +214,7 @@ function extractXmlField(rawText: string, tags: string[]): string {
 function stripXmlField(rawText: string, tag: string): string {
     if (!tag.trim()) return rawText;
     const escaped = escapeTagName(tag.trim());
-    return rawText.replace(new RegExp(`<${escaped}>[\\s\\S]*?</${escaped}>`, "gi"), "").trim();
+    return rawText.replace(new RegExp(`<${escaped}(?=[\\s>])[^>]*>[\\s\\S]*?</${escaped}\\s*>`, "gi"), "").trim();
 }
 
 /** 从原始输出中提取指定标签包裹的思维链（仅当预设开启标签解析时调用）。
@@ -235,7 +235,7 @@ export function extractThinkingTag(rawText: string, tag?: string): string {
         if (m && m.index > 0) {
             const prefix = trimmed
                 .slice(0, m.index)
-                .replace(new RegExp(`^\\s*<${escape}\\s*>`, "i"), "")
+                .replace(new RegExp(`^\\s*<${escape}(?=[\\s>])[^>]*>`, "i"), "")
                 .trim();
             if (prefix) return prefix;
         }

@@ -209,8 +209,14 @@ class KeepAliveService : Service() {
         petOverlay?.onChatReplyBubblesArrived(bubblesJson)
     }
 
-    private fun parseThinkingPrefsFromSpec(spec: JSONObject?): Pair<String?, List<String>> {
-        if (spec == null) return Pair(null, emptyList())
+    private data class NativeReplyPrefs(
+        val thinkingTag: String? = null,
+        val stripTexts: List<String> = emptyList(),
+        val outputRegexRules: List<PetReplyParser.OutputRegexRule> = emptyList(),
+    )
+
+    private fun parseThinkingPrefsFromSpec(spec: JSONObject?): NativeReplyPrefs {
+        if (spec == null) return NativeReplyPrefs()
         val tag = spec.optString("onlineThinkingTag", "").trim().takeIf { it.isNotEmpty() }
         val arr = spec.optJSONArray("stripTexts")
         val stripList = if (arr != null) {
@@ -218,7 +224,24 @@ class KeepAliveService : Service() {
         } else {
             emptyList()
         }
-        return Pair(tag, stripList)
+        val regexRules = PetReplyParser.parseOutputRegexRules(spec.optJSONArray("outputRegexRules"))
+        return NativeReplyPrefs(tag, stripList, regexRules)
+    }
+
+    private fun resolveSessionReplyPrefs(bundle: JSONObject?, sessionId: String? = null): NativeReplyPrefs {
+        if (bundle == null) return NativeReplyPrefs()
+        val candidates = listOfNotNull(
+            bundle.optJSONObject("petDirectChat"),
+            bundle.optJSONObject("petProactive"),
+            bundle.optJSONObject("indulgenceSpec"),
+        )
+        val matched = if (!sessionId.isNullOrBlank()) {
+            candidates.firstOrNull { it.optString("sessionId") == sessionId }
+        } else {
+            null
+        }
+        val chosen = matched ?: candidates.firstOrNull()
+        return parseThinkingPrefsFromSpec(chosen?.optJSONObject("requestSpec"))
     }
 
     fun syncPetHistoryJson(historyJson: String) {
@@ -226,7 +249,7 @@ class KeepAliveService : Service() {
         val bundle = FloatCompanionStore.getNativeBgBundle(this)
         val directOrPro = bundle.optJSONObject("petDirectChat") ?: bundle.optJSONObject("petProactive")
         val sessionId = directOrPro?.optString("sessionId") ?: ""
-        val (thinkingTag, stripTexts) = parseThinkingPrefsFromSpec(directOrPro?.optJSONObject("requestSpec"))
+        val prefs = parseThinkingPrefsFromSpec(directOrPro?.optJSONObject("requestSpec"))
         val pending = FloatCompanionStore.getPendingNativeTurns(this, sessionId)
         if (pending.length() > 0) {
             val stickersMap = bundle.optJSONObject("petStickers")
@@ -246,7 +269,14 @@ class KeepAliveService : Service() {
                         })
                     }
                 } else {
-                    val parsed = PetReplyParser.parseToBubbles(text, stickersMap, isUser = false, thinkingTag, stripTexts)
+                    val parsed = PetReplyParser.parseToBubbles(
+                        text,
+                        stickersMap,
+                        isUser = false,
+                        prefs.thinkingTag,
+                        prefs.stripTexts,
+                        prefs.outputRegexRules,
+                    )
                     for (j in 0 until parsed.length()) {
                         parsed.optJSONObject(j)?.let { pendingList.add(it) }
                     }
@@ -384,7 +414,8 @@ class KeepAliveService : Service() {
 
             val streamEnabled = spec.optBoolean("streamEnabled", false)
             val toolNameMap = spec.optJSONObject("toolNameMap")
-            appendPendingTurnsToBody(bodyObj, providerKind, priorPendingTurns, skipImages = imageDataUrl.isNotBlank())
+            val prefs = parseThinkingPrefsFromSpec(spec)
+            appendPendingTurnsToBody(bodyObj, providerKind, priorPendingTurns, skipImages = imageDataUrl.isNotBlank(), prefs = prefs)
             val userTurnText = buildString {
                 if (imageDataUrl.isNotBlank()) {
                     append("[桌宠屏幕截图]\n")
@@ -406,12 +437,21 @@ class KeepAliveService : Service() {
                 sessionId = sessionId,
                 characterId = characterId,
                 charName = charName,
+                prefs = prefs,
             )
             if (ok && replyOrErr.isNotBlank()) {
                 val aiTs = System.currentTimeMillis()
                 val aiSeq = FloatCompanionStore.nextTurnSeq(this)
                 val aiSchedId = "pet_ai:${aiTs}_$aiSeq"
-                FloatCompanionStore.appendPendingNativeTurn(this, sessionId, "assistant", replyOrErr, aiTs)
+                val cleanedTurn = PetReplyParser.cleanNativeTurnForPrompt(
+                    replyOrErr,
+                    prefs.thinkingTag,
+                    prefs.stripTexts,
+                    prefs.outputRegexRules,
+                )
+                if (cleanedTurn.isNotBlank()) {
+                    FloatCompanionStore.appendPendingNativeTurn(this, sessionId, "assistant", cleanedTurn, aiTs)
+                }
                 if (sessionId.isNotBlank()) {
                     FloatCompanionStore.appendDeliveredWake(
                         this,
@@ -424,8 +464,14 @@ class KeepAliveService : Service() {
                 }
                 FloatCompanionStore.setLastNativeProactiveAt(this, aiTs)
 
-                val (thinkingTag, stripTexts) = parseThinkingPrefsFromSpec(spec)
-                val bubbles = PetReplyParser.parseToBubbles(replyOrErr, stickersMap, isUser = false, thinkingTag, stripTexts)
+                val bubbles = PetReplyParser.parseToBubbles(
+                    replyOrErr,
+                    stickersMap,
+                    isUser = false,
+                    prefs.thinkingTag,
+                    prefs.stripTexts,
+                    prefs.outputRegexRules,
+                )
                 if (bubbles.length() > 0) {
                     petOverlay?.onChatReplyBubblesArrived(bubbles.toString())
                 } else {
@@ -569,14 +615,28 @@ class KeepAliveService : Service() {
         fallbackBubble: String = "",
         extraThinkingTag: String? = null,
         stripTexts: List<String>? = null,
+        outputRegexRules: List<PetReplyParser.OutputRegexRule>? = null,
     ) {
-        val bubbles = PetReplyParser.parseToBubbles(replyText, stickersMap, isUser = false, extraThinkingTag, stripTexts)
+        val bubbles = PetReplyParser.parseToBubbles(
+            replyText,
+            stickersMap,
+            isUser = false,
+            extraThinkingTag,
+            stripTexts,
+            outputRegexRules,
+        )
         if (bubbles.length() > 0) {
             petOverlay?.onChatReplyBubblesArrived(bubbles.toString())
         } else if (fallbackBubble.isNotBlank()) {
             petOverlay?.showBubble(fallbackBubble)
         }
-        val preview = PetReplyParser.cleanForNotificationPreview(replyText, 120, extraThinkingTag, stripTexts).ifBlank { fallbackBubble }
+        val preview = PetReplyParser.cleanForNotificationPreview(
+            replyText,
+            120,
+            extraThinkingTag,
+            stripTexts,
+            outputRegexRules,
+        ).ifBlank { fallbackBubble }
         if (showNotification && preview.isNotBlank() && !FloatCompanionStore.isInQuietPeriod(this)) {
             showWakeNotification(charName, preview)
         }
@@ -657,6 +717,7 @@ class KeepAliveService : Service() {
                 }
                 val (ok, replyOrErr) = executeProviderRequestSpec(spec, extraHint, imageDataUrl)
                 val finalText = if (ok && replyOrErr.isNotBlank()) replyOrErr else fallbackTip
+                val prefs = parseThinkingPrefsFromSpec(spec)
                 if (ok && replyOrErr.isNotBlank() && sessionId.isNotBlank()) {
                     val nowTs = System.currentTimeMillis()
                     FloatCompanionStore.appendDeliveredWake(
@@ -668,18 +729,26 @@ class KeepAliveService : Service() {
                         kind = "indulgence",
                         screenshotPath = screenshotPath,
                     )
-                    FloatCompanionStore.appendPendingNativeTurn(this, sessionId, "assistant", replyOrErr, nowTs)
+                    val cleanedTurn = PetReplyParser.cleanNativeTurnForPrompt(
+                        replyOrErr,
+                        prefs.thinkingTag,
+                        prefs.stripTexts,
+                        prefs.outputRegexRules,
+                    )
+                    if (cleanedTurn.isNotBlank()) {
+                        FloatCompanionStore.appendPendingNativeTurn(this, sessionId, "assistant", cleanedTurn, nowTs)
+                    }
                     FloatCompanionStore.setLastNativeProactiveAt(this, nowTs)
                 }
-                val (thinkingTag, stripTexts) = parseThinkingPrefsFromSpec(spec)
                 emitNativeReplyBubbles(
                     finalText,
                     stickersMap,
                     showNotification = true,
                     charName = charName,
                     fallbackBubble = fallbackTip,
-                    extraThinkingTag = thinkingTag,
-                    stripTexts = stripTexts,
+                    extraThinkingTag = prefs.thinkingTag,
+                    stripTexts = prefs.stripTexts,
+                    outputRegexRules = prefs.outputRegexRules,
                 )
                 if (forceReturn) {
                     heartbeatHandler.postDelayed({
@@ -747,14 +816,30 @@ class KeepAliveService : Service() {
                         if (ok && replyOrErr.isNotBlank()) {
                             completedBgTaskIds.add(id)
                             val nowTs = System.currentTimeMillis()
+                            val prefs = parseThinkingPrefsFromSpec(spec)
                             FloatCompanionStore.appendDeliveredWake(
                                 this, id, sessionId, characterId, replyOrErr,
                                 kind = kind, ruleId = ruleId,
                             )
-                            FloatCompanionStore.appendPendingNativeTurn(this, sessionId, "assistant", replyOrErr, nowTs)
+                            val cleanedTurn = PetReplyParser.cleanNativeTurnForPrompt(
+                                replyOrErr,
+                                prefs.thinkingTag,
+                                prefs.stripTexts,
+                                prefs.outputRegexRules,
+                            )
+                            if (cleanedTurn.isNotBlank()) {
+                                FloatCompanionStore.appendPendingNativeTurn(this, sessionId, "assistant", cleanedTurn, nowTs)
+                            }
                             FloatCompanionStore.setLastNativeProactiveAt(this, nowTs)
-                            val (thinkingTag, stripTexts) = parseThinkingPrefsFromSpec(spec)
-                            emitNativeReplyBubbles(replyOrErr, stickersMap, showNotification = true, charName = charName, extraThinkingTag = thinkingTag, stripTexts = stripTexts)
+                            emitNativeReplyBubbles(
+                                replyOrErr,
+                                stickersMap,
+                                showNotification = true,
+                                charName = charName,
+                                extraThinkingTag = prefs.thinkingTag,
+                                stripTexts = prefs.stripTexts,
+                                outputRegexRules = prefs.outputRegexRules,
+                            )
                         } else if (!ok) {
                             // 记录真实错误而不是静默吞掉，方便回小手机查看原因
                             completedBgTaskIds.add(id)
@@ -810,14 +895,30 @@ class KeepAliveService : Service() {
                 if (ok && replyOrErr.isNotBlank()) {
                     completedBgTaskIds.add(proId)
                     val nowTs = System.currentTimeMillis()
+                    val prefs = parseThinkingPrefsFromSpec(spec)
                     FloatCompanionStore.appendDeliveredWake(
                         this, proId, sessionId, characterId, replyOrErr,
                         kind = "pet_proactive",
                     )
-                    FloatCompanionStore.appendPendingNativeTurn(this, sessionId, "assistant", replyOrErr, nowTs)
+                    val cleanedTurn = PetReplyParser.cleanNativeTurnForPrompt(
+                        replyOrErr,
+                        prefs.thinkingTag,
+                        prefs.stripTexts,
+                        prefs.outputRegexRules,
+                    )
+                    if (cleanedTurn.isNotBlank()) {
+                        FloatCompanionStore.appendPendingNativeTurn(this, sessionId, "assistant", cleanedTurn, nowTs)
+                    }
                     FloatCompanionStore.setLastNativeProactiveAt(this, nowTs)
-                    val (thinkingTag, stripTexts) = parseThinkingPrefsFromSpec(spec)
-                    emitNativeReplyBubbles(replyOrErr, stickersMap, showNotification = true, charName = charName, extraThinkingTag = thinkingTag, stripTexts = stripTexts)
+                    emitNativeReplyBubbles(
+                        replyOrErr,
+                        stickersMap,
+                        showNotification = true,
+                        charName = charName,
+                        extraThinkingTag = prefs.thinkingTag,
+                        stripTexts = prefs.stripTexts,
+                        outputRegexRules = prefs.outputRegexRules,
+                    )
                 } else if (!ok) {
                     FloatCompanionStore.setLastNativeProactiveAt(this, System.currentTimeMillis())
                     FloatCompanionStore.appendDeliveredWake(
@@ -919,6 +1020,7 @@ class KeepAliveService : Service() {
         sessionId: String,
         characterId: String,
         charName: String,
+        prefs: NativeReplyPrefs = NativeReplyPrefs(),
     ): Pair<Boolean, String> {
         val maxRounds = 5
         for (round in 0 until maxRounds) {
@@ -943,7 +1045,7 @@ class KeepAliveService : Service() {
                     }
                     call to outcome
                 }
-                appendNativeToolRoundToBody(bodyObj, providerKind, res, outcomes)
+                appendNativeToolRoundToBody(bodyObj, providerKind, res, outcomes, prefs)
                 continue
             }
 
@@ -971,10 +1073,24 @@ class KeepAliveService : Service() {
                     }
                 }
                 val strippedText = stripTextActionTags(res.text)
-                if (strippedText.isNotBlank()) {
+                val visibleText = PetReplyParser.cleanNativeTurnForPrompt(
+                    strippedText,
+                    prefs.thinkingTag,
+                    prefs.stripTexts,
+                    prefs.outputRegexRules,
+                )
+                if (visibleText.isNotBlank()) {
                     return Pair(true, strippedText)
                 }
-                appendTurnToBody(bodyObj, providerKind, "assistant", res.text, "")
+                val cleanedIntermediate = PetReplyParser.cleanNativeTurnForPrompt(
+                    res.text,
+                    prefs.thinkingTag,
+                    prefs.stripTexts,
+                    prefs.outputRegexRules,
+                )
+                if (cleanedIntermediate.isNotBlank()) {
+                    appendTurnToBody(bodyObj, providerKind, "assistant", cleanedIntermediate, "")
+                }
                 val followPrompt = "以下是系统处理结果：\n$resultsXml\n请基于以上结果，继续以角色身份回复用户。不要重复之前说过的内容。"
                 appendTurnToBody(bodyObj, providerKind, "user", followPrompt, attachedImages.firstOrNull().orEmpty())
                 continue
@@ -1472,7 +1588,14 @@ class KeepAliveService : Service() {
         providerKind: String,
         roundResult: ParsedProviderRound,
         outcomes: List<Pair<NativeToolCallItem, NativeToolExecOutcome>>,
+        prefs: NativeReplyPrefs = NativeReplyPrefs(),
     ) {
+        val cleanedAssistantText = PetReplyParser.cleanNativeTurnForPrompt(
+            roundResult.text,
+            prefs.thinkingTag,
+            prefs.stripTexts,
+            prefs.outputRegexRules,
+        )
         when (providerKind) {
             "gemini" -> {
                 val contents = bodyObj.optJSONArray("contents") ?: JSONArray().also { bodyObj.put("contents", it) }
@@ -1483,8 +1606,8 @@ class KeepAliveService : Service() {
                         put("text", roundResult.reasoning)
                     })
                 }
-                if (roundResult.text.isNotBlank()) {
-                    modelParts.put(JSONObject().put("text", roundResult.text))
+                if (cleanedAssistantText.isNotBlank()) {
+                    modelParts.put(JSONObject().put("text", cleanedAssistantText))
                 }
                 for ((call, _) in outcomes) {
                     val argsObj = runCatching { JSONObject(call.argsJson) }.getOrElse { JSONObject() }
@@ -1530,8 +1653,8 @@ class KeepAliveService : Service() {
             "anthropic" -> {
                 val msgs = bodyObj.optJSONArray("messages") ?: JSONArray().also { bodyObj.put("messages", it) }
                 val assistantBlocks = JSONArray()
-                if (roundResult.text.isNotBlank()) {
-                    assistantBlocks.put(JSONObject().put("type", "text").put("text", roundResult.text))
+                if (cleanedAssistantText.isNotBlank()) {
+                    assistantBlocks.put(JSONObject().put("type", "text").put("text", cleanedAssistantText))
                 }
                 for ((call, _) in outcomes) {
                     val argsObj = runCatching { JSONObject(call.argsJson) }.getOrElse { JSONObject() }
@@ -1590,7 +1713,7 @@ class KeepAliveService : Service() {
                 }
                 msgs.put(JSONObject().apply {
                     put("role", "assistant")
-                    put("content", if (roundResult.text.isNotBlank()) roundResult.text else JSONObject.NULL)
+                    put("content", if (cleanedAssistantText.isNotBlank()) cleanedAssistantText else JSONObject.NULL)
                     put("tool_calls", tcArr)
                 })
                 for ((call, outcome) in outcomes) {
@@ -1613,6 +1736,7 @@ class KeepAliveService : Service() {
         providerKind: String,
         turns: JSONArray,
         skipImages: Boolean = false,
+        prefs: NativeReplyPrefs = NativeReplyPrefs(),
     ) {
         // 本轮若已附上新截屏，则旧轮次仅保留文本标记；否则只回放最近 1 张历史截屏，避免上下文膨胀
         var latestShotIndex = -1
@@ -1628,7 +1752,17 @@ class KeepAliveService : Service() {
         for (i in 0 until turns.length()) {
             val t = turns.optJSONObject(i) ?: continue
             val role = t.optString("role")
-            val text = t.optString("text")
+            val rawTurnText = t.optString("text")
+            val text = if (role == "assistant") {
+                PetReplyParser.cleanNativeTurnForPrompt(
+                    rawTurnText,
+                    prefs.thinkingTag,
+                    prefs.stripTexts,
+                    prefs.outputRegexRules,
+                )
+            } else {
+                rawTurnText
+            }
             val shotPath = t.optString("screenshotPath", "")
             val hasShot = shotPath.isNotBlank()
             val turnImg = if (i == latestShotIndex && hasShot) FloatCompanionStore.readPetScreenshotDataUrl(shotPath) else ""
@@ -1816,10 +1950,28 @@ class KeepAliveService : Service() {
                 try {
                     val reply = requestLlmWithPresetSnapshot(messagesJson, apiUrl, apiKey, model)
                     if (reply.isNotBlank()) {
-                        val stickersMap = FloatCompanionStore.getNativeBgBundle(this).optJSONObject("petStickers")
+                        val bundle = FloatCompanionStore.getNativeBgBundle(this)
+                        val stickersMap = bundle.optJSONObject("petStickers")
+                        val prefs = resolveSessionReplyPrefs(bundle, sessionId)
                         FloatCompanionStore.appendDeliveredWake(this, id, sessionId, characterId, reply)
-                        FloatCompanionStore.appendPendingNativeTurn(this, sessionId, "assistant", reply, System.currentTimeMillis())
-                        emitNativeReplyBubbles(reply, stickersMap, showNotification = true, charName = charName)
+                        val cleanedTurn = PetReplyParser.cleanNativeTurnForPrompt(
+                            reply,
+                            prefs.thinkingTag,
+                            prefs.stripTexts,
+                            prefs.outputRegexRules,
+                        )
+                        if (cleanedTurn.isNotBlank()) {
+                            FloatCompanionStore.appendPendingNativeTurn(this, sessionId, "assistant", cleanedTurn, System.currentTimeMillis())
+                        }
+                        emitNativeReplyBubbles(
+                            reply,
+                            stickersMap,
+                            showNotification = true,
+                            charName = charName,
+                            extraThinkingTag = prefs.thinkingTag,
+                            stripTexts = prefs.stripTexts,
+                            outputRegexRules = prefs.outputRegexRules,
+                        )
                     }
                 } finally {
                     firingTimedWakeIds.remove(id)

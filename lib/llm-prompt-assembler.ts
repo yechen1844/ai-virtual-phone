@@ -11,7 +11,7 @@ import { readDwellingLayoutCache } from "./dwelling-storage";
 import { formatDwellingContext } from "./dwelling-engine";
 import { matchesActiveTags } from "./content-tag-utils";
 import { formatXiaohongshuShareForPrompt } from "./chat-share";
-import { stripStateAndInnerForPrompt } from "./prompt-sanitizer";
+import { stripStateAndInnerForPrompt, stripHistoryThinkingForPrompt } from "./prompt-sanitizer";
 import { formatPromptTimestamp, getPromptTimestampOptionsForTimeContext, resolvePromptTimeAware, type PromptTimestampOptions } from "./prompt-time";
 import { formatCharacterRelationsForPrompt } from "./character-world-storage";
 import { buildCharacterTimeContext, buildGroupTimeContext, type CharacterTimeContext } from "./character-time";
@@ -642,6 +642,7 @@ function pushChronologicalShortTermBlocks(params: {
     timestampOptions?: PromptTimestampOptions;
     visionEnabled: boolean;
     nativeToolHistory?: boolean;
+    preset?: PresetConfig | null;
 }) {
     const {
         blocks,
@@ -714,7 +715,7 @@ function pushChronologicalShortTermBlocks(params: {
         prevRole = promptRole;
         prevWasHistory = true;
 
-        let body = stripStateAndInnerForPrompt(msg.content);
+        let body = stripHistoryThinkingForPrompt(msg.content, params.preset);
         let imageUrl: string | undefined;
         let extraImageUrls: string[] | undefined;
 
@@ -1140,6 +1141,7 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
             timestampOptions: promptTimestampOptions,
             visionEnabled: input.enableVision === true,
             nativeToolHistory: input.nativeToolHistory === true,
+            preset,
         });
     } else if (preset) {
         // Wrap chat history section in XML tags with per-feature recent blocks
@@ -1235,7 +1237,7 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
             const showTs = ts && !(ts === prevTs && promptRole === prevRole);
             prevTs = ts;
             prevRole = promptRole;
-            let body = stripStateAndInnerForPrompt(msg.content);
+            let body = stripHistoryThinkingForPrompt(msg.content, preset);
             let imageUrl: string | undefined;
             let extraImageUrls: string[] | undefined;
 
@@ -1826,6 +1828,61 @@ function applyRegex(text: string, regexGroups: RegexConfig[], placement: number,
 
 function applyInputRegex(text: string, regexGroups: RegexConfig[], ctx?: RegexContext): string {
     return applyRegex(text, regexGroups, 1, { isPrompt: true, ...ctx });
+}
+
+export type NativeOutputRegexRule = {
+    pattern: string;
+    flags: string;
+    replace: string;
+    trimStrings?: string[];
+};
+
+/**
+ * 将适用于 AI 输出清洗（placement=2、非 markdownOnly、非 promptOnly、非 historyOnly）的正则规则
+ * 预展开宏并序列化为轻量规则列表，供安卓原生桌宠（KeepAliveService / PetReplyParser）在隔离线程中执行。
+ */
+export function serializeOutputRegexRulesForNative(
+    regexGroups: RegexConfig[],
+    ctx: RegexContext = {},
+): NativeOutputRegexRule[] {
+    const out: NativeOutputRegexRule[] = [];
+    const macroEngine = ctx.macroEngine;
+    for (const group of regexGroups) {
+        for (const rule of group.rules) {
+            if (!rule.findRegex || !shouldRunRule(rule, 2, ctx)) continue;
+            let regexString = rule.findRegex;
+            if (rule.substituteRegex && macroEngine) {
+                if (rule.substituteRegex === 2) {
+                    regexString = rule.findRegex.replace(/\{\{([^{}]*?)\}\}/gs, (_m, body: string) => {
+                        const wrapped = `{{${body}}}`;
+                        const resolved = macroEngine.expand(wrapped);
+                        if (resolved === wrapped) return resolved;
+                        return sanitizeRegexMacro(resolved);
+                    });
+                } else {
+                    regexString = macroEngine.expand(regexString);
+                }
+            }
+            const compiled = regexFromString(regexString);
+            if (!compiled) continue;
+            let replace = (rule.replaceString || "").replace(/\{\{match\}\}/gi, "$0");
+            if (macroEngine) {
+                replace = macroEngine.expand(replace);
+            }
+            const expandedTrims = rule.trimStrings?.length
+                ? rule.trimStrings
+                    .map(ts => (macroEngine ? macroEngine.expand(ts) : ts))
+                    .filter(Boolean)
+                : undefined;
+            out.push({
+                pattern: compiled.source,
+                flags: compiled.flags,
+                replace,
+                ...(expandedTrims && expandedTrims.length > 0 ? { trimStrings: expandedTrims } : {}),
+            });
+        }
+    }
+    return out;
 }
 
 /**
