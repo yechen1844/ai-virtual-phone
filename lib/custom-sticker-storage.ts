@@ -12,7 +12,16 @@ import {
     checkAnimatedAssetSize,
 } from "./theme-storage";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
-import { buildGifStoryboardFromBlob, enqueueGifStoryboardPrebake } from "./gif-storyboard";
+import {
+    buildStickerVisionFromBlob,
+    enqueueStickerVisionPrebake,
+    isMultiFrameGifBlob,
+    NON_ANIMATED_STORYBOARD_ERROR,
+    resolveStickerVisionMode,
+    type StickerVisionMode,
+} from "./gif-storyboard";
+
+export type { StickerVisionMode };
 
 const PACKS_KEY = "ai_phone_sticker_packs_v1";
 const ASSIGN_KEY = "ai_phone_sticker_assign_v1";
@@ -27,6 +36,8 @@ export interface StickerItem {
     name: string;       // name used in [表情包:name]
     assetId: string;    // IndexedDB asset ID (empty when using externalUrl)
     externalUrl?: string; // external image URL (when provided, assetId is unused)
+    /** 手动选择的视觉发送模式："static" 静态单帧；"storyboard" 动态逐帧。缺省时按链接推断 */
+    visionMode?: StickerVisionMode;
 }
 
 export interface StickerPack {
@@ -143,25 +154,43 @@ export function updateStickerPackInfo(packId: string, info: { name?: string; not
 
 // ── Sticker items within a pack ──
 
+export function getStickerEffectiveVisionMode(
+    sticker: Pick<StickerItem, "externalUrl" | "visionMode">,
+    resolvedRef?: string,
+): StickerVisionMode {
+    return resolveStickerVisionMode(sticker.visionMode, resolvedRef || sticker.externalUrl || "");
+}
+
 /** GIF 原样保留(不经 canvas 重编码,避免动图变静帧);其余图片走压缩。 */
-export async function addStickerToPack(packId: string, name: string, imageBlob: Blob): Promise<StickerItem | null> {
+export async function addStickerToPack(
+    packId: string,
+    name: string,
+    imageBlob: Blob,
+    options?: { visionMode?: StickerVisionMode },
+): Promise<StickerItem | null> {
     const packs = readPacks();
     const pack = packs.find(p => p.id === packId);
     if (!pack) return null;
+
+    if (options?.visionMode === "storyboard" && !(await isMultiFrameGifBlob(imageBlob))) {
+        throw new Error(NON_ANIMATED_STORYBOARD_ERROR);
+    }
+
     const prepared = isAnimatedImageBlob(imageBlob) ? imageBlob : await compressStickerImage(imageBlob);
     const assetId = await saveThemeAssetFromBlob(prepared, "sticker");
+    const effectiveMode: StickerVisionMode = options?.visionMode
+        ?? (isAnimatedImageBlob(prepared) ? "storyboard" : "static");
     const item: StickerItem = {
         id: `stk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         name,
         assetId,
+        ...(options?.visionMode ? { visionMode: options.visionMode } : {}),
     };
     pack.stickers.push(item);
     writePacks(packs);
-    if (isAnimatedImageBlob(prepared)) {
-        void getThemeAssetDataUrl(assetId)
-            .then(dataUrl => (dataUrl ? buildGifStoryboardFromBlob(prepared, { keyHint: dataUrl }) : null))
-            .catch(() => {});
-    }
+    void getThemeAssetDataUrl(assetId)
+        .then(dataUrl => (dataUrl ? buildStickerVisionFromBlob(prepared, effectiveMode, { keyHint: dataUrl }) : null))
+        .catch(() => {});
     return item;
 }
 
@@ -172,7 +201,7 @@ export async function addStickerToPack(packId: string, name: string, imageBlob: 
  */
 export async function addStickersToPack(
     packId: string,
-    items: { name: string; blob: Blob }[],
+    items: { name: string; blob: Blob; visionMode?: StickerVisionMode }[],
     onProgress?: (done: number, total: number) => void,
 ): Promise<{ added: number; failed: number }> {
     const packs = readPacks();
@@ -180,19 +209,25 @@ export async function addStickersToPack(
     if (!pack) return { added: 0, failed: items.length };
     let added = 0;
     let failed = 0;
-    const prebakeLocalJobs: Array<{ assetId: string; blob: Blob }> = [];
+    const prebakeLocalJobs: Array<{ assetId: string; blob: Blob; mode: StickerVisionMode }> = [];
     for (let i = 0; i < items.length; i++) {
         try {
             const src = items[i].blob;
+            const requestedMode = items[i].visionMode;
+            if (requestedMode === "storyboard" && !(await isMultiFrameGifBlob(src))) {
+                throw new Error(NON_ANIMATED_STORYBOARD_ERROR);
+            }
             const animated = isAnimatedImageBlob(src);
             const prepared = animated ? src : await compressStickerImage(src);
             const assetId = await saveThemeAssetFromBlob(prepared, "sticker");
+            const effectiveMode: StickerVisionMode = requestedMode ?? (animated ? "storyboard" : "static");
             pack.stickers.push({
                 id: `stk_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`,
                 name: items[i].name,
                 assetId,
+                ...(requestedMode ? { visionMode: requestedMode } : {}),
             });
-            if (animated) prebakeLocalJobs.push({ assetId, blob: prepared });
+            prebakeLocalJobs.push({ assetId, blob: prepared, mode: effectiveMode });
             added++;
         } catch {
             failed++;
@@ -205,7 +240,7 @@ export async function addStickersToPack(
             for (const job of prebakeLocalJobs) {
                 const dataUrl = await getThemeAssetDataUrl(job.assetId).catch(() => null);
                 if (dataUrl) {
-                    await buildGifStoryboardFromBlob(job.blob, { keyHint: dataUrl }).catch(() => null);
+                    await buildStickerVisionFromBlob(job.blob, job.mode, { keyHint: dataUrl }).catch(() => null);
                 }
             }
         });
@@ -218,20 +253,42 @@ export function checkStickerBlob(blob: Blob): string | null {
     return checkAnimatedAssetSize(blob);
 }
 
-export function addStickerByUrlToPack(packId: string, name: string, url: string): StickerItem | null {
+export function addStickerByUrlToPack(
+    packId: string,
+    name: string,
+    url: string,
+    options?: { visionMode?: StickerVisionMode },
+): StickerItem | null {
     const packs = readPacks();
     const pack = packs.find(p => p.id === packId);
     if (!pack) return null;
+    const effectiveMode = resolveStickerVisionMode(options?.visionMode, url);
     const item: StickerItem = {
         id: `stk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         name,
         assetId: "",
         externalUrl: url,
+        ...(options?.visionMode ? { visionMode: options.visionMode } : {}),
     };
     pack.stickers.push(item);
     writePacks(packs);
-    enqueueGifStoryboardPrebake([url]);
+    enqueueStickerVisionPrebake([{ ref: url, mode: effectiveMode }]);
     return item;
+}
+
+export function updateStickerVisionMode(
+    packId: string,
+    stickerId: string,
+    visionMode: StickerVisionMode,
+): StickerItem | null {
+    const packs = readPacks();
+    const pack = packs.find(p => p.id === packId);
+    if (!pack) return null;
+    const sticker = pack.stickers.find(s => s.id === stickerId);
+    if (!sticker) return null;
+    sticker.visionMode = visionMode;
+    writePacks(packs);
+    return sticker;
 }
 
 export function renameStickerInPack(packId: string, stickerId: string, newName: string): void {
@@ -327,6 +384,44 @@ export function getCustomStickerExample(characterId: string): string {
 /** Find a custom sticker by name for a given character. */
 export function findCustomStickerByName(characterId: string, name: string): StickerItem | undefined {
     return loadCustomStickers(characterId).find(s => s.name === name);
+}
+
+/**
+ * 为聊天/群聊视觉注入解析表情包的当前配置（最新 visionMode 与缺失时的 URL 兜底）。
+ */
+export async function resolveStickerForVision(params: {
+    characterIds?: string[];
+    name?: string;
+    stickerUrl?: string;
+}): Promise<{ url?: string; visionMode?: StickerVisionMode }> {
+    const cleanUrl = (params.stickerUrl || "").trim();
+    const cleanName = (params.name || "").trim();
+    const ids = (params.characterIds || []).filter(Boolean);
+    if (ids.length === 0) return {};
+
+    let matched: StickerItem | undefined;
+    for (const cid of ids) {
+        const stickers = loadCustomStickers(cid);
+        if (cleanUrl) {
+            matched = stickers.find(s => (s.externalUrl || "").trim() === cleanUrl && (!cleanName || s.name === cleanName))
+                ?? stickers.find(s => (s.externalUrl || "").trim() === cleanUrl);
+            if (matched) break;
+        }
+        if (cleanName) {
+            matched = stickers.find(s => s.name === cleanName);
+            if (matched) break;
+        }
+    }
+    if (!matched) return {};
+
+    let resolvedUrl = cleanUrl || matched.externalUrl?.trim() || "";
+    if (!resolvedUrl && matched.assetId) {
+        resolvedUrl = (await resolveCustomStickerUrl(matched.assetId).catch(() => null)) || "";
+    }
+    return {
+        ...(resolvedUrl ? { url: resolvedUrl } : {}),
+        ...(matched.visionMode ? { visionMode: matched.visionMode } : {}),
+    };
 }
 
 /** Resolve a single sticker's image URL from IndexedDB. */

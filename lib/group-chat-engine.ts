@@ -443,7 +443,8 @@ async function buildGroupChatPromptMessages(
         session.visionImagePromptLimit,
     );
     if (config.enableImageRecognition && !options?.skipVisionImageResolve) {
-        await Promise.all(promptHistory.map(msg => prepareVisionPromptImageMessage(msg)));
+        const memberIds = members.map(m => m.character.id);
+        await Promise.all(promptHistory.map(msg => prepareVisionPromptImageMessage(msg, { characterIds: memberIds })));
     }
 
     const stickerRows = members.map(m => {

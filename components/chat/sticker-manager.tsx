@@ -6,9 +6,13 @@ import { Trash2, Plus, Smile, ImagePlus, Check, ChevronDown, ChevronRight, Info,
 import { loadCharacters } from "@/lib/character-storage";
 import type { Character } from "@/lib/character-types";
 import {
-    buildGifStoryboardFromRefDetailed,
-    checkCachedGifStoryboardRefs,
+    buildStickerVisionFromRefDetailed,
+    checkCachedStickerVisionRefs,
+    getStickerVisionCheckKey,
     isGifImageRef,
+    isMultiFrameGifBlob,
+    NON_ANIMATED_STORYBOARD_ERROR,
+    type StickerVisionMode,
 } from "@/lib/gif-storyboard";
 import {
     loadStickerPacks,
@@ -19,6 +23,8 @@ import {
     addStickerByUrlToPack,
     checkStickerBlob,
     updateStickerPackInfo,
+    updateStickerVisionMode,
+    getStickerEffectiveVisionMode,
     STICKER_PACK_NAME_MAX,
     STICKER_PACK_NOTE_MAX,
     renameStickerInPack,
@@ -33,6 +39,39 @@ import {
 import { loadChatContacts } from "@/lib/chat-storage";
 import { PageShell } from "@/components/ui/page-shell";
 import { ConfirmDialog } from "@/components/ui/modal";
+
+function VisionModeSwitch({
+    value,
+    onChange,
+    disabled,
+}: {
+    value: StickerVisionMode;
+    onChange: (next: StickerVisionMode) => void;
+    disabled?: boolean;
+}) {
+    return (
+        <div className="flex items-center gap-1.5">
+            <button
+                type="button"
+                disabled={disabled}
+                onClick={() => onChange("static")}
+                className="ui-chip"
+                {...(value === "static" ? { "data-selected": "" } : {})}
+            >
+                静态图片
+            </button>
+            <button
+                type="button"
+                disabled={disabled}
+                onClick={() => onChange("storyboard")}
+                className="ui-chip"
+                {...(value === "storyboard" ? { "data-selected": "" } : {})}
+            >
+                动态逐帧
+            </button>
+        </div>
+    );
+}
 
 export function StickerManager({ onBack }: { onBack: () => void }) {
     const contactIds = new Set(loadChatContacts().map(c => c.characterId));
@@ -71,8 +110,8 @@ export function StickerManager({ onBack }: { onBack: () => void }) {
                     type="button"
                     onClick={() => setShowPrebakeDialog(true)}
                     disabled={packs.length === 0}
-                    aria-label="一键存储逐帧"
-                    title="一键存储逐帧"
+                    aria-label="一键缓存视觉图"
+                    title="一键缓存视觉图（静态 / 动态逐帧）"
                     className="w-10 h-10 flex items-center justify-center rounded-full text-[var(--c-icon)] disabled:opacity-35 active:scale-95 transition-transform bg-transparent border-none cursor-pointer"
                 >
                     <Film size={20} />
@@ -177,7 +216,7 @@ export function StickerManager({ onBack }: { onBack: () => void }) {
             {showPrebakeDialog && createPortal(
                 <GifStoryboardPrebakeDialog
                     packs={packs}
-                    onClose={() => setShowPrebakeDialog(false)}
+                    onClose={() => { setShowPrebakeDialog(false); refresh(); }}
                 />,
                 document.querySelector(".phone-shell") ?? document.body
             )}
@@ -286,26 +325,33 @@ function CreatePackDialog({
 type StickerCardProps = {
     sticker: StickerItem;
     imageUrl?: string;
+    isCached: boolean;
+    isTogglingVision: boolean;
     isEditing: boolean;
     editingValue: string;
     onStartEdit: (sticker: StickerItem) => void;
     onEditingValueChange: (value: string) => void;
     onCommitName: (stickerId: string) => void;
+    onToggleVisionMode: (sticker: StickerItem) => void;
     onRemove: (sticker: StickerItem) => Promise<void>;
 };
 
 const StickerCard = memo(function StickerCard({
     sticker,
     imageUrl,
+    isCached,
+    isTogglingVision,
     isEditing,
     editingValue,
     onStartEdit,
     onEditingValueChange,
     onCommitName,
+    onToggleVisionMode,
     onRemove,
 }: StickerCardProps) {
     const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
     const [removing, setRemoving] = useState(false);
+    const visionMode = getStickerEffectiveVisionMode(sticker, imageUrl);
 
     const handleConfirmRemove = async () => {
         if (removing) return;
@@ -332,6 +378,20 @@ const StickerCard = memo(function StickerCard({
                     onClick={(e) => { e.stopPropagation(); setShowDeleteConfirm(true); }}
                     className="absolute top-1.5 right-1.5 w-6 h-6 bg-white/60 dark:bg-black/40 backdrop-blur-md rounded-full flex items-center justify-center text-[var(--c-danger)] opacity-100 transition-opacity z-10 shadow-sm"
                 ><Trash2 size={12} /></button>
+                <button
+                    type="button"
+                    disabled={isTogglingVision}
+                    onClick={(e) => { e.stopPropagation(); onToggleVisionMode(sticker); }}
+                    aria-label={`切换 ${sticker.name} 为${visionMode === "storyboard" ? "静态图片" : "动态逐帧"}`}
+                    title={`当前：${visionMode === "storyboard" ? "动态逐帧" : "静态图片"}（${isCached ? "已存本地 Base64 缓存" : "未存本地缓存"}），点击切换`}
+                    className="absolute bottom-1.5 left-1.5 px-1.5 h-5 bg-white/75 dark:bg-black/55 backdrop-blur-md rounded-full flex items-center gap-1 ts-10 font-semibold text-[var(--c-text-title)] z-10 shadow-sm border-none cursor-pointer disabled:opacity-60"
+                >
+                    <span
+                        className="w-1.5 h-1.5 rounded-full shrink-0"
+                        style={{ backgroundColor: isCached ? "#10b981" : "var(--c-icon)" }}
+                    />
+                    <span>{isTogglingVision ? "..." : visionMode === "storyboard" ? "逐帧" : "静态"}</span>
+                </button>
             </div>
             <div className="w-full px-1">
                 {isEditing ? (
@@ -385,6 +445,9 @@ function PackEditor({ pack, onBack }: { pack: StickerPack; onBack: () => void })
     const [isEditingPackName, setIsEditingPackName] = useState(false);
     const [isNoteExpanded, setIsNoteExpanded] = useState(false);
     const [showNoteInfo, setShowNoteInfo] = useState(false);
+    const [cachedVisionKeys, setCachedVisionKeys] = useState<Set<string>>(() => new Set());
+    const [togglingVisionId, setTogglingVisionId] = useState<string | null>(null);
+    const [visionNotice, setVisionNotice] = useState<{ text: string; isError?: boolean } | null>(null);
 
     const refreshPack = useCallback(() => {
         const fresh = loadStickerPacks().find(p => p.id === pack.id);
@@ -392,11 +455,23 @@ function PackEditor({ pack, onBack }: { pack: StickerPack; onBack: () => void })
             setCurrentPack(fresh);
             resolvePackStickerMap(fresh).then((nameMap) => {
                 const next: Record<string, string> = {};
+                const checkItems: Array<{ ref: string; mode: StickerVisionMode }> = [];
                 fresh.stickers.forEach(sticker => {
-                    const url = nameMap[sticker.name];
-                    if (url) next[sticker.id] = url;
+                    const url = (sticker.externalUrl?.trim() || nameMap[sticker.name] || "").trim();
+                    if (url) {
+                        next[sticker.id] = url;
+                        checkItems.push({
+                            ref: url,
+                            mode: getStickerEffectiveVisionMode(sticker, url),
+                        });
+                    }
                 });
                 setUrlMap(next);
+                if (checkItems.length > 0) {
+                    void checkCachedStickerVisionRefs(checkItems).then(setCachedVisionKeys);
+                } else {
+                    setCachedVisionKeys(new Set());
+                }
             });
         }
     }, [pack.id]);
@@ -454,6 +529,49 @@ function PackEditor({ pack, onBack }: { pack: StickerPack; onBack: () => void })
         togglePackAssignment(pack.id, charId);
         refreshAssignments();
     };
+
+    const handleToggleStickerVisionMode = useCallback(async (sticker: StickerItem) => {
+        if (togglingVisionId) return;
+        const ref = (sticker.externalUrl?.trim() || urlMap[sticker.id] || "").trim();
+        const currentMode = getStickerEffectiveVisionMode(sticker, ref);
+        const nextMode: StickerVisionMode = currentMode === "static" ? "storyboard" : "static";
+        setVisionNotice(null);
+
+        if (!ref) {
+            updateStickerVisionMode(pack.id, sticker.id, nextMode);
+            refreshPack();
+            return;
+        }
+
+        setTogglingVisionId(sticker.id);
+        try {
+            const outcome = await buildStickerVisionFromRefDetailed(ref, nextMode);
+            if (outcome.status === "not_animated") {
+                setVisionNotice({
+                    text: `「${sticker.name}」${outcome.reason || NON_ANIMATED_STORYBOARD_ERROR}`,
+                    isError: true,
+                });
+                return;
+            }
+            updateStickerVisionMode(pack.id, sticker.id, nextMode);
+            if (outcome.ok) {
+                const key = getStickerVisionCheckKey(ref, nextMode);
+                setCachedVisionKeys(prev => {
+                    const next = new Set(prev);
+                    next.add(key);
+                    return next;
+                });
+            } else {
+                setVisionNotice({
+                    text: `「${sticker.name}」已切换为${nextMode === "static" ? "静态图片" : "动态逐帧"}，但预缓存失败：${outcome.reason || "网络异常"}`,
+                    isError: true,
+                });
+            }
+            refreshPack();
+        } finally {
+            setTogglingVisionId(null);
+        }
+    }, [pack.id, refreshPack, togglingVisionId, urlMap]);
 
     const handlePackNameSave = () => {
         const trimmedName = packNameDraft.trim();
@@ -584,21 +702,48 @@ function PackEditor({ pack, onBack }: { pack: StickerPack; onBack: () => void })
                             <Layers size={14} /> 批量导入
                         </button>
                     </div>
+
+                    {visionNotice && (
+                        <div
+                            className="mb-4 px-3 py-2 rounded-xl ts-12 flex items-center justify-between gap-2"
+                            style={{
+                                background: visionNotice.isError
+                                    ? "color-mix(in srgb, var(--c-danger) 10%, transparent)"
+                                    : "color-mix(in srgb, var(--c-icon-active) 10%, transparent)",
+                                color: visionNotice.isError ? "var(--c-danger)" : "var(--c-text-title)",
+                            }}
+                        >
+                            <span className="min-w-0 break-words">{visionNotice.text}</span>
+                            <button
+                                type="button"
+                                onClick={() => setVisionNotice(null)}
+                                className="ts-11 opacity-70 shrink-0 bg-transparent border-none cursor-pointer"
+                            >知道了</button>
+                        </div>
+                    )}
                     
                     <div className="grid grid-cols-3 gap-x-4 gap-y-6 pb-20">
-                        {currentPack.stickers.map(s => (
-                            <StickerCard
-                                key={s.id}
-                                sticker={s}
-                                imageUrl={urlMap[s.id]}
-                                isEditing={editingNameId === s.id}
-                                editingValue={editingNameValue}
-                                onStartEdit={handleStartNameEdit}
-                                onEditingValueChange={setEditingNameValue}
-                                onCommitName={handleNameCommit}
-                                onRemove={handleRemoveSticker}
-                            />
-                        ))}
+                        {currentPack.stickers.map(s => {
+                            const ref = (s.externalUrl?.trim() || urlMap[s.id] || "").trim();
+                            const mode = getStickerEffectiveVisionMode(s, ref);
+                            const isCached = Boolean(ref && cachedVisionKeys.has(getStickerVisionCheckKey(ref, mode)));
+                            return (
+                                <StickerCard
+                                    key={s.id}
+                                    sticker={s}
+                                    imageUrl={urlMap[s.id]}
+                                    isCached={isCached}
+                                    isTogglingVision={togglingVisionId === s.id}
+                                    isEditing={editingNameId === s.id}
+                                    editingValue={editingNameValue}
+                                    onStartEdit={handleStartNameEdit}
+                                    onEditingValueChange={setEditingNameValue}
+                                    onCommitName={handleNameCommit}
+                                    onToggleVisionMode={handleToggleStickerVisionMode}
+                                    onRemove={handleRemoveSticker}
+                                />
+                            );
+                        })}
                         {/* Add tile */}
                         <div className="flex flex-col items-center">
                             <button
@@ -664,10 +809,17 @@ function AddStickerDialog({
     const [previewSrc, setPreviewSrc] = useState<string | null>(null);
     const [adding, setAdding] = useState(false);
     const [fileError, setFileError] = useState<string | null>(null);
+    const [visionMode, setVisionMode] = useState<StickerVisionMode>("static");
+    const [localAnimated, setLocalAnimated] = useState<boolean | null>(null);
     const selectedFile = useRef<File | null>(null);
+    const modeTouchedRef = useRef(false);
+    const fileCheckSeqRef = useRef(0);
 
     const hasImage = !!previewSrc;
-    const canSubmit = !!name.trim() && hasImage && !fileError;
+    const visionModeError = selectedFile.current && localAnimated === false && visionMode === "storyboard"
+        ? NON_ANIMATED_STORYBOARD_ERROR
+        : null;
+    const canSubmit = !!name.trim() && hasImage && !fileError && !visionModeError;
 
     const handleFileChange = () => {
         const f = fileInputRef.current?.files?.[0];
@@ -676,12 +828,22 @@ function AddStickerDialog({
         setFileError(err);
         if (err) {
             selectedFile.current = null;
+            setLocalAnimated(null);
             setPreviewSrc(null);
             if (fileInputRef.current) fileInputRef.current.value = "";
             return;
         }
         selectedFile.current = f;
+        setLocalAnimated(null);
         setUrl("");
+        const seq = ++fileCheckSeqRef.current;
+        void isMultiFrameGifBlob(f).then((animated) => {
+            if (fileCheckSeqRef.current !== seq) return;
+            setLocalAnimated(animated);
+            if (!modeTouchedRef.current) {
+                setVisionMode(animated ? "storyboard" : "static");
+            }
+        });
         const reader = new FileReader();
         reader.onload = () => setPreviewSrc(reader.result as string);
         reader.readAsDataURL(f);
@@ -691,10 +853,19 @@ function AddStickerDialog({
         const trimmed = url.trim();
         if (trimmed) {
             selectedFile.current = null;
+            setLocalAnimated(null);
             setFileError(null);
             if (fileInputRef.current) fileInputRef.current.value = "";
             setPreviewSrc(trimmed);
+            if (!modeTouchedRef.current) {
+                setVisionMode(isGifImageRef(trimmed) ? "storyboard" : "static");
+            }
         }
+    };
+
+    const handleModeChange = (next: StickerVisionMode) => {
+        modeTouchedRef.current = true;
+        setVisionMode(next);
     };
 
     const handleAdd = async () => {
@@ -702,14 +873,15 @@ function AddStickerDialog({
         setAdding(true);
         if (selectedFile.current) {
             try {
-                await addStickerToPack(packId, name.trim(), selectedFile.current);
-            } catch {
-                setFileError("添加失败，请换一张图片重试");
+                await addStickerToPack(packId, name.trim(), selectedFile.current, { visionMode });
+            } catch (err) {
+                const msg = err instanceof Error ? err.message : "";
+                setFileError(msg === NON_ANIMATED_STORYBOARD_ERROR ? msg : "添加失败，请换一张图片重试");
                 setAdding(false);
                 return;
             }
         } else if (url.trim()) {
-            addStickerByUrlToPack(packId, name.trim(), url.trim());
+            addStickerByUrlToPack(packId, name.trim(), url.trim(), { visionMode });
         }
         onDone();
     };
@@ -772,6 +944,19 @@ function AddStickerDialog({
                             )}
                             {fileError && <span className="ts-11 ml-1" style={{ color: "var(--c-danger)" }}>{fileError}</span>}
                         </div>
+
+                        <div className="flex flex-col gap-1.5">
+                            <label className="menu-desc ml-1">AI 识图方式</label>
+                            <VisionModeSwitch value={visionMode} onChange={handleModeChange} disabled={adding} />
+                            <span className="ts-11 ml-1 opacity-65">
+                                {visionMode === "storyboard"
+                                    ? "将抽帧拼接为动态逐帧拼图缓存（仅多帧 GIF 可用）"
+                                    : "保存为本地压缩静态图 Base64 缓存，保证各类接口稳定识图"}
+                            </span>
+                            {visionModeError && (
+                                <span className="ts-11 ml-1" style={{ color: "var(--c-danger)" }}>{visionModeError}</span>
+                            )}
+                        </div>
                     </div>
                 </div>
 
@@ -798,6 +983,8 @@ type BatchRow = {
     file?: File;
     url: string;
     name: string;
+    visionMode: StickerVisionMode;
+    isMultiFrameGif?: boolean;
 };
 
 const BATCH_STICKER_URL_RE = /https?:\/\/[^\s，。；;]+/i;
@@ -874,18 +1061,25 @@ function BatchAddStickerDialog({
     const addFiles = (files: FileList | null) => {
         if (!files) return;
         const imgs = Array.from(files).filter(f => f.type.startsWith("image/"));
-        const next: BatchRow[] = imgs.map((file, i) => {
-            const url = URL.createObjectURL(file);
-            urlsRef.current.push(url);
-            return {
-                id: `row_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 5)}`,
-                source: "file" as const,
-                file,
-                url,
-                name: getStickerBaseName(file.name),
-            };
+        if (imgs.length === 0) return;
+        void Promise.all(
+            imgs.map(async (file, i) => {
+                const url = URL.createObjectURL(file);
+                urlsRef.current.push(url);
+                const animated = await isMultiFrameGifBlob(file);
+                return {
+                    id: `row_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 5)}`,
+                    source: "file" as const,
+                    file,
+                    url,
+                    name: getStickerBaseName(file.name),
+                    visionMode: (animated ? "storyboard" : "static") as StickerVisionMode,
+                    isMultiFrameGif: animated,
+                };
+            }),
+        ).then((next) => {
+            setRows(prev => [...prev, ...next]);
         });
-        setRows(prev => [...prev, ...next]);
         if (fileInputRef.current) fileInputRef.current.value = "";
     };
 
@@ -902,6 +1096,7 @@ function BatchAddStickerDialog({
                 source: "url" as const,
                 url: row.url,
                 name: row.name,
+                visionMode: (isGifImageRef(row.url) ? "storyboard" : "static") as StickerVisionMode,
             })),
         ]);
         setUrlText("");
@@ -909,6 +1104,10 @@ function BatchAddStickerDialog({
     };
 
     const setRowName = (id: string, name: string) => setRows(prev => prev.map(r => r.id === id ? { ...r, name } : r));
+    const toggleRowVisionMode = (id: string) => setRows(prev => prev.map(r => (
+        r.id === id ? { ...r, visionMode: r.visionMode === "static" ? "storyboard" : "static" } : r
+    )));
+    const setAllVisionMode = (mode: StickerVisionMode) => setRows(prev => prev.map(r => ({ ...r, visionMode: mode })));
     const removeRow = (id: string) => setRows(prev => prev.filter(r => r.id !== id));
     const resetToFilenames = () => setRows(prev => prev.map((r, i) => ({
         ...r,
@@ -929,7 +1128,13 @@ function BatchAddStickerDialog({
         const k = t.toLowerCase();
         if (existingNames.current.has(k)) return "与已有表情重名";
         if ((nameCounts.get(k) ?? 0) > 1) return "本批重名";
-        if (r.file) return checkStickerBlob(r.file);
+        if (r.file) {
+            const blobErr = checkStickerBlob(r.file);
+            if (blobErr) return blobErr;
+            if (r.isMultiFrameGif === false && r.visionMode === "storyboard") {
+                return NON_ANIMATED_STORYBOARD_ERROR;
+            }
+        }
         return null;
     };
 
@@ -946,12 +1151,12 @@ function BatchAddStickerDialog({
         if (fileRows.length > 0) {
             await addStickersToPack(
                 packId,
-                fileRows.map(r => ({ name: r.name.trim(), blob: r.file })),
+                fileRows.map(r => ({ name: r.name.trim(), blob: r.file, visionMode: r.visionMode })),
                 (done) => setProgress(Math.round((done / total) * 100)),
             );
         }
         urlRows.forEach((row, i) => {
-            addStickerByUrlToPack(packId, row.name.trim(), row.url);
+            addStickerByUrlToPack(packId, row.name.trim(), row.url, { visionMode: row.visionMode });
             setProgress(Math.round(((fileRows.length + i + 1) / total) * 100));
         });
         setAdding(false);
@@ -990,6 +1195,8 @@ function BatchAddStickerDialog({
                                 <button className="ui-chip" onClick={() => fileInputRef.current?.click()}>+ 继续选择</button>
                                 <button className="ui-chip" onClick={resetToFilenames}>用来源命名</button>
                                 <button className="ui-chip" onClick={numberNames}>按序号</button>
+                                <button type="button" className="ui-chip" onClick={() => setAllVisionMode("static")}>全部静态</button>
+                                <button type="button" className="ui-chip" onClick={() => setAllVisionMode("storyboard")}>全部逐帧</button>
                             </div>
                         )}
 
@@ -1035,6 +1242,16 @@ function BatchAddStickerDialog({
                                             </div>
                                             <button
                                                 type="button"
+                                                onClick={() => toggleRowVisionMode(r.id)}
+                                                disabled={adding}
+                                                className="ui-chip shrink-0 px-2 py-1 ts-11"
+                                                {...(r.visionMode === "storyboard" ? { "data-selected": "" } : {})}
+                                                title="点击切换发给 AI 的识图方式"
+                                            >
+                                                {r.visionMode === "storyboard" ? "逐帧" : "静态"}
+                                            </button>
+                                            <button
+                                                type="button"
                                                 aria-label="移除"
                                                 onClick={() => removeRow(r.id)}
                                                 className="w-7 h-7 shrink-0 rounded-full flex items-center justify-center text-[var(--c-danger)] bg-black/5 dark:bg-white/10"
@@ -1064,18 +1281,25 @@ function BatchAddStickerDialog({
 
 type PrebakeCandidate = {
     id: string;
+    packId: string;
+    stickerId: string;
     name: string;
     packName: string;
     ref: string;
+    mode: StickerVisionMode;
+    isExternal: boolean;
     cached: boolean;
 };
 
 type PrebakeFailure = {
     id: string;
+    packId: string;
+    stickerId: string;
     name: string;
     packName: string;
     ref: string;
     reason: string;
+    notAnimated?: boolean;
 };
 
 type PrebakeStats = {
@@ -1083,7 +1307,7 @@ type PrebakeStats = {
     done: number;
     converted: number;
     alreadyCached: number;
-    notGif: number;
+    notAnimated: number;
     failed: number;
 };
 
@@ -1099,7 +1323,7 @@ function GifStoryboardPrebakeDialog({
     const [selectedPackId, setSelectedPackId] = useState<string>(packs[0]?.id ?? ALL_PACKS_OPTION_ID);
     const [scanning, setScanning] = useState(false);
     const [candidates, setCandidates] = useState<PrebakeCandidate[]>([]);
-    const [staticCount, setStaticCount] = useState(0);
+    const [showOnlyUncached, setShowOnlyUncached] = useState(false);
     const [running, setRunning] = useState(false);
     const [stats, setStats] = useState<PrebakeStats | null>(null);
     const [failures, setFailures] = useState<PrebakeFailure[]>([]);
@@ -1125,32 +1349,40 @@ function GifStoryboardPrebakeDialog({
         setStats(null);
         setFailures([]);
         try {
-            const gifItems: Array<Omit<PrebakeCandidate, "cached">> = [];
-            let nonGif = 0;
+            // 重新读取最新 pack 数据，确保包含刚切换过的 visionMode
+            const latestById = new Map(loadStickerPacks().map((p) => [p.id, p]));
+            const items: Array<Omit<PrebakeCandidate, "cached">> = [];
 
             for (const pack of targetPacks) {
-                const needAssetLookup = pack.stickers.some((s) => !s.externalUrl?.trim() && s.assetId);
-                const resolvedMap = needAssetLookup ? await resolvePackStickerMap(pack) : {};
-                for (const s of pack.stickers) {
+                const freshPack = latestById.get(pack.id) ?? pack;
+                const needAssetLookup = freshPack.stickers.some((s) => !s.externalUrl?.trim() && s.assetId);
+                const resolvedMap = needAssetLookup ? await resolvePackStickerMap(freshPack) : {};
+                for (const s of freshPack.stickers) {
                     const ref = (s.externalUrl?.trim() || resolvedMap[s.name] || "").trim();
                     if (!ref) continue;
-                    if (isGifImageRef(ref)) {
-                        gifItems.push({
-                            id: `${pack.id}:${s.id}`,
-                            name: s.name,
-                            packName: pack.name,
-                            ref,
-                        });
-                    } else {
-                        nonGif += 1;
-                    }
+                    items.push({
+                        id: `${freshPack.id}:${s.id}`,
+                        packId: freshPack.id,
+                        stickerId: s.id,
+                        name: s.name,
+                        packName: freshPack.name,
+                        ref,
+                        mode: getStickerEffectiveVisionMode(s, ref),
+                        isExternal: Boolean(s.externalUrl?.trim()),
+                    });
                 }
             }
 
-            const cachedSet = await checkCachedGifStoryboardRefs(gifItems.map((item) => item.ref));
+            const cachedSet = await checkCachedStickerVisionRefs(
+                items.map((item) => ({ ref: item.ref, mode: item.mode })),
+            );
             if (!mountedRef.current) return;
-            setCandidates(gifItems.map((item) => ({ ...item, cached: cachedSet.has(item.ref) })));
-            setStaticCount(nonGif);
+            setCandidates(
+                items.map((item) => ({
+                    ...item,
+                    cached: cachedSet.has(getStickerVisionCheckKey(item.ref, item.mode)),
+                })),
+            );
         } finally {
             if (mountedRef.current) setScanning(false);
         }
@@ -1164,6 +1396,40 @@ function GifStoryboardPrebakeDialog({
 
     const cachedCount = candidates.filter((c) => c.cached).length;
     const pendingCandidates = candidates.filter((c) => !c.cached);
+    const staticModeCount = candidates.filter((c) => c.mode === "static").length;
+    const storyboardModeCount = candidates.length - staticModeCount;
+    const visibleCandidates = useMemo(
+        () => (showOnlyUncached ? candidates.filter((c) => !c.cached) : candidates),
+        [candidates, showOnlyUncached],
+    );
+
+    const applyModeChange = async (
+        targets: PrebakeCandidate[],
+        resolveNextMode: (item: PrebakeCandidate) => StickerVisionMode,
+    ) => {
+        if (running || scanning || targets.length === 0) return;
+        const nextModes = new Map<string, StickerVisionMode>();
+        for (const item of targets) {
+            const nextMode = resolveNextMode(item);
+            nextModes.set(item.id, nextMode);
+            updateStickerVisionMode(item.packId, item.stickerId, nextMode);
+        }
+        const updatedList = candidates.map((item) => {
+            const nextMode = nextModes.get(item.id);
+            return nextMode ? { ...item, mode: nextMode } : item;
+        });
+        const cachedSet = await checkCachedStickerVisionRefs(
+            updatedList.map((item) => ({ ref: item.ref, mode: item.mode })),
+        );
+        if (!mountedRef.current) return;
+        setCandidates(
+            updatedList.map((item) => ({
+                ...item,
+                cached: cachedSet.has(getStickerVisionCheckKey(item.ref, item.mode)),
+            })),
+        );
+        setFailures((prev) => prev.filter((f) => !nextModes.has(f.id)));
+    };
 
     const runPrebake = async (onlyFailed = false) => {
         if (running || scanning) return;
@@ -1181,7 +1447,7 @@ function GifStoryboardPrebakeDialog({
             done: 0,
             converted: 0,
             alreadyCached: 0,
-            notGif: 0,
+            notAnimated: 0,
             failed: 0,
         };
         setStats({ ...nextStats });
@@ -1196,7 +1462,7 @@ function GifStoryboardPrebakeDialog({
                 const index = cursor;
                 cursor += 1;
                 const item = queue[index];
-                const outcome = await buildGifStoryboardFromRefDetailed(item.ref);
+                const outcome = await buildStickerVisionFromRefDetailed(item.ref, item.mode);
                 if (!mountedRef.current) return;
 
                 nextStats.done += 1;
@@ -1206,17 +1472,28 @@ function GifStoryboardPrebakeDialog({
                 } else if (outcome.status === "cached") {
                     nextStats.alreadyCached += 1;
                     succeededIds.add(item.id);
-                } else if (outcome.status === "not_gif") {
-                    nextStats.notGif += 1;
-                    succeededIds.add(item.id);
+                } else if (outcome.status === "not_animated") {
+                    nextStats.notAnimated += 1;
+                    failedList.push({
+                        id: item.id,
+                        packId: item.packId,
+                        stickerId: item.stickerId,
+                        name: item.name,
+                        packName: item.packName,
+                        ref: item.ref,
+                        reason: outcome.reason || NON_ANIMATED_STORYBOARD_ERROR,
+                        notAnimated: true,
+                    });
                 } else {
                     nextStats.failed += 1;
                     failedList.push({
                         id: item.id,
+                        packId: item.packId,
+                        stickerId: item.stickerId,
                         name: item.name,
                         packName: item.packName,
                         ref: item.ref,
-                        reason: outcome.reason || "下载或拆帧失败",
+                        reason: outcome.reason || (item.mode === "storyboard" ? "下载或拆帧失败" : "下载或压缩失败"),
                     });
                 }
                 setStats({ ...nextStats });
@@ -1240,16 +1517,16 @@ function GifStoryboardPrebakeDialog({
 
     return (
         <div className="modal-overlay" data-ui="modal" onClick={running ? undefined : onClose}>
-            <div className="modal-dialog" onClick={(e) => e.stopPropagation()} style={{ width: "min(440px, 92vw)" }}>
+            <div className="modal-dialog" onClick={(e) => e.stopPropagation()} style={{ width: "min(460px, 94vw)" }}>
                 <div className="modal-header">
-                    <h3 className="modal-title">一键存储逐帧（GIF 动图预缓存）</h3>
+                    <h3 className="modal-title">一键缓存视觉图（静态 / 动态逐帧）</h3>
                 </div>
 
                 <div className="modal-body">
                     <div className="flex flex-col gap-3.5 text-left w-full">
                         <div className="flex flex-col gap-1.5">
                             <label className="menu-desc ml-1">选择表情包合集</label>
-                            <div className="flex flex-wrap gap-2 max-h-[120px] overflow-y-auto p-0.5">
+                            <div className="flex flex-wrap gap-2 max-h-[104px] overflow-y-auto p-0.5">
                                 {packs.length > 1 && (
                                     <button
                                         type="button"
@@ -1281,19 +1558,93 @@ function GifStoryboardPrebakeDialog({
                             style={{ background: "color-mix(in srgb, var(--c-icon) 6%, transparent)" }}
                         >
                             {scanning ? (
-                                <div className="ts-12 text-[var(--c-text)] opacity-75">正在扫描已存逐帧缓存...</div>
+                                <div className="ts-12 text-[var(--c-text)] opacity-75">正在扫描本地视觉缓存...</div>
                             ) : (
                                 <>
                                     <div className="ts-13 font-semibold text-[var(--c-text-title)]">
-                                        GIF 动图 {candidates.length} 张 · 已存逐帧 {cachedCount} 张 · 待处理 {pendingCandidates.length} 张
+                                        共 {candidates.length} 张 · 静态 {staticModeCount} · 逐帧 {storyboardModeCount} · 已存 {cachedCount} · 待存 {pendingCandidates.length}
                                     </div>
                                     <div className="ts-11 text-[var(--c-text)] opacity-65">
-                                        {staticCount > 0 ? `另有静态图 ${staticCount} 张无需拆帧；` : ""}
-                                        存完后聊天触发回复将只读本地缓存，绝不现场联网卡住。
+                                        外链静态图和 GIF 动图会按所选方式存为本地 Base64 缓存；聊天直接传本地 Base64，避免 OpenAI 接口读不到图床外链。
                                     </div>
                                 </>
                             )}
                         </div>
+
+                        {!scanning && candidates.length > 0 && (
+                            <div className="flex flex-col gap-2">
+                                <div className="flex items-center justify-between gap-2 flex-wrap">
+                                    <div className="flex items-center gap-1.5">
+                                        <button
+                                            type="button"
+                                            disabled={running}
+                                            className="ui-chip ts-11"
+                                            onClick={() => { void applyModeChange(candidates, () => "static"); }}
+                                        >
+                                            全部设为静态
+                                        </button>
+                                        <button
+                                            type="button"
+                                            disabled={running}
+                                            className="ui-chip ts-11"
+                                            onClick={() => { void applyModeChange(candidates, () => "storyboard"); }}
+                                        >
+                                            全部设为逐帧
+                                        </button>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        className="ui-chip ts-11"
+                                        onClick={() => setShowOnlyUncached((prev) => !prev)}
+                                        {...(showOnlyUncached ? { "data-selected": "" } : {})}
+                                    >
+                                        {showOnlyUncached ? `仅看未缓存 (${pendingCandidates.length})` : `显示全部 (${candidates.length})`}
+                                    </button>
+                                </div>
+
+                                <div className="max-h-[190px] overflow-y-auto flex flex-col gap-1.5 pr-1">
+                                    {visibleCandidates.length === 0 ? (
+                                        <div className="ts-12 opacity-60 text-center py-4">当前筛选项下没有表情</div>
+                                    ) : (
+                                        visibleCandidates.map((item) => (
+                                            <div
+                                                key={item.id}
+                                                className="rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2"
+                                                style={{ background: "color-mix(in srgb, var(--c-icon) 5%, transparent)" }}
+                                            >
+                                                <div className="min-w-0 flex-1 flex items-center gap-2">
+                                                    <span
+                                                        className="w-2 h-2 rounded-full shrink-0"
+                                                        style={{ backgroundColor: item.cached ? "#10b981" : "var(--c-icon)" }}
+                                                        title={item.cached ? "已存本地缓存" : "未存缓存"}
+                                                    />
+                                                    <div className="min-w-0 flex-1">
+                                                        <div className="ts-12 font-medium text-[var(--c-text-title)] truncate">
+                                                            {selectedPackId === ALL_PACKS_OPTION_ID ? `[${item.packName}] ` : ""}
+                                                            {item.name}
+                                                        </div>
+                                                        <div className="ts-10 text-[var(--c-text)] opacity-55 truncate">
+                                                            {item.isExternal ? "网络外链" : "本地上传"} · {item.cached ? "已存 Base64" : "待缓存"}
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    disabled={running}
+                                                    onClick={() => {
+                                                        void applyModeChange([item], (curr) => (curr.mode === "static" ? "storyboard" : "static"));
+                                                    }}
+                                                    className="ui-chip ts-11 px-2 py-0.5 shrink-0"
+                                                    {...(item.mode === "storyboard" ? { "data-selected": "" } : {})}
+                                                >
+                                                    {item.mode === "storyboard" ? "动态逐帧" : "静态图片"}
+                                                </button>
+                                            </div>
+                                        ))
+                                    )}
+                                </div>
+                            </div>
+                        )}
 
                         {stats && (
                             <div className="flex flex-col gap-1.5">
@@ -1308,8 +1659,8 @@ function GifStoryboardPrebakeDialog({
                                     />
                                 </div>
                                 <div className="ts-11 text-[var(--c-text)] opacity-75">
-                                    新存储 {stats.converted} · 已有缓存 {stats.alreadyCached}
-                                    {stats.notGif > 0 ? ` · 非动图 ${stats.notGif}` : ""}
+                                    新缓存 {stats.converted} · 已有缓存 {stats.alreadyCached}
+                                    {stats.notAnimated > 0 ? ` · 非动图无法拆帧 ${stats.notAnimated}` : ""}
                                     {stats.failed > 0 ? ` · 失败 ${stats.failed}` : ""}
                                 </div>
                             </div>
@@ -1318,21 +1669,37 @@ function GifStoryboardPrebakeDialog({
                         {failures.length > 0 && (
                             <div className="flex flex-col gap-1.5">
                                 <div className="ts-12 font-semibold" style={{ color: "var(--c-danger)" }}>
-                                    失败明细（共 {failures.length} 张）
+                                    未完成明细（共 {failures.length} 张）
                                 </div>
-                                <div className="max-h-[160px] overflow-y-auto flex flex-col gap-2 pr-1">
+                                <div className="max-h-[150px] overflow-y-auto flex flex-col gap-2 pr-1">
                                     {failures.map((item) => (
                                         <div
                                             key={item.id}
-                                            className="rounded-lg p-2 ts-11 flex flex-col gap-0.5"
+                                            className="rounded-lg p-2 ts-11 flex items-center justify-between gap-2"
                                             style={{ background: "color-mix(in srgb, var(--c-danger) 8%, transparent)" }}
                                         >
-                                            <div className="font-semibold text-[var(--c-text-title)] truncate">
-                                                [{item.packName}] {item.name}
+                                            <div className="min-w-0 flex-1 flex flex-col gap-0.5">
+                                                <div className="font-semibold text-[var(--c-text-title)] truncate">
+                                                    [{item.packName}] {item.name}
+                                                </div>
+                                                <div style={{ color: "var(--c-danger)" }}>{item.reason}</div>
+                                                {/^https?:\/\//i.test(item.ref) && (
+                                                    <div className="opacity-60 truncate text-[var(--c-text)]">{item.ref}</div>
+                                                )}
                                             </div>
-                                            <div style={{ color: "var(--c-danger)" }}>{item.reason}</div>
-                                            {/^https?:\/\//i.test(item.ref) && (
-                                                <div className="opacity-60 truncate text-[var(--c-text)]">{item.ref}</div>
+                                            {item.notAnimated && !running && (
+                                                <button
+                                                    type="button"
+                                                    className="ui-chip ts-11 shrink-0"
+                                                    onClick={() => {
+                                                        const target = candidates.find((c) => c.id === item.id);
+                                                        if (target) {
+                                                            void applyModeChange([target], () => "static");
+                                                        }
+                                                    }}
+                                                >
+                                                    改设为静态
+                                                </button>
                                             )}
                                         </div>
                                     ))}
@@ -1372,10 +1739,10 @@ function GifStoryboardPrebakeDialog({
                         onClick={() => { void runPrebake(false); }}
                     >
                         {running
-                            ? `存储中 (${stats?.done ?? 0}/${stats?.total ?? 0})`
+                            ? `缓存中 (${stats?.done ?? 0}/${stats?.total ?? 0})`
                             : pendingCandidates.length === 0
                                 ? "已全部存完"
-                                : `一键存储 (${pendingCandidates.length})`}
+                                : `一键缓存 (${pendingCandidates.length})`}
                     </button>
                 </div>
             </div>

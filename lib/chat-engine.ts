@@ -66,7 +66,11 @@ import { findEnabledToolForSchema, getEnabledTools, type EnabledTool } from "./t
 import { formatToolsForPrompt, formatToolSchema } from "./tool-prompt";
 import { parseToolCalls, parseToolFetches, executeToolCalls, formatToolResults } from "./tool-executor";
 import type { ToolCall, ToolResult } from "./tool-executor";
-import { getCustomStickerNames, getCustomStickerExample } from "./custom-sticker-storage";
+import {
+    getCustomStickerNames,
+    getCustomStickerExample,
+    resolveStickerForVision,
+} from "./custom-sticker-storage";
 import { formatCustomAppChatDirectivesForPrompt } from "./custom-app-chat-directives";
 import { loadAllTracks } from "./music-storage";
 import { getActiveAppTags } from "./content-tag-utils";
@@ -84,9 +88,14 @@ import { buildScheduleNotePromptBlock } from "./schedule-note-storage";
 import { isMediaStoreRef, loadMediaBlob } from "./media-cache-storage";
 import {
     buildGifStoryboardFromBlob,
+    buildStickerVisionFromBlob,
+    buildStickerVisionFromRefDetailed,
     dataUrlToImageBlob,
     getCachedGifStoryboardFromRef,
+    getCachedStickerVisionFromRef,
     isGifImageRef,
+    resolveStickerVisionMode,
+    type StickerVisionMode,
 } from "./gif-storyboard";
 import {
     DEFAULT_CHAT_BILINGUAL_PROMPT,
@@ -202,59 +211,104 @@ type VisionImageResolveResult =
     | { drop: true }
     | { keep: true };
 
+async function resolveVisionBlobResult(
+    blob: Blob,
+    keyHint: string,
+    visionMode?: StickerVisionMode,
+    mimeHint?: string,
+): Promise<VisionImageResolveResult> {
+    if (visionMode) {
+        const built = await buildStickerVisionFromBlob(blob, visionMode, { keyHint });
+        return built.result?.dataUrl
+            ? {
+                url: built.result.dataUrl,
+                storyboardFrames: built.result.isStoryboard ? built.result.sampledCount : undefined,
+            }
+            : { drop: true };
+    }
+    if (isGifMimeType(mimeHint) || isGifMimeType(blob.type)) {
+        const sb = await buildGifStoryboardFromBlob(blob, { keyHint });
+        return sb?.dataUrl
+            ? { url: sb.dataUrl, storyboardFrames: sb.isStoryboard ? sb.sampledCount : undefined }
+            : { drop: true };
+    }
+    return { url: await readCompressedImageDataUrl(blob) };
+}
+
 async function resolveVisionImageRefForApi(
     imageRef: string,
-    options?: { skipRemoteFetch?: boolean },
+    options?: { skipRemoteFetch?: boolean; visionMode?: StickerVisionMode },
 ): Promise<VisionImageResolveResult> {
     if (isMediaStoreRef(imageRef)) {
         const result = await loadMediaBlob(imageRef);
         if (!result) return { keep: true };
-        if (isGifMimeType(result.mimeType) || isGifMimeType(result.blob.type)) {
-            const sb = await buildGifStoryboardFromBlob(result.blob, { keyHint: imageRef });
-            return sb?.dataUrl
-                ? { url: sb.dataUrl, storyboardFrames: sb.isStoryboard ? sb.sampledCount : undefined }
-                : { drop: true };
-        }
-        return { url: await readCompressedImageDataUrl(result.blob) };
+        return resolveVisionBlobResult(result.blob, imageRef, options?.visionMode, result.mimeType);
     }
 
     if (imageRef.startsWith("data:image/")) {
         const blob = dataUrlToImageBlob(imageRef);
         if (!blob) return { keep: true };
-        if (isGifMimeType(getImageRefMimeType(imageRef)) || isGifMimeType(blob.type)) {
-            const sb = await buildGifStoryboardFromBlob(blob, { keyHint: imageRef });
-            return sb?.dataUrl
-                ? { url: sb.dataUrl, storyboardFrames: sb.isStoryboard ? sb.sampledCount : undefined }
-                : { drop: true };
+        return resolveVisionBlobResult(blob, imageRef, options?.visionMode, getImageRefMimeType(imageRef));
+    }
+
+    // 表情包：按用户指定的视觉模式优先秒读本地 Base64 缓存；未缓存时允许按需经代理下载转 Base64 缓存再发送
+    if (options?.visionMode) {
+        const cached = await getCachedStickerVisionFromRef(imageRef, options.visionMode);
+        if (cached?.dataUrl) {
+            return {
+                url: cached.dataUrl,
+                storyboardFrames: cached.isStoryboard ? cached.sampledCount : undefined,
+            };
         }
-        return { url: await readCompressedImageDataUrl(blob) };
+        if (options.skipRemoteFetch) return { drop: true };
+        const built = await buildStickerVisionFromRefDetailed(imageRef, options.visionMode);
+        return built.ok && built.result?.dataUrl
+            ? {
+                url: built.result.dataUrl,
+                storyboardFrames: built.result.isStoryboard ? built.result.sampledCount : undefined,
+            }
+            : { drop: true };
     }
 
     if (isGifImageRef(imageRef)) {
-        // 聊天期间绝不现场联网下载外链 GIF：仅秒读表情包库提前存好的本地逐帧缓存；未缓存时退回只传表情名称
+        // 聊天期间绝不现场联网下载未手动缓存的普通外链 GIF
         const sb = await getCachedGifStoryboardFromRef(imageRef);
         return sb?.dataUrl
             ? { url: sb.dataUrl, storyboardFrames: sb.isStoryboard ? sb.sampledCount : undefined }
             : { drop: true };
     }
 
-    void options;
     return { url: imageRef };
 }
 
 export async function prepareVisionPromptImageMessage(
     msg: ChatMessage,
-    options?: { skipRemoteFetch?: boolean },
+    options?: { skipRemoteFetch?: boolean; characterIds?: string[] },
 ): Promise<void> {
     if (msg.mediaType === "sticker") {
         if (msg.role !== "user") return;
         const stickerUrl = msg.mediaData?.stickerUrl?.trim();
         if (!stickerUrl) return;
-        const result = await resolveVisionImageRefForApi(stickerUrl, options);
+        const resolvedMeta = options?.characterIds?.length
+            ? await resolveStickerForVision({
+                characterIds: options.characterIds,
+                name: msg.mediaData?.label,
+                stickerUrl,
+            })
+            : {};
+        const effectiveMode = resolveStickerVisionMode(
+            resolvedMeta.visionMode ?? msg.mediaData?.stickerVisionMode,
+            stickerUrl,
+        );
+        const result = await resolveVisionImageRefForApi(stickerUrl, {
+            skipRemoteFetch: options?.skipRemoteFetch,
+            visionMode: effectiveMode,
+        });
         if ("url" in result) {
             msg.mediaData = {
                 ...(msg.mediaData ?? {}),
                 stickerUrl: result.url,
+                stickerVisionMode: effectiveMode,
                 stickerStoryboardFrames: result.storyboardFrames,
             };
         } else if ("drop" in result) {
@@ -268,7 +322,7 @@ export async function prepareVisionPromptImageMessage(
     }
 
     if (!isVisionPromptImageMessage(msg) || !msg.mediaUrl) return;
-    const result = await resolveVisionImageRefForApi(msg.mediaUrl, options);
+    const result = await resolveVisionImageRefForApi(msg.mediaUrl, { skipRemoteFetch: options?.skipRemoteFetch });
     if ("url" in result) {
         msg.mediaUrl = result.url;
     } else if ("drop" in result) {
@@ -2051,7 +2105,12 @@ export async function buildChatPromptMessages(
 
     if (config.enableImageRecognition && !options?.skipVisionImageResolve) {
         await Promise.all(
-            promptHistory.map(msg => prepareVisionPromptImageMessage(msg, { skipRemoteFetch: options?.skipRemoteVisionFetch })),
+            promptHistory.map(msg =>
+                prepareVisionPromptImageMessage(msg, {
+                    skipRemoteFetch: options?.skipRemoteVisionFetch,
+                    characterIds: [character.id],
+                }),
+            ),
         );
     }
 

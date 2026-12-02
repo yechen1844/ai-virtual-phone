@@ -190,7 +190,7 @@ export function StickerPanel({ onSend, characterId, characterIds }: StickerPanel
                     </div>
                 )}
                 {activePack?.stickers.map(sticker => {
-                    const url = packUrlMap[`${activePack.id}:${sticker.name}`];
+                    const url = packUrlMap[`${activePack.id}:${sticker.name}`] || sticker.externalUrl;
                     return (
                         <button
                             key={`${activePack.id}:${sticker.id}`}

@@ -16,7 +16,12 @@ const GRID_GAP_PX = 3;
 const GRID_PADDING_PX = 4;
 const TARGET_MAX_DATAURL_LENGTH = 260_000; // ~195KB 二进制上限，避免超限拒读
 const MAX_CACHE_ENTRIES = 256;
-const MAX_PERSISTENT_CACHE_ENTRIES = 500;
+const MAX_PERSISTENT_CACHE_ENTRIES = 2000;
+
+/** 表情包进入 AI 视觉上下文的模式：static=单张静图，storyboard=动图多帧拼图 */
+export type StickerVisionMode = "static" | "storyboard";
+
+export const NON_ANIMATED_STORYBOARD_ERROR = "非动图，无法拆帧";
 
 export interface GifStoryboardResult {
     dataUrl: string;
@@ -74,6 +79,34 @@ function getCacheKey(keyHint: string, maxCanvasSide: number): string {
         ? `h:${keyHint.length}:${fnv1a64Hex(keyHint)}`
         : keyHint;
     return `${maxCanvasSide}:${prefix}`;
+}
+
+/** 构造带视觉模式的缓存键：storyboard 沿用旧键保持既有缓存命中，static 加 static: 前缀互不冲突。 */
+function getVisionCacheKey(keyHint: string, mode: StickerVisionMode, maxCanvasSide: number): string {
+    const baseKey = getCacheKey(keyHint, maxCanvasSide);
+    return mode === "static" ? `static:${baseKey}` : baseKey;
+}
+
+export function getStickerVisionCheckKey(ref: string, mode: StickerVisionMode): string {
+    return `${mode}:${ref}`;
+}
+
+export function resolveStickerVisionMode(
+    explicitMode: StickerVisionMode | undefined,
+    imageRef: string,
+): StickerVisionMode {
+    if (explicitMode === "static" || explicitMode === "storyboard") return explicitMode;
+    return isGifImageRef(imageRef) ? "storyboard" : "static";
+}
+
+function isVisionEntryValidForMode(
+    entry: GifStoryboardResult | null | undefined,
+    mode: StickerVisionMode,
+): entry is GifStoryboardResult {
+    if (!entry?.dataUrl) return false;
+    // 手动选「动态逐帧」时严格要求多帧拼图，防止旧的单帧降级缓存冒充动图拆帧
+    if (mode === "storyboard" && !entry.isStoryboard) return false;
+    return true;
 }
 
 function setBoundedCache(key: string, value: GifStoryboardResult): void {
@@ -175,6 +208,17 @@ async function hasGifHeader(blob: Blob): Promise<boolean> {
         const head = new Uint8Array(await blob.slice(0, 6).arrayBuffer());
         const magic = String.fromCharCode(...head);
         return magic === "GIF87a" || magic === "GIF89a";
+    } catch {
+        return false;
+    }
+}
+
+export async function isMultiFrameGifBlob(blob: Blob): Promise<boolean> {
+    if (!(await hasGifHeader(blob))) return false;
+    try {
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        const decoded = decodeGifFramesPureJs(bytes, 2);
+        return Boolean(decoded && decoded.frames.length > 1);
     } catch {
         return false;
     }
@@ -555,25 +599,137 @@ export async function buildGifStoryboardFromBlob(
 }
 
 /**
+ * 按指定视觉模式（static / storyboard）将 Blob 编码为兼容所有大模型的压缩 JPEG DataURL。
+ * 选 storyboard 模式时严格要求多帧 GIF，非动图或单帧图不会静默降级为静图，而是明确返回“非动图，无法拆帧”。
+ */
+export async function buildStickerVisionFromBlob(
+    blob: Blob,
+    mode: StickerVisionMode,
+    options: { keyHint?: string; maxCanvasSide?: number } = {},
+): Promise<{ result: GifStoryboardResult | null; reason?: string }> {
+    const maxCanvasSide = options.maxCanvasSide ?? DEFAULT_MAX_CANVAS_SIDE;
+    const cacheKey = options.keyHint ? getVisionCacheKey(options.keyHint, mode, maxCanvasSide) : "";
+    if (cacheKey && storyboardCache.has(cacheKey)) {
+        const hit = storyboardCache.get(cacheKey)!;
+        if (isVisionEntryValidForMode(hit, mode)) return { result: hit };
+    }
+
+    if (cacheKey) {
+        const persisted = await readPersistentCache(cacheKey);
+        if (isVisionEntryValidForMode(persisted, mode)) {
+            setBoundedCache(cacheKey, persisted);
+            return { result: persisted };
+        }
+    }
+
+    if (mode === "static") {
+        const staticResult = await rasterizeSingleStaticFrame(blob, maxCanvasSide);
+        if (!staticResult?.dataUrl) {
+            return { result: null, reason: "图片解码或画布导出失败" };
+        }
+        if (cacheKey) {
+            setBoundedCache(cacheKey, staticResult);
+            void writePersistentCache(cacheKey, staticResult);
+        }
+        return { result: staticResult };
+    }
+
+    const isGif = await hasGifHeader(blob);
+    if (!isGif) {
+        return { result: null, reason: NON_ANIMATED_STORYBOARD_ERROR };
+    }
+    const storyboard = await buildStoryboardViaPureJs(blob, maxCanvasSide);
+    if (!isVisionEntryValidForMode(storyboard, "storyboard")) {
+        return { result: null, reason: NON_ANIMATED_STORYBOARD_ERROR };
+    }
+    if (cacheKey) {
+        setBoundedCache(cacheKey, storyboard);
+        void writePersistentCache(cacheKey, storyboard);
+    }
+    return { result: storyboard };
+}
+
+/**
+ * 仅查询本地内存 / IndexedDB 是否已缓存指定视觉模式的结果；绝不触发任何网络下载。
+ */
+export async function getCachedStickerVisionFromRef(
+    imageRef: string,
+    mode: StickerVisionMode,
+    options: { maxCanvasSide?: number } = {},
+): Promise<GifStoryboardResult | null> {
+    const ref = (imageRef || "").trim();
+    if (!ref) return null;
+    const maxCanvasSide = options.maxCanvasSide ?? DEFAULT_MAX_CANVAS_SIDE;
+    const cacheKey = getVisionCacheKey(ref, mode, maxCanvasSide);
+    if (storyboardCache.has(cacheKey)) {
+        const hit = storyboardCache.get(cacheKey)!;
+        if (isVisionEntryValidForMode(hit, mode)) return hit;
+    }
+    const persisted = await readPersistentCache(cacheKey);
+    if (isVisionEntryValidForMode(persisted, mode)) {
+        setBoundedCache(cacheKey, persisted);
+        return persisted;
+    }
+    return null;
+}
+
+/**
  * 仅查询本地内存 / IndexedDB 是否已缓存该 GIF 的逐帧拼图；绝不触发任何网络下载。
  */
 export async function getCachedGifStoryboardFromRef(
     imageRef: string,
     options: { maxCanvasSide?: number } = {},
 ): Promise<GifStoryboardResult | null> {
-    const ref = (imageRef || "").trim();
-    if (!ref) return null;
+    return getCachedStickerVisionFromRef(imageRef, "storyboard", options);
+}
+
+/**
+ * 批量检查一组（ref + mode）是否已存在对应的本地视觉缓存，返回命中的 `getStickerVisionCheckKey(ref, mode)` 集合。
+ */
+export async function checkCachedStickerVisionRefs(
+    items: Array<{ ref: string; mode: StickerVisionMode }>,
+    options: { maxCanvasSide?: number } = {},
+): Promise<Set<string>> {
     const maxCanvasSide = options.maxCanvasSide ?? DEFAULT_MAX_CANVAS_SIDE;
-    const cacheKey = getCacheKey(ref, maxCanvasSide);
-    if (storyboardCache.has(cacheKey)) {
-        return storyboardCache.get(cacheKey)!;
+    const cachedSet = new Set<string>();
+    const pendingLookup: Array<{ checkKey: string; mode: StickerVisionMode; dbKey: string }> = [];
+
+    for (const rawItem of items) {
+        const ref = (rawItem.ref || "").trim();
+        if (!ref) continue;
+        const mode = rawItem.mode;
+        const checkKey = getStickerVisionCheckKey(ref, mode);
+        const dbKey = getVisionCacheKey(ref, mode, maxCanvasSide);
+        const memHit = storyboardCache.get(dbKey);
+        if (isVisionEntryValidForMode(memHit, mode)) {
+            cachedSet.add(checkKey);
+        } else {
+            pendingLookup.push({ checkKey, mode, dbKey });
+        }
     }
-    const persisted = await readPersistentCache(cacheKey);
-    if (persisted) {
-        setBoundedCache(cacheKey, persisted);
-        return persisted;
+    if (pendingLookup.length === 0) return cachedSet;
+
+    const db = getPersistentDb();
+    if (!db) return cachedSet;
+    try {
+        const rows = await db.entries.bulkGet(pendingLookup.map((item) => item.dbKey));
+        rows.forEach((row, index) => {
+            if (!row?.dataUrl) return;
+            const entry: GifStoryboardResult = {
+                dataUrl: row.dataUrl,
+                isStoryboard: Boolean(row.isStoryboard),
+                frameCount: Number(row.frameCount) || 1,
+                sampledCount: Number(row.sampledCount) || 1,
+            };
+            const item = pendingLookup[index];
+            if (!isVisionEntryValidForMode(entry, item.mode)) return;
+            setBoundedCache(item.dbKey, entry);
+            cachedSet.add(item.checkKey);
+        });
+    } catch {
+        // Ignore IndexedDB lookup failure
     }
-    return null;
+    return cachedSet;
 }
 
 /**
@@ -583,42 +739,89 @@ export async function checkCachedGifStoryboardRefs(
     refs: string[],
     options: { maxCanvasSide?: number } = {},
 ): Promise<Set<string>> {
-    const maxCanvasSide = options.maxCanvasSide ?? DEFAULT_MAX_CANVAS_SIDE;
+    const normalizedRefs = refs.map((r) => (r || "").trim()).filter(Boolean);
+    const hitKeys = await checkCachedStickerVisionRefs(
+        normalizedRefs.map((ref) => ({ ref, mode: "storyboard" })),
+        options,
+    );
     const cachedSet = new Set<string>();
-    const pendingLookup: Array<{ ref: string; key: string }> = [];
-
-    for (const raw of refs) {
-        const ref = (raw || "").trim();
-        if (!ref) continue;
-        const key = getCacheKey(ref, maxCanvasSide);
-        if (storyboardCache.has(key)) {
+    for (const ref of normalizedRefs) {
+        if (hitKeys.has(getStickerVisionCheckKey(ref, "storyboard"))) {
             cachedSet.add(ref);
-        } else {
-            pendingLookup.push({ ref, key });
         }
-    }
-    if (pendingLookup.length === 0) return cachedSet;
-
-    const db = getPersistentDb();
-    if (!db) return cachedSet;
-    try {
-        const rows = await db.entries.bulkGet(pendingLookup.map((item) => item.key));
-        rows.forEach((row, index) => {
-            if (!row?.dataUrl) return;
-            const item = pendingLookup[index];
-            setBoundedCache(item.key, {
-                dataUrl: row.dataUrl,
-                isStoryboard: Boolean(row.isStoryboard),
-                frameCount: Number(row.frameCount) || 1,
-                sampledCount: Number(row.sampledCount) || 1,
-            });
-            cachedSet.add(item.ref);
-        });
-    } catch {
-        // Ignore IndexedDB lookup failure
     }
     return cachedSet;
 }
+
+export type StickerVisionPrebakeOutcome = {
+    ok: boolean;
+    status: "cached" | "converted" | "not_animated" | "failed";
+    mode: StickerVisionMode;
+    result?: GifStoryboardResult;
+    reason?: string;
+};
+
+/**
+ * 按指定视觉模式（静态图片 / 动态逐帧）下载、编码并缓存表情包。
+ * 同链接+模式的并发请求会自动合并。
+ */
+export async function buildStickerVisionFromRefDetailed(
+    imageRef: string,
+    mode: StickerVisionMode,
+    options: { maxCanvasSide?: number; forceRefresh?: boolean } = {},
+): Promise<StickerVisionPrebakeOutcome> {
+    const ref = (imageRef || "").trim();
+    if (!ref) return { ok: false, status: "failed", mode, reason: "表情链接为空" };
+    const maxCanvasSide = options.maxCanvasSide ?? DEFAULT_MAX_CANVAS_SIDE;
+
+    if (!options.forceRefresh) {
+        const cached = await getCachedStickerVisionFromRef(ref, mode, { maxCanvasSide });
+        if (cached) return { ok: true, status: "cached", mode, result: cached };
+    }
+
+    const cacheKey = getVisionCacheKey(ref, mode, maxCanvasSide);
+    const inFlightKey = `detail:${cacheKey}`;
+    const existing = detailedInFlightCache.get(inFlightKey);
+    if (existing && !options.forceRefresh) return existing;
+
+    const promise = (async (): Promise<StickerVisionPrebakeOutcome> => {
+        let blob: Blob | null = null;
+        if (ref.startsWith("data:image/")) {
+            blob = dataUrlToImageBlob(ref);
+            if (!blob) return { ok: false, status: "failed", mode, reason: "本地 DataURL 解析失败" };
+        } else {
+            const fetched = await fetchImageBlobWithDiagnostics(ref);
+            blob = fetched.blob;
+            if (!blob) {
+                return { ok: false, status: "failed", mode, reason: fetched.reason || "下载失败" };
+            }
+        }
+
+        const built = await buildStickerVisionFromBlob(blob, mode, { keyHint: ref, maxCanvasSide });
+        if (!built.result?.dataUrl) {
+            if (built.reason === NON_ANIMATED_STORYBOARD_ERROR) {
+                return { ok: false, status: "not_animated", mode, reason: NON_ANIMATED_STORYBOARD_ERROR };
+            }
+            return {
+                ok: false,
+                status: "failed",
+                mode,
+                reason: built.reason || (mode === "storyboard" ? "GIF 帧解码或画布导出失败" : "图片解码或压缩失败"),
+            };
+        }
+
+        // 确保 IndexedDB 写入落盘（buildStickerVisionFromBlob 内部异步触发写入，这里 await 一次保证立即可查）
+        await writePersistentCache(cacheKey, built.result);
+        return { ok: true, status: "converted", mode, result: built.result };
+    })().finally(() => {
+        detailedInFlightCache.delete(inFlightKey);
+    });
+
+    detailedInFlightCache.set(inFlightKey, promise);
+    return promise;
+}
+
+const detailedInFlightCache = new Map<string, Promise<StickerVisionPrebakeOutcome>>();
 
 export type GifStoryboardPrebakeOutcome = {
     ok: boolean;
@@ -634,42 +837,16 @@ export async function buildGifStoryboardFromRefDetailed(
     imageRef: string,
     options: { maxCanvasSide?: number; forceRefresh?: boolean } = {},
 ): Promise<GifStoryboardPrebakeOutcome> {
-    const ref = (imageRef || "").trim();
-    if (!ref) return { ok: false, status: "failed", reason: "表情链接为空" };
-    const maxCanvasSide = options.maxCanvasSide ?? DEFAULT_MAX_CANVAS_SIDE;
-
-    if (!options.forceRefresh) {
-        const cached = await getCachedGifStoryboardFromRef(ref, { maxCanvasSide });
-        if (cached) return { ok: true, status: "cached", result: cached };
+    const outcome = await buildStickerVisionFromRefDetailed(imageRef, "storyboard", options);
+    if (outcome.status === "not_animated") {
+        return { ok: false, status: "not_gif", reason: outcome.reason || NON_ANIMATED_STORYBOARD_ERROR };
     }
-
-    let blob: Blob | null = null;
-    if (ref.startsWith("data:image/")) {
-        blob = dataUrlToImageBlob(ref);
-        if (!blob) return { ok: false, status: "failed", reason: "本地 DataURL 解析失败" };
-    } else {
-        const fetched = await fetchImageBlobWithDiagnostics(ref);
-        blob = fetched.blob;
-        if (!blob) {
-            return { ok: false, status: "failed", reason: fetched.reason || "下载失败" };
-        }
-    }
-
-    const isGif = await hasGifHeader(blob);
-    if (!isGif) {
-        return { ok: true, status: "not_gif" };
-    }
-
-    const storyboard = await buildStoryboardViaPureJs(blob, maxCanvasSide)
-        ?? await rasterizeSingleStaticFrame(blob, maxCanvasSide);
-    if (!storyboard?.dataUrl) {
-        return { ok: false, status: "failed", reason: "GIF 帧解码或画布导出失败" };
-    }
-
-    const cacheKey = getCacheKey(ref, maxCanvasSide);
-    setBoundedCache(cacheKey, storyboard);
-    await writePersistentCache(cacheKey, storyboard);
-    return { ok: true, status: "converted", result: storyboard };
+    return {
+        ok: outcome.ok,
+        status: outcome.status,
+        result: outcome.result,
+        reason: outcome.reason,
+    };
 }
 
 /**
@@ -708,7 +885,7 @@ export async function buildGifStoryboardFromRef(
     return promise;
 }
 
-const prebakeQueue: string[] = [];
+const prebakeQueue: Array<{ ref: string; mode: StickerVisionMode }> = [];
 const prebakeEnqueuedSet = new Set<string>();
 let prebakeRunning = false;
 
@@ -719,11 +896,9 @@ async function drainPrebakeQueue(): Promise<void> {
         while (prebakeQueue.length > 0) {
             const batch = prebakeQueue.splice(0, 2);
             await Promise.allSettled(
-                batch.map(async (ref) => {
-                    prebakeEnqueuedSet.delete(ref);
-                    if (isGifImageRef(ref)) {
-                        await buildGifStoryboardFromRef(ref);
-                    }
+                batch.map(async ({ ref, mode }) => {
+                    prebakeEnqueuedSet.delete(getStickerVisionCheckKey(ref, mode));
+                    await buildStickerVisionFromRefDetailed(ref, mode);
                 }),
             );
             if (prebakeQueue.length > 0) {
@@ -736,21 +911,37 @@ async function drainPrebakeQueue(): Promise<void> {
 }
 
 /**
- * 后台静默预转换队列（导入 GIF 表情包后自动拉取、拆帧并永久缓存，不阻塞界面操作）。
+ * 后台静默预转换队列（导入外链表情后按选定模式自动拉取并转 Base64 永久缓存，不阻塞界面操作）。
  */
-export function enqueueGifStoryboardPrebake(refs: string[]): void {
-    if (typeof window === "undefined" || refs.length === 0) return;
+export function enqueueStickerVisionPrebake(
+    items: Array<{ ref: string; mode: StickerVisionMode }>,
+): void {
+    if (typeof window === "undefined" || items.length === 0) return;
     let added = false;
-    for (const raw of refs) {
-        const ref = (raw || "").trim();
-        if (!ref || !isGifImageRef(ref) || prebakeEnqueuedSet.has(ref)) continue;
-        const cacheKey = getCacheKey(ref, DEFAULT_MAX_CANVAS_SIDE);
-        if (storyboardCache.has(cacheKey)) continue;
-        prebakeEnqueuedSet.add(ref);
-        prebakeQueue.push(ref);
+    for (const rawItem of items) {
+        const ref = (rawItem.ref || "").trim();
+        if (!ref) continue;
+        const mode = rawItem.mode;
+        const queueKey = getStickerVisionCheckKey(ref, mode);
+        if (prebakeEnqueuedSet.has(queueKey)) continue;
+        const cacheKey = getVisionCacheKey(ref, mode, DEFAULT_MAX_CANVAS_SIDE);
+        if (isVisionEntryValidForMode(storyboardCache.get(cacheKey), mode)) continue;
+        prebakeEnqueuedSet.add(queueKey);
+        prebakeQueue.push({ ref, mode });
         added = true;
     }
     if (added) {
         setTimeout(() => { void drainPrebakeQueue(); }, 150);
     }
+}
+
+/**
+ * 后台静默预转换队列兼容入口（仅处理 GIF）。
+ */
+export function enqueueGifStoryboardPrebake(refs: string[]): void {
+    const items = refs
+        .map((r) => (r || "").trim())
+        .filter((ref) => Boolean(ref) && isGifImageRef(ref))
+        .map((ref) => ({ ref, mode: "storyboard" as const }));
+    enqueueStickerVisionPrebake(items);
 }
