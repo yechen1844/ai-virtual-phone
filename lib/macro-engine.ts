@@ -48,6 +48,7 @@ export class MacroEngine {
     vnBeats: string = "";
     vnCurrentBeat: string = "";
     affinity: string = "";
+    realPhoneContext: string = "";
     // Tool definitions
     tools: string = "";
     cocreateWriteActions: string = "";
@@ -193,6 +194,7 @@ export class MacroEngine {
 
         // App-specific fields
         if (body === "affinity") return this.affinity;
+        if (body === "realPhoneContext") return this.realPhoneContext;
         if (body === "state") return this.stateStr;
         if (body === "count") return String(this.followUpCount);
         if (body === "delay") return String(this.followUpDelay);
@@ -410,7 +412,7 @@ export const STATIC_MACRO_NAMES: ReadonlySet<string> = new Set([
     // 角色卡
     "description", "personality", "persona", "group",
     // 应用级
-    "affinity", "state", "count", "delay",
+    "affinity", "realPhoneContext", "state", "count", "delay",
     "timedWakeElapsedMinutes", "timedWakeMinutes", "timedWakeIntent",
     "scheduleReminderContext",
     "periodCareContext", "timeContext", "systemTimeZone", "characterTime",

@@ -37,6 +37,7 @@ import {
   mdiAccount,
   mdiHome,
   mdiBridge,
+  mdiEyeOutline,
   mdiHammerWrench,
   mdiGlassCocktail,
   mdiStorefrontOutline,
@@ -81,6 +82,7 @@ const MDI_PATHS: Record<IconId, string> = {
   characters: mdiAccount,
   dwelling: mdiHome,
   realitybridge: mdiBridge,
+  companion: mdiEyeOutline,
 };
 
 export function IconGlyph({ id, className }: IconGlyphProps) {

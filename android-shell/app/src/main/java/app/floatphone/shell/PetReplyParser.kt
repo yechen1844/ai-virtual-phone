@@ -18,11 +18,36 @@ object PetReplyParser {
     private val QUOTE_PREFIX_RE = Regex("""^\[引用\s*[:：][^\]]+\]\s*""")
     private val CJK_RE = Regex("""[\u3400-\u9FFF]""")
 
-    fun cleanHiddenBlocks(raw: String): String {
+    fun cleanHiddenBlocks(
+        raw: String,
+        extraThinkingTag: String? = null,
+        stripTexts: List<String>? = null,
+    ): String {
         var s = raw
             .replace("\r\n", "\n")
             .replace("\r", "\n")
-            .replace(Regex("""<think>[\s\S]*?</think>""", RegexOption.IGNORE_CASE), "")
+
+        // 清理默认及预设配置的思维链标签（支持 <tag>...</tag> 及预填开启时的纯闭合前缀 ...</tag>）
+        val thinkingTags = linkedSetOf("think", "thinking", "thought")
+        extraThinkingTag?.trim()?.takeIf { it.isNotEmpty() }?.let { thinkingTags.add(it) }
+        for (tag in thinkingTags) {
+            val escaped = Regex.escape(tag)
+            s = s.replace(Regex("""<$escaped\b[^>]*>[\s\S]*?</$escaped\s*>""", RegexOption.IGNORE_CASE), "")
+            val closeRe = Regex("""</$escaped\s*>""", RegexOption.IGNORE_CASE)
+            val closeMatch = closeRe.find(s)
+            if (closeMatch != null) {
+                s = s.substring(closeMatch.range.last + 1)
+            }
+            s = s.replace(Regex("""<$escaped\b[^>]*>""", RegexOption.IGNORE_CASE), "")
+        }
+
+        if (!stripTexts.isNullOrEmpty()) {
+            for (token in stripTexts) {
+                if (token.isNotEmpty()) s = s.replace(token, "")
+            }
+        }
+
+        s = s
             .replace(Regex("""<state>[\s\S]*?</state>""", RegexOption.IGNORE_CASE), "")
             .replace(Regex("""<status>[\s\S]*?</status>""", RegexOption.IGNORE_CASE), "")
             .replace(Regex("""<inner_monologue>[\s\S]*?</inner_monologue>""", RegexOption.IGNORE_CASE), "")
@@ -39,8 +64,13 @@ object PetReplyParser {
     }
 
     /** 通知栏与纯文本摘要用：清理掉标签并压成一句简短 preview */
-    fun cleanForNotificationPreview(raw: String, maxLen: Int = 120): String {
-        val cleaned = cleanHiddenBlocks(raw)
+    fun cleanForNotificationPreview(
+        raw: String,
+        maxLen: Int = 120,
+        extraThinkingTag: String? = null,
+        stripTexts: List<String>? = null,
+    ): String {
+        val cleaned = cleanHiddenBlocks(raw, extraThinkingTag, stripTexts)
             .replace(STICKER_TAG_RE) { m -> "[${m.groupValues[1].trim()}]" }
             .replace(VOICE_TAG_RE) { m -> "[语音] ${m.groupValues[1].trim()}" }
             .replace(PHOTO_TAG_RE) { m -> "[照片: ${m.groupValues[1].trim()}]" }
@@ -54,9 +84,11 @@ object PetReplyParser {
         raw: String,
         stickersMap: JSONObject? = null,
         isUser: Boolean = false,
+        extraThinkingTag: String? = null,
+        stripTexts: List<String>? = null,
     ): JSONArray {
         val out = JSONArray()
-        val cleaned = cleanHiddenBlocks(raw)
+        val cleaned = cleanHiddenBlocks(raw, extraThinkingTag, stripTexts)
         if (cleaned.isBlank()) return out
 
         val segments = cleaned.split(Regex("""\n\n+"""))

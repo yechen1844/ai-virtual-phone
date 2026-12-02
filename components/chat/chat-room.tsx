@@ -88,6 +88,36 @@ import {
 } from "@/lib/chat-screen-effects";
 import { abortableDelay, throwIfAborted } from "@/lib/abort-utils";
 import { GROUP_SELF_KEY, canGroupAdminAct, applyGroupAdminAction, buildGroupAdminNoticeText, getGroupMemberDisplayName, getGroupMuteRemainingMs, getGroupRole, isGroupMuted, formatMuteRemainingLabel, resolveGroupMemberKeyByName, type GroupAdminAction } from "@/lib/group-admin";
+
+function formatQuoteMessagePreview(msg: ChatMessage, maxLen: number): string {
+    const text = (msg.content || "").trim();
+    if (text) {
+        const prefix = msg.mediaData?.petScreenCapture ? "[桌宠截屏] " : "";
+        return `${prefix}${text}`.slice(0, maxLen);
+    }
+    switch (msg.mediaType) {
+        case "image":
+            return msg.mediaData?.petScreenCapture
+                ? "[桌宠屏幕截图]"
+                : msg.mediaData?.label?.trim()
+                    ? `[图片: ${msg.mediaData.label.trim()}]`.slice(0, maxLen)
+                    : "[图片]";
+        case "sticker":
+            return `[表情包: ${msg.mediaData?.label?.trim() || "表情"}]`.slice(0, maxLen);
+        case "media_file":
+            return `[${msg.mediaData?.fileType === "image" ? "图片" : "文件"}: ${msg.mediaData?.fileName || msg.mediaData?.label || "媒体"}]`.slice(0, maxLen);
+        case "audio":
+            return `[语音: ${msg.mediaData?.label?.trim() || "语音消息"}]`.slice(0, maxLen);
+        case "xiaohongshu_note_share":
+            return `[小红书: ${msg.mediaData?.xiaohongshuTitle || "笔记分享"}]`.slice(0, maxLen);
+        case "location":
+            return `[位置: ${msg.mediaData?.label || ""}]`.slice(0, maxLen);
+        case "music_share":
+            return `[音乐: ${msg.mediaData?.musicTitle || "音乐分享"}]`.slice(0, maxLen);
+        default:
+            return msg.mediaData?.label?.trim()?.slice(0, maxLen) || "[消息]";
+    }
+}
 import { extractTextToolDirectiveText } from "@/lib/text-tool-protocol";
 import { emitChatPluginEvent, getChatPluginHookBus, runChatPluginTransform } from "@/lib/chat-plugin-hooks";
 import { CHAT_PLUGIN_TOAST_EVENT, getChatPluginRuntime } from "@/lib/chat-plugin-runtime";
@@ -819,7 +849,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
             {quotingMessage && (
                 <div className="chat-quote-bar">
                     <div className="flex-1 ts-12 text-[var(--c-icon)] overflow-hidden text-ellipsis whitespace-nowrap">
-                        引用 {quotingMessage.role === "user" ? "你" : characterName}: {quotingMessage.content.slice(0, 40)}
+                        引用 {quotingMessage.role === "user" ? "你" : characterName}: {formatQuoteMessagePreview(quotingMessage, 40)}
                     </div>
                     <button onClick={onClearQuote} className="ui-bare-btn text-[var(--c-icon)] ts-16 leading-none p-[2px]">✕</button>
                 </div>
@@ -1619,7 +1649,11 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
             }
         };
         window.addEventListener("chat-messages-updated", onExternalMessageUpdate);
-        return () => window.removeEventListener("chat-messages-updated", onExternalMessageUpdate);
+        window.addEventListener("float-resume-sync", syncMessagesFromStorage);
+        return () => {
+            window.removeEventListener("chat-messages-updated", onExternalMessageUpdate);
+            window.removeEventListener("float-resume-sync", syncMessagesFromStorage);
+        };
     }, [session.id, syncMessagesFromStorage]);
 
     // --- Background generation: reload messages when a bg API call completes ---
@@ -4064,7 +4098,7 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
         const isQuoting = !!quotingMessage;
         const quoteData = quotingMessage ? {
             quoteMessageId: quotingMessage.id,
-            quotePreview: quotingMessage.content.slice(0, 50),
+            quotePreview: formatQuoteMessagePreview(quotingMessage, 50),
             quoteRole: quotingMessage.role,
         } : undefined;
         setQuotingMessage(null);
@@ -4510,14 +4544,22 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
         }
     };
 
+    const stripDisplayBubbleSuffix = (id: string): string =>
+        id.replace(/__display_(?:\d+|meta)$/, "");
+
+    const resolveMessageStoredId = (msg: ChatMessage | RenderChatMessage): string =>
+        (msg as RenderChatMessage).displaySourceId || stripDisplayBubbleSuffix(msg.id);
+
     const handleRetry = async (msgId: string) => {
-        const msgIndex = messages.findIndex(m => m.id === msgId);
+        const storedId = stripDisplayBubbleSuffix(msgId);
+        const msgIndex = messages.findIndex(m => m.id === storedId || m.id === msgId);
         if (msgIndex === -1 || messages[msgIndex].role !== "assistant") return;
 
+        const targetId = messages[msgIndex].id;
         const contextMessages = messages.slice(0, msgIndex);
 
         // Delete this message and everything after it
-        deleteChatMessagesFrom(msgId);
+        deleteChatMessagesFrom(targetId);
         setMessages(prev => prev.slice(0, msgIndex));
         setActiveMessageId(null);
 
@@ -4532,16 +4574,18 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
     };
 
     const handleRetractMessage = (msgId: string) => {
-        retractChatMessage(msgId);
-        setMessages(prev => prev.map(m => m.id === msgId ? { ...m, isRetracted: true } : m));
+        const storedId = stripDisplayBubbleSuffix(msgId);
+        retractChatMessage(storedId);
+        setMessages(prev => prev.map(m => m.id === storedId ? { ...m, isRetracted: true } : m));
         setActiveMessageId(null);
     };
 
-    const handleEditMessageStart = (msg: ChatMessage) => {
+    const handleEditMessageStart = (msg: ChatMessage | RenderChatMessage) => {
+        const storedId = resolveMessageStoredId(msg);
         setEditingResponseBatchId(null);
         setEditingResponseRoundId(null);
         setEditingResponseContent("");
-        setEditingMessageId(msg.id);
+        setEditingMessageId(storedId);
         // 语音条的文字存在 mediaData.label 里，content 是空的
         setEditingContent(msg.mediaType === "audio" ? (msg.mediaData?.label || msg.content) : msg.content);
         setActiveMessageId(null);
@@ -4980,11 +5024,16 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
             return;
         }
         setActiveMessageId(null);
-        const targetMsg = loadChatMessages(session.id).find(m => m.id === msgId);
-        if (!targetMsg) return;
+        const storedId = stripDisplayBubbleSuffix(msgId);
+        const targetMsg = loadChatMessages(session.id).find(m => m.id === storedId || m.id === msgId);
+        if (!targetMsg) {
+            deleteChatMessage(storedId);
+            setMessages(prev => prev.filter(m => m.id !== storedId && m.id !== msgId));
+            return;
+        }
         void deleteWeixinCloudBeforeLocal([targetMsg], () => {
-            deleteChatMessage(msgId);
-            setMessages(prev => prev.filter(m => m.id !== msgId));
+            deleteChatMessage(targetMsg.id);
+            setMessages(prev => prev.filter(m => m.id !== targetMsg.id && m.id !== msgId));
         });
     };
 
@@ -4998,16 +5047,17 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
             return;
         }
         setActiveMessageId(null);
+        const storedId = stripDisplayBubbleSuffix(msgId);
         const storedMessages = loadChatMessages(session.id);
-        const targetMsg = storedMessages.find(m => m.id === msgId);
+        const targetMsg = storedMessages.find(m => m.id === storedId || m.id === msgId);
         if (!targetMsg) return;
         const targetMessages = storedMessages.filter(m => (
             m.sessionId === session.id && compareChatMessages(m, targetMsg) >= 0
         ));
         void deleteWeixinCloudBeforeLocal(targetMessages, () => {
-            deleteChatMessagesFrom(msgId);
+            deleteChatMessagesFrom(targetMsg.id);
             setMessages(prev => {
-                const idx = prev.findIndex(m => m.id === msgId);
+                const idx = prev.findIndex(m => m.id === targetMsg.id);
                 return idx >= 0 ? prev.slice(0, idx) : prev;
             });
         });
@@ -5024,17 +5074,18 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
             return;
         }
         setActiveMessageId(null);
+        const storedId = stripDisplayBubbleSuffix(msgId);
         const storedMessages = loadChatMessages(session.id);
-        const targetMsg = storedMessages.find(m => m.id === msgId);
+        const targetMsg = storedMessages.find(m => m.id === storedId || m.id === msgId);
         if (!targetMsg) return;
         const targetMessages = storedMessages.filter(m => (
             m.sessionId === session.id && compareChatMessages(m, targetMsg) > 0
         ));
         if (!window.confirm("回退到此消息？将删除该条之后的所有消息，用于清除错误回复。")) return;
         void deleteWeixinCloudBeforeLocal(targetMessages, () => {
-            deleteChatMessagesAfter(msgId);
+            deleteChatMessagesAfter(targetMsg.id);
             setMessages(prev => {
-                const idx = prev.findIndex(m => m.id === msgId);
+                const idx = prev.findIndex(m => m.id === targetMsg.id);
                 return idx >= 0 ? prev.slice(0, idx + 1) : prev;
             });
         });
@@ -5065,7 +5116,8 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
     };
 
     /** Reusable context menu for user/assistant bubbles */
-    const renderBubbleContextMenu = (m: ChatMessage, options?: { allowMultiSelect?: boolean }) => {
+    const renderBubbleContextMenu = (m: RenderChatMessage, options?: { allowMultiSelect?: boolean }) => {
+        const targetId = resolveMessageStoredId(m);
         const menu = (
             <div
                 onPointerDown={e => e.stopPropagation()}
@@ -5074,7 +5126,8 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                 className="ctx-menu chat-floating-ctx-menu flex flex-col items-center gap-[6px] py-[4px] px-0"
                 data-role={m.role}>
                 <div className="flex">
-                    <button onClick={() => {
+                    <button onClick={(e) => {
+                        e.stopPropagation();
                         const text = m.content;
                         const fallbackCopy = () => {
                             const ta = document.createElement("textarea");
@@ -5093,27 +5146,27 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                         }
                         setActiveMessageId(null);
                     }} className="ctx-menu-btn">复制</button>
-                    <button onClick={() => (m.role === "assistant" ? handleEditResponseStart(m) : handleEditMessageStart(m))} className="ctx-menu-btn">
+                    <button onClick={(e) => { e.stopPropagation(); (m.role === "assistant" ? handleEditResponseStart(m) : handleEditMessageStart(m)); }} className="ctx-menu-btn">
                         {m.role === "assistant" && (m.rawResponseText || m.editableResponseText) ? "编辑回复" : "编辑"}
                     </button>
                     {m.mediaType === "audio" && m.mediaData?.label && (
-                        <button onClick={() => { setVoiceTextIds(prev => { const next = new Set(prev); if (next.has(m.id)) next.delete(m.id); else next.add(m.id); return next; }); setActiveMessageId(null); }} className="ctx-menu-btn">转文字</button>
+                        <button onClick={(e) => { e.stopPropagation(); setVoiceTextIds(prev => { const next = new Set(prev); if (next.has(m.id)) next.delete(m.id); else next.add(m.id); return next; }); setActiveMessageId(null); }} className="ctx-menu-btn">转文字</button>
                     )}
                     {m.role === "user" && (
-                        <button onClick={() => handleRetractMessage(m.id)} className="ctx-menu-btn">撤回消息</button>
+                        <button onClick={(e) => { e.stopPropagation(); handleRetractMessage(targetId); }} className="ctx-menu-btn">撤回消息</button>
                     )}
                     {m.role === "assistant" && (
-                        <button onClick={() => handleRetry(m.id)} className="ctx-menu-btn ctx-menu-btn-danger">重试以下</button>
+                        <button onClick={(e) => { e.stopPropagation(); handleRetry(targetId); }} className="ctx-menu-btn ctx-menu-btn-danger">重试以下</button>
                     )}
                 </div>
                 <div className="flex">
-                    <button onClick={() => { setQuotingMessage(m); setActiveMessageId(null); }} className="ctx-menu-btn">引用</button>
+                    <button onClick={(e) => { e.stopPropagation(); setQuotingMessage(m); setActiveMessageId(null); }} className="ctx-menu-btn">引用</button>
                     {options?.allowMultiSelect !== false && (
-                        <button onClick={() => startMultiSelectFromMessage(m)} className="ctx-menu-btn">多选</button>
+                        <button onClick={(e) => { e.stopPropagation(); startMultiSelectFromMessage(m); }} className="ctx-menu-btn">多选</button>
                     )}
-                    <button onClick={() => handleDeleteMessage(m.id)} className="ctx-menu-btn ctx-menu-btn-danger">删除</button>
-                    <button onClick={() => handleDeleteMessagesFrom(m.id)} className="ctx-menu-btn ctx-menu-btn-danger">删除以下</button>
-                    <button onClick={() => handleRollbackToMessage(m.id)} className="ctx-menu-btn ctx-menu-btn-danger">回退到此消息</button>
+                    <button onClick={(e) => { e.stopPropagation(); handleDeleteMessage(targetId); }} className="ctx-menu-btn ctx-menu-btn-danger">删除</button>
+                    <button onClick={(e) => { e.stopPropagation(); handleDeleteMessagesFrom(targetId); }} className="ctx-menu-btn ctx-menu-btn-danger">删除以下</button>
+                    <button onClick={(e) => { e.stopPropagation(); handleRollbackToMessage(targetId); }} className="ctx-menu-btn ctx-menu-btn-danger">回退到此消息</button>
                 </div>
                 {(() => {
                     // 聊天插件注册的消息操作菜单项
@@ -5171,7 +5224,8 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
         return wrapperRef.current ? createPortal(menu, wrapperRef.current) : menu;
     };
 
-    const renderSystemContextMenu = (msg: ChatMessage) => {
+    const renderSystemContextMenu = (msg: RenderChatMessage) => {
+        const targetId = resolveMessageStoredId(msg);
         if (isSystemInstructionMessage(msg)) {
             const instructionMenu = (
                 <div
@@ -5181,21 +5235,24 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                     className="ctx-menu chat-floating-ctx-menu flex py-[6px] px-0"
                 >
                     <button
-                        onClick={() => {
+                        onClick={(e) => {
+                            e.stopPropagation();
                             copyTextToClipboard(msg.content);
                             closeContextMenu();
                         }}
                         className="ctx-menu-btn"
                     >复制</button>
                     <button
-                        onClick={() => {
+                        onClick={(e) => {
+                            e.stopPropagation();
                             handleEditMessageStart(msg);
                         }}
                         className="ctx-menu-btn"
                     >编辑</button>
                     <button
-                        onClick={() => {
-                            handleDeleteMessage(msg.id);
+                        onClick={(e) => {
+                            e.stopPropagation();
+                            handleDeleteMessage(targetId);
                             closeContextMenu();
                         }}
                         className="ctx-menu-btn ctx-menu-btn-danger"
@@ -5214,7 +5271,8 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                 className="ctx-menu chat-floating-ctx-menu flex py-[6px] px-0"
             >
                 <button
-                    onClick={() => {
+                    onClick={(e) => {
+                        e.stopPropagation();
                         const text = msg.mediaType === "memory_write_request"
                             ? (msg.mediaData?.memoryContent || msg.content)
                             : msg.content;
@@ -5225,21 +5283,24 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                 >复制</button>
                 {(msg.rawResponseText || msg.responseBatchId || msg.editableResponseText) && (
                     <button
-                        onClick={() => {
+                        onClick={(e) => {
+                            e.stopPropagation();
                             handleEditResponseStart(msg);
                         }}
                         className="ctx-menu-btn"
                     >编辑</button>
                 )}
                 <button
-                    onClick={() => {
+                    onClick={(e) => {
+                        e.stopPropagation();
                         startMultiSelectFromMessage(msg);
                     }}
                     className="ctx-menu-btn"
                 >多选</button>
                 <button
-                    onClick={() => {
-                        handleDeleteMessage(msg.id);
+                    onClick={(e) => {
+                        e.stopPropagation();
+                        handleDeleteMessage(targetId);
                         closeContextMenu();
                     }}
                     className="ctx-menu-btn ctx-menu-btn-danger"
@@ -5430,7 +5491,8 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
             const hasFoldedPanel = !!(msg.statusPanel || msg.innerMonologue);
             const isSilentThought = !visibleContent && !msg.mediaType && hasFoldedPanel && msg.role !== "user";
             const isStandaloneHtmlPreview = !msg.mediaType && isStandaloneHtmlPreviewContent(displayContent);
-            const isMediaBubble = (!!msg.mediaType && CHAT_MEDIA_BUBBLE_TYPES.has(msg.mediaType)) || isStandaloneHtmlPreview;
+            const isPetScreenshotBubble = msg.mediaType === "image" && Boolean(msg.mediaData?.petScreenCapture);
+            const isMediaBubble = (!isPetScreenshotBubble && !!msg.mediaType && CHAT_MEDIA_BUBBLE_TYPES.has(msg.mediaType)) || isStandaloneHtmlPreview;
             const isEmptyBubble = !isVisualMedia && !visibleContent && uiRoleValue !== "system" && !hasFoldedPanel;
             const selectableStoredId = getSelectableStoredMessageId(msg);
 
@@ -6274,7 +6336,7 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                                         {...(activeMessageId === msg.id ? { "data-active": "" } : {})}
                                     >
                                         {msg.role === "user" ? "你" : (character?.name || "对方")}撤回了一条消息
-                                        {activeMessageId === msg.id && renderDeleteOnlyContextMenu(() => handleDeleteMessage(msg.id), () => startMultiSelectFromMessage(msg))}
+                                        {activeMessageId === msg.id && renderDeleteOnlyContextMenu(() => handleDeleteMessage(resolveMessageStoredId(msg)), () => startMultiSelectFromMessage(msg))}
                                     </div>
                                 ) : (
                                     <>
@@ -6385,7 +6447,7 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                                                 },
                                                 onContextMenu: (e: React.MouseEvent) => { e.preventDefault(); openMessageContextMenu(msg.id, { x: e.clientX, y: e.clientY }); },
                                             } : {})}
-                                            className={`chat-bubble-role-${msg.role} ${isMediaBubble ? "chat-bubble-media" : ""} ${isStandaloneHtmlPreview ? "chat-bubble-html-preview" : ""} ${renderMsg.mediaType === "music_share" ? "chat-bubble-music-share" : ""} ${renderMsg.mediaType === "gift" || renderMsg.mediaType === "image" || isStandaloneHtmlPreview ? "rounded-none" : "rounded-md"} break-words relative cursor-pointer select-none`}
+                                            className={`chat-bubble-role-${msg.role} ${isMediaBubble ? "chat-bubble-media" : ""} ${isStandaloneHtmlPreview ? "chat-bubble-html-preview" : ""} ${renderMsg.mediaType === "music_share" ? "chat-bubble-music-share" : ""} ${renderMsg.mediaType === "gift" || (renderMsg.mediaType === "image" && !renderMsg.mediaData?.petScreenCapture) || isStandaloneHtmlPreview ? "rounded-none" : "rounded-md"} break-words relative cursor-pointer select-none`}
                                             style={isStandaloneHtmlPreview ? STANDALONE_CARD_BUBBLE_STYLE : undefined}
                                             data-ui={msg.role === "user" ? "bubble-user" : "bubble-bot"}
                                             data-msg-id={msg.id}

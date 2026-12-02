@@ -15,7 +15,7 @@ const MAX_CELL_SIDE = 360;
 const GRID_GAP_PX = 3;
 const GRID_PADDING_PX = 4;
 const TARGET_MAX_DATAURL_LENGTH = 260_000; // ~195KB 二进制上限，避免超限拒读
-const MAX_CACHE_ENTRIES = 64;
+const MAX_CACHE_ENTRIES = 256;
 const MAX_PERSISTENT_CACHE_ENTRIES = 500;
 
 export interface GifStoryboardResult {

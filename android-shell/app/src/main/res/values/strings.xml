@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">float</string>
+    <string name="accessibility_service_desc">Float 身旁陪伴服务：用于感知当前使用应用、协助防沉溺敲门提醒、约定锁应用及授权后桌宠读屏陪伴。</string>
 </resources>

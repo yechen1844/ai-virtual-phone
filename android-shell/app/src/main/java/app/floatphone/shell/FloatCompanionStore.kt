@@ -1,0 +1,520 @@
+package app.floatphone.shell
+
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.os.Build
+import android.util.Base64
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+
+/**
+ * 身旁 & 桌宠本地规则共享仓库（SharedPreferences 持久化），
+ * 供 MainActivity、FloatAccessibilityService、KeepAliveService 三方同步读取。
+ */
+object FloatCompanionStore {
+    private const val PREFS_NAME = "float_companion_prefs"
+    private const val KEY_RULES_JSON = "companion_rules_json"
+    private const val KEY_PAUSED_READING = "privacy_paused_reading"
+    private const val KEY_MANUAL_CLASS_MUTE = "manual_class_mute"
+    private const val KEY_APP_LOCKS_JSON = "app_locks_json"
+    private const val KEY_EMERGENCY_BYPASS_JSON = "emergency_bypass_json"
+    private const val KEY_PET_CONFIG_JSON = "pet_config_json"
+    private const val KEY_TIMED_WAKES_JSON = "native_timed_wakes_json"
+    private const val KEY_LLM_CONFIG_JSON = "native_llm_config_json"
+    private const val KEY_DELIVERED_WAKES_JSON = "delivered_timed_wakes_json"
+    private const val KEY_BG_BUNDLE_JSON = "native_bg_bundle_json"
+    private const val KEY_LAST_PROACTIVE_AT = "last_native_proactive_at"
+    private const val KEY_PENDING_NATIVE_TURNS_JSON = "pending_native_pet_turns_json"
+    private const val KEY_NATIVE_TURN_SEQ = "native_turn_seq"
+    private const val KEY_STEP_DAY = "step_counter_day"
+    private const val KEY_STEP_BASELINE = "step_counter_baseline"
+    private const val KEY_STEP_LAST_RAW = "step_counter_last_raw"
+    private const val KEY_STEP_CARRY_OFFSET = "step_counter_carry_offset"
+
+    private fun prefs(ctx: Context): SharedPreferences =
+        ctx.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun isPausedReading(ctx: Context): Boolean =
+        prefs(ctx).getBoolean(KEY_PAUSED_READING, false)
+
+    fun setPausedReading(ctx: Context, paused: Boolean) {
+        prefs(ctx).edit().putBoolean(KEY_PAUSED_READING, paused).apply()
+    }
+
+    fun isManualClassMute(ctx: Context): Boolean =
+        prefs(ctx).getBoolean(KEY_MANUAL_CLASS_MUTE, false)
+
+    fun setManualClassMute(ctx: Context, muted: Boolean) {
+        prefs(ctx).edit().putBoolean(KEY_MANUAL_CLASS_MUTE, muted).apply()
+    }
+
+    fun getRulesJson(ctx: Context): String =
+        prefs(ctx).getString(KEY_RULES_JSON, "{}") ?: "{}"
+
+    fun saveRulesJson(ctx: Context, json: String) {
+        prefs(ctx).edit().putString(KEY_RULES_JSON, json).apply()
+    }
+
+    fun getPetConfigJson(ctx: Context): String =
+        prefs(ctx).getString(KEY_PET_CONFIG_JSON, "{}") ?: "{}"
+
+    fun savePetConfigJson(ctx: Context, json: String) {
+        prefs(ctx).edit().putString(KEY_PET_CONFIG_JSON, json).apply()
+    }
+
+    fun getRulesObject(ctx: Context): JSONObject {
+        return runCatching { JSONObject(getRulesJson(ctx)) }.getOrElse { JSONObject() }
+    }
+
+    /** 检查某包名是否在“隐私免读名单”内 */
+    fun isPrivacyPackage(ctx: Context, pkg: String): Boolean {
+        if (pkg.isBlank()) return false
+        val arr = getRulesObject(ctx).optJSONArray("privacyPackages") ?: return false
+        for (i in 0 until arr.length()) {
+            if (pkg == arr.optString(i)) return true
+        }
+        return false
+    }
+
+    /** 检查当前是否处于“上课/静音免打扰时段”（固定课表或手动开关） */
+    fun isInQuietPeriod(ctx: Context): Boolean {
+        if (isManualClassMute(ctx)) return true
+        val schedules = getRulesObject(ctx).optJSONArray("quietSchedules") ?: return false
+        val cal = Calendar.getInstance()
+        val rawDow = cal.get(Calendar.DAY_OF_WEEK)
+        val dayOfWeek = if (rawDow == Calendar.SUNDAY) 7 else rawDow - 1
+        val nowMinutes = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+
+        for (i in 0 until schedules.length()) {
+            val item = schedules.optJSONObject(i) ?: continue
+            if (!item.optBoolean("enabled", true)) continue
+            val days = item.optJSONArray("days")
+            var dayMatch = true
+            if (days != null && days.length() > 0) {
+                dayMatch = false
+                for (d in 0 until days.length()) {
+                    if (days.optInt(d) == dayOfWeek) {
+                        dayMatch = true
+                        break
+                    }
+                }
+            }
+            if (!dayMatch) continue
+
+            val startMin = parseHhMm(item.optString("start", ""))
+            val endMin = parseHhMm(item.optString("end", ""))
+            if (startMin < 0 || endMin < 0) continue
+
+            val matched = if (startMin <= endMin) {
+                nowMinutes in startMin until endMin
+            } else {
+                nowMinutes >= startMin || nowMinutes < endMin
+            }
+            if (matched) return true
+        }
+        return false
+    }
+
+    private fun parseHhMm(str: String): Int {
+        val parts = str.trim().split(":")
+        if (parts.size != 2) return -1
+        val h = parts[0].toIntOrNull() ?: return -1
+        val m = parts[1].toIntOrNull() ?: return -1
+        if (h !in 0..23 || m !in 0..59) return -1
+        return h * 60 + m
+    }
+
+    // ── 应用约定锁定记录（packageName -> 解锁时间戳 ms） ──
+
+    fun getAppLocks(ctx: Context): JSONObject {
+        val raw = prefs(ctx).getString(KEY_APP_LOCKS_JSON, "{}") ?: "{}"
+        return runCatching { JSONObject(raw) }.getOrElse { JSONObject() }
+    }
+
+    /** 绝对禁止锁定的系统核心包名，防止变砖 */
+    fun isProtectedPackage(ctx: Context, pkg: String): Boolean {
+        if (pkg.isBlank() || pkg == ctx.packageName) return true
+        val lower = pkg.lowercase()
+        if (lower == "com.android.settings" ||
+            lower == "com.android.systemui" ||
+            lower == "com.android.phone" ||
+            lower == "com.android.server.telecom" ||
+            lower == "com.android.packageinstaller" ||
+            lower == "com.google.android.packageinstaller" ||
+            lower.contains("launcher") ||
+            lower.contains("home") && lower.startsWith("com.android")
+        ) {
+            return true
+        }
+        return false
+    }
+
+    /** 授予某应用 1 分钟应急放行后门 */
+    fun grantEmergencyBypass(ctx: Context, packageName: String, seconds: Int = 60) {
+        val raw = prefs(ctx).getString(KEY_EMERGENCY_BYPASS_JSON, "{}") ?: "{}"
+        val obj = runCatching { JSONObject(raw) }.getOrElse { JSONObject() }
+        obj.put(packageName, System.currentTimeMillis() + seconds * 1000L)
+        prefs(ctx).edit().putString(KEY_EMERGENCY_BYPASS_JSON, obj.toString()).apply()
+    }
+
+    private fun isInEmergencyBypass(ctx: Context, packageName: String): Boolean {
+        val raw = prefs(ctx).getString(KEY_EMERGENCY_BYPASS_JSON, "{}") ?: "{}"
+        val obj = runCatching { JSONObject(raw) }.getOrElse { return false }
+        val until = obj.optLong(packageName, 0L)
+        return until > System.currentTimeMillis()
+    }
+
+    fun lockApp(ctx: Context, packageName: String, minutes: Int, reason: String = ""): Boolean {
+        if (isProtectedPackage(ctx, packageName)) return false
+        val locks = getAppLocks(ctx)
+        val unlockAt = System.currentTimeMillis() + minutes.coerceAtLeast(1) * 60_000L
+        val info = JSONObject().apply {
+            put("unlockAt", unlockAt)
+            put("reason", reason)
+        }
+        locks.put(packageName, info)
+        prefs(ctx).edit().putString(KEY_APP_LOCKS_JSON, locks.toString()).apply()
+        return true
+    }
+
+    fun unlockApp(ctx: Context, packageName: String) {
+        val locks = getAppLocks(ctx)
+        locks.remove(packageName)
+        prefs(ctx).edit().putString(KEY_APP_LOCKS_JSON, locks.toString()).apply()
+    }
+
+    fun unlockAllApps(ctx: Context): Int {
+        val locks = getAppLocks(ctx)
+        val count = locks.length()
+        if (count > 0) {
+            prefs(ctx).edit().putString(KEY_APP_LOCKS_JSON, "{}").apply()
+        }
+        return count
+    }
+
+    fun getInstalledLauncherApps(ctx: Context): List<Pair<String, String>> {
+        val pm = ctx.packageManager
+        val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {
+            addCategory(Intent.CATEGORY_LAUNCHER)
+        }
+        val resolveInfos = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(mainIntent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(mainIntent, 0)
+            }
+        }.getOrElse { emptyList() }
+        val seen = HashSet<String>()
+        val result = mutableListOf<Pair<String, String>>()
+        for (ri in resolveInfos) {
+            val pkg = ri.activityInfo?.packageName ?: continue
+            if (pkg == ctx.packageName || !seen.add(pkg)) continue
+            val label = ri.loadLabel(pm)?.toString()?.trim().orEmpty().ifEmpty { pkg }
+            result.add(pkg to label)
+        }
+        return result
+    }
+
+    fun resolveInstalledAppPackage(ctx: Context, query: String): String? {
+        val q = query.trim()
+        if (q.isEmpty()) return null
+        if (q.contains(".") && !q.contains(" ")) return q
+        val apps = getInstalledLauncherApps(ctx)
+        apps.firstOrNull { (_, label) -> label.equals(q, ignoreCase = true) }?.let { return it.first }
+        apps.firstOrNull { (_, label) -> label.contains(q, ignoreCase = true) || q.contains(label, ignoreCase = true) }?.let { return it.first }
+        return null
+    }
+
+    fun unlockAppByName(ctx: Context, query: String): Pair<Boolean, String> {
+        val q = query.trim()
+        if (q.isEmpty()) return Pair(false, "缺少应用名称")
+        val lower = q.lowercase()
+        if (lower == "全部" || lower == "all" || lower == "*" || lower == "所有") {
+            val count = unlockAllApps(ctx)
+            return Pair(true, if (count > 0) "已解锁全部 $count 个已锁定应用" else "当前没有被锁定的应用")
+        }
+        val pkg = resolveInstalledAppPackage(ctx, q)
+        if (pkg != null) {
+            val locks = getAppLocks(ctx)
+            val wasLocked = locks.has(pkg)
+            unlockApp(ctx, pkg)
+            return if (wasLocked) Pair(true, "已解除「$q」的约定锁定") else Pair(true, "「$q」当前未处于锁定状态（已确认放行）")
+        }
+        return Pair(false, "未在手机上找到名为「$q」的应用")
+    }
+
+    /** 若当前包名在约定锁定中且未过期、且未处于应急放行期，返回锁定详情；否则返回 null */
+    fun getActiveLockFor(ctx: Context, packageName: String): JSONObject? {
+        if (isProtectedPackage(ctx, packageName)) return null
+        if (isInEmergencyBypass(ctx, packageName)) return null
+        val locks = getAppLocks(ctx)
+        val info = locks.optJSONObject(packageName) ?: return null
+        val unlockAt = info.optLong("unlockAt", 0L)
+        if (unlockAt <= System.currentTimeMillis()) {
+            unlockApp(ctx, packageName)
+            return null
+        }
+        return info
+    }
+
+    // ── 今日步数基线持久化（硬件 TYPE_STEP_COUNTER 累计值按自然日换算） ──
+
+    private fun todayDateKey(): String =
+        SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+
+    @Synchronized
+    fun recordStepCounterSensorValue(ctx: Context, rawCumulativeSteps: Int): Int {
+        if (rawCumulativeSteps < 0) return getTodayRecordedSteps(ctx)
+        val sp = prefs(ctx)
+        val today = todayDateKey()
+        val savedDay = sp.getString(KEY_STEP_DAY, "") ?: ""
+        if (savedDay != today) {
+            sp.edit()
+                .putString(KEY_STEP_DAY, today)
+                .putInt(KEY_STEP_BASELINE, rawCumulativeSteps)
+                .putInt(KEY_STEP_LAST_RAW, rawCumulativeSteps)
+                .putInt(KEY_STEP_CARRY_OFFSET, 0)
+                .apply()
+            return 0
+        }
+        var baseline = sp.getInt(KEY_STEP_BASELINE, rawCumulativeSteps)
+        val lastRaw = sp.getInt(KEY_STEP_LAST_RAW, rawCumulativeSteps)
+        var carryOffset = sp.getInt(KEY_STEP_CARRY_OFFSET, 0)
+        if (rawCumulativeSteps < lastRaw) {
+            carryOffset += (lastRaw - baseline).coerceAtLeast(0)
+            baseline = rawCumulativeSteps
+        }
+        sp.edit()
+            .putInt(KEY_STEP_BASELINE, baseline)
+            .putInt(KEY_STEP_LAST_RAW, rawCumulativeSteps)
+            .putInt(KEY_STEP_CARRY_OFFSET, carryOffset)
+            .apply()
+        return carryOffset + (rawCumulativeSteps - baseline).coerceAtLeast(0)
+    }
+
+    @Synchronized
+    fun getTodayRecordedSteps(ctx: Context): Int {
+        val sp = prefs(ctx)
+        val today = todayDateKey()
+        if (sp.getString(KEY_STEP_DAY, "") != today) return 0
+        val baseline = sp.getInt(KEY_STEP_BASELINE, 0)
+        val lastRaw = sp.getInt(KEY_STEP_LAST_RAW, baseline)
+        val carryOffset = sp.getInt(KEY_STEP_CARRY_OFFSET, 0)
+        return carryOffset + (lastRaw - baseline).coerceAtLeast(0)
+    }
+
+    // ── 原生后台主动消息队列 & 桌宠状态 ──
+
+    fun saveNativeTimedWakesJson(ctx: Context, json: String) {
+        prefs(ctx).edit().putString(KEY_TIMED_WAKES_JSON, json).apply()
+    }
+
+    fun getNativeTimedWakes(ctx: Context): JSONArray {
+        val raw = prefs(ctx).getString(KEY_TIMED_WAKES_JSON, "[]") ?: "[]"
+        return runCatching { JSONArray(raw) }.getOrElse { JSONArray() }
+    }
+
+    fun removeNativeTimedWake(ctx: Context, id: String) {
+        val arr = getNativeTimedWakes(ctx)
+        val next = JSONArray()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            if (item.optString("id") != id) next.put(item)
+        }
+        saveNativeTimedWakesJson(ctx, next.toString())
+    }
+
+    fun saveLlmConfigJson(ctx: Context, json: String) {
+        prefs(ctx).edit().putString(KEY_LLM_CONFIG_JSON, json).apply()
+    }
+
+    fun getLlmConfig(ctx: Context): JSONObject {
+        val raw = prefs(ctx).getString(KEY_LLM_CONFIG_JSON, "{}") ?: "{}"
+        return runCatching { JSONObject(raw) }.getOrElse { JSONObject() }
+    }
+
+    fun savePetScreenshotFile(ctx: Context, dataUrl: String): String {
+        if (!dataUrl.startsWith("data:image/", ignoreCase = true) || !dataUrl.contains(";base64,")) return ""
+        return runCatching {
+            val b64 = dataUrl.substringAfter(";base64,")
+            val bytes = Base64.decode(b64, Base64.DEFAULT)
+            if (bytes.isEmpty()) return ""
+            val dir = File(ctx.cacheDir, "pet_shots").apply { if (!exists()) mkdirs() }
+            val file = File(dir, "shot_${System.currentTimeMillis()}_${nextTurnSeq(ctx)}.jpg")
+            file.writeBytes(bytes)
+            pruneOldPetScreenshots(ctx, dir)
+            file.absolutePath
+        }.getOrDefault("")
+    }
+
+    fun readPetScreenshotDataUrl(path: String): String {
+        if (path.isBlank()) return ""
+        return runCatching {
+            val f = File(path)
+            if (!f.exists() || !f.isFile) return ""
+            val bytes = f.readBytes()
+            if (bytes.isEmpty()) return ""
+            "data:image/jpeg;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
+        }.getOrDefault("")
+    }
+
+    private fun pruneOldPetScreenshots(ctx: Context, dir: File) {
+        val referenced = HashSet<String>()
+        val delivered = runCatching { JSONArray(prefs(ctx).getString(KEY_DELIVERED_WAKES_JSON, "[]") ?: "[]") }.getOrNull()
+        if (delivered != null) {
+            for (i in 0 until delivered.length()) {
+                delivered.optJSONObject(i)?.optString("screenshotPath")?.takeIf { it.isNotBlank() }?.let { referenced.add(it) }
+            }
+        }
+        val pending = runCatching { JSONArray(prefs(ctx).getString(KEY_PENDING_NATIVE_TURNS_JSON, "[]") ?: "[]") }.getOrNull()
+        if (pending != null) {
+            for (i in 0 until pending.length()) {
+                pending.optJSONObject(i)?.optString("screenshotPath")?.takeIf { it.isNotBlank() }?.let { referenced.add(it) }
+            }
+        }
+        val cutoff = System.currentTimeMillis() - 24 * 60 * 60_000L
+        dir.listFiles()?.forEach { file ->
+            if (!referenced.contains(file.absolutePath) && file.lastModified() < cutoff) {
+                runCatching { file.delete() }
+            }
+        }
+    }
+
+    @Synchronized
+    fun appendDeliveredWake(
+        ctx: Context,
+        schedId: String,
+        sessionId: String,
+        characterId: String,
+        replyText: String,
+        kind: String = "timed_wake",
+        ruleId: String = "",
+        errorText: String = "",
+        screenshotPath: String = "",
+    ) {
+        val raw = prefs(ctx).getString(KEY_DELIVERED_WAKES_JSON, "[]") ?: "[]"
+        val arr = runCatching { JSONArray(raw) }.getOrElse { JSONArray() }
+        arr.put(JSONObject().apply {
+            put("schedId", schedId)
+            put("sessionId", sessionId)
+            put("characterId", characterId)
+            put("replyText", replyText)
+            put("kind", kind)
+            if (ruleId.isNotBlank()) put("ruleId", ruleId)
+            if (errorText.isNotBlank()) put("errorText", errorText)
+            if (screenshotPath.isNotBlank()) put("screenshotPath", screenshotPath)
+            put("createdAt", System.currentTimeMillis())
+        })
+        prefs(ctx).edit().putString(KEY_DELIVERED_WAKES_JSON, arr.toString()).apply()
+    }
+
+    @Synchronized
+    fun nextTurnSeq(ctx: Context): Long {
+        val next = prefs(ctx).getLong(KEY_NATIVE_TURN_SEQ, 0L) + 1L
+        prefs(ctx).edit().putLong(KEY_NATIVE_TURN_SEQ, next).apply()
+        return next
+    }
+
+    @Synchronized
+    fun appendPendingNativeTurn(
+        ctx: Context,
+        sessionId: String,
+        role: String,
+        text: String,
+        createdAt: Long,
+        screenshotPath: String = "",
+    ) {
+        if (sessionId.isBlank() || (text.isBlank() && screenshotPath.isBlank())) return
+        val raw = prefs(ctx).getString(KEY_PENDING_NATIVE_TURNS_JSON, "[]") ?: "[]"
+        val arr = runCatching { JSONArray(raw) }.getOrElse { JSONArray() }
+        arr.put(JSONObject().apply {
+            put("sessionId", sessionId)
+            put("role", role)
+            put("text", text)
+            if (screenshotPath.isNotBlank()) put("screenshotPath", screenshotPath)
+            put("createdAt", createdAt)
+        })
+        val trimmed = JSONArray()
+        val start = (arr.length() - 24).coerceAtLeast(0)
+        for (i in start until arr.length()) {
+            arr.optJSONObject(i)?.let { trimmed.put(it) }
+        }
+        prefs(ctx).edit().putString(KEY_PENDING_NATIVE_TURNS_JSON, trimmed.toString()).apply()
+    }
+
+    @Synchronized
+    fun getPendingNativeTurns(ctx: Context, sessionId: String): JSONArray {
+        val raw = prefs(ctx).getString(KEY_PENDING_NATIVE_TURNS_JSON, "[]") ?: "[]"
+        val arr = runCatching { JSONArray(raw) }.getOrElse { JSONArray() }
+        val out = JSONArray()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            if (sessionId.isBlank() || item.optString("sessionId") == sessionId) {
+                out.put(item)
+            }
+        }
+        return out
+    }
+
+    @Synchronized
+    fun clearPendingNativeTurnsBefore(ctx: Context, cutoffMs: Long) {
+        if (cutoffMs <= 0L) return
+        val raw = prefs(ctx).getString(KEY_PENDING_NATIVE_TURNS_JSON, "[]") ?: "[]"
+        val arr = runCatching { JSONArray(raw) }.getOrElse { JSONArray() }
+        val kept = JSONArray()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            if (item.optLong("createdAt", 0L) > cutoffMs) {
+                kept.put(item)
+            }
+        }
+        prefs(ctx).edit().putString(KEY_PENDING_NATIVE_TURNS_JSON, kept.toString()).apply()
+    }
+
+    fun saveNativeBgBundleJson(ctx: Context, json: String) {
+        val builtAt = runCatching { JSONObject(json).optLong("builtAt", 0L) }.getOrDefault(0L)
+        if (builtAt > 0L) {
+            clearPendingNativeTurnsBefore(ctx, builtAt)
+        }
+        prefs(ctx).edit().putString(KEY_BG_BUNDLE_JSON, json).apply()
+    }
+
+    fun getNativeBgBundle(ctx: Context): JSONObject {
+        val raw = prefs(ctx).getString(KEY_BG_BUNDLE_JSON, "{}") ?: "{}"
+        return runCatching { JSONObject(raw) }.getOrElse { JSONObject() }
+    }
+
+    fun getLastNativeProactiveAt(ctx: Context): Long =
+        prefs(ctx).getLong(KEY_LAST_PROACTIVE_AT, 0L)
+
+    fun setLastNativeProactiveAt(ctx: Context, ts: Long) {
+        prefs(ctx).edit().putLong(KEY_LAST_PROACTIVE_AT, ts).apply()
+    }
+
+    @Synchronized
+    fun consumeDeliveredWakesJson(ctx: Context): String {
+        val raw = prefs(ctx).getString(KEY_DELIVERED_WAKES_JSON, "[]") ?: "[]"
+        prefs(ctx).edit().putString(KEY_DELIVERED_WAKES_JSON, "[]").apply()
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return "[]"
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val shotPath = item.optString("screenshotPath", "")
+            if (shotPath.isNotBlank()) {
+                val dataUrl = readPetScreenshotDataUrl(shotPath)
+                if (dataUrl.isNotBlank()) {
+                    item.put("screenshotDataUrl", dataUrl)
+                }
+                item.remove("screenshotPath")
+            }
+        }
+        return arr.toString()
+    }
+}

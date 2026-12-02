@@ -202,7 +202,10 @@ type VisionImageResolveResult =
     | { drop: true }
     | { keep: true };
 
-async function resolveVisionImageRefForApi(imageRef: string): Promise<VisionImageResolveResult> {
+async function resolveVisionImageRefForApi(
+    imageRef: string,
+    options?: { skipRemoteFetch?: boolean },
+): Promise<VisionImageResolveResult> {
     if (isMediaStoreRef(imageRef)) {
         const result = await loadMediaBlob(imageRef);
         if (!result) return { keep: true };
@@ -235,15 +238,19 @@ async function resolveVisionImageRefForApi(imageRef: string): Promise<VisionImag
             : { drop: true };
     }
 
+    void options;
     return { url: imageRef };
 }
 
-export async function prepareVisionPromptImageMessage(msg: ChatMessage): Promise<void> {
+export async function prepareVisionPromptImageMessage(
+    msg: ChatMessage,
+    options?: { skipRemoteFetch?: boolean },
+): Promise<void> {
     if (msg.mediaType === "sticker") {
         if (msg.role !== "user") return;
         const stickerUrl = msg.mediaData?.stickerUrl?.trim();
         if (!stickerUrl) return;
-        const result = await resolveVisionImageRefForApi(stickerUrl);
+        const result = await resolveVisionImageRefForApi(stickerUrl, options);
         if ("url" in result) {
             msg.mediaData = {
                 ...(msg.mediaData ?? {}),
@@ -261,7 +268,7 @@ export async function prepareVisionPromptImageMessage(msg: ChatMessage): Promise
     }
 
     if (!isVisionPromptImageMessage(msg) || !msg.mediaUrl) return;
-    const result = await resolveVisionImageRefForApi(msg.mediaUrl);
+    const result = await resolveVisionImageRefForApi(msg.mediaUrl, options);
     if ("url" in result) {
         msg.mediaUrl = result.url;
     } else if ("drop" in result) {
@@ -299,10 +306,22 @@ function stripVisionPromptImageData(msg: ChatMessage): ChatMessage {
 export function applyVisionImagePromptLimit(history: ChatMessage[], limitValue: unknown): ChatMessage[] {
     const limit = normalizeVisionImagePromptLimit(limitValue);
     let remaining = limit;
+    const keepIndices = new Set<number>();
+
+    // 若最新一条用户消息引用了带图片的历史消息，优先保留被引用的原图，防止默认 1 张上限只保留了无关新图
+    const tailMsg = history[history.length - 1];
+    if (tailMsg?.role === "user" && tailMsg.mediaType === "quote" && tailMsg.mediaData?.quoteMessageId && remaining > 0) {
+        const quotedIdx = history.findIndex(m => m.id === tailMsg.mediaData?.quoteMessageId);
+        if (quotedIdx >= 0 && isVisionPromptImageMessage(history[quotedIdx]) && hasVisionPromptImageData(history[quotedIdx])) {
+            keepIndices.add(quotedIdx);
+            remaining -= 1;
+        }
+    }
 
     for (let index = history.length - 1; index >= 0; index -= 1) {
         const msg = history[index];
         if (!isVisionPromptImageMessage(msg) || !hasVisionPromptImageData(msg)) continue;
+        if (keepIndices.has(index)) continue;
         if (remaining > 0) {
             remaining -= 1;
             continue;
@@ -332,6 +351,7 @@ export type ChatPromptBuildOptions = {
     appId?: string;
     appTags?: string[];
     attachedImages?: string[];
+    attachedImageLabel?: string;
     excludeOfflineSessionId?: string;
     /** 排除指定群会话的短期记忆投影（群聊串行模式复用单聊链路时，避免当前群历史被重复注入） */
     excludeGroupSessionId?: string;
@@ -349,6 +369,10 @@ export type ChatPromptBuildOptions = {
     skipMemoryRerank?: boolean;
     /** 预览场景置 true：跳过图片拉网下载/GIF 拼图编码，避免打开提示词查看器被外链或解码卡死 */
     skipVisionImageResolve?: boolean;
+    /** 仅解析本地 media-store:// 与已缓存 GIF 拼图，不发网络请求 */
+    skipRemoteVisionFetch?: boolean;
+    /** 处于桌面悬浮宠（桌宠）对话/提醒模式下：向提示词说明当前身份形态与简短气泡风格 */
+    floatPetMode?: boolean;
 };
 
 function matchesPromptProfileRef(prompt: { identifier: string; name?: string }, refs: Set<string>): boolean {
@@ -1968,6 +1992,7 @@ export async function buildChatPromptMessages(
 
     const userIdentity = resolveUserIdentity(character.id, resolvedAppId);
     const attachedImages = config.enableImageRecognition === true ? options?.attachedImages : undefined;
+    const attachedLabel = options?.attachedImageLabel?.trim() || "视频通话当前画面";
     const historyForPrompt: ChatMessage[] = attachedImages?.length
         ? [
             ...history,
@@ -1980,7 +2005,7 @@ export async function buildChatPromptMessages(
                 createdAt: new Date().toISOString(),
                 mediaType: "image",
                 mediaUrl: imageUrl,
-                mediaData: { label: "视频通话当前画面" },
+                mediaData: { label: attachedLabel },
             })),
         ]
         : history;
@@ -2025,7 +2050,9 @@ export async function buildChatPromptMessages(
     );
 
     if (config.enableImageRecognition && !options?.skipVisionImageResolve) {
-        await Promise.all(promptHistory.map(msg => prepareVisionPromptImageMessage(msg)));
+        await Promise.all(
+            promptHistory.map(msg => prepareVisionPromptImageMessage(msg, { skipRemoteFetch: options?.skipRemoteVisionFetch })),
+        );
     }
 
     const [musicLocal, musicCloud] = await Promise.all([
@@ -2167,6 +2194,7 @@ export async function buildChatPromptMessages(
         offlineSummaryTag: preset?.story_summary_tag?.trim() || "summary",
         nativeToolHistory: usesNativeActions,
         groupBackground: options?.groupBackground,
+        floatPetMode: options?.floatPetMode,
     });
     if (promptProfile?.output === "plain_text") {
         llmMessages.push({

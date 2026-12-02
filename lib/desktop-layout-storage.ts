@@ -199,7 +199,10 @@ export function appendMissingCustomAppIcons(
   for (const icon of getDesktopIconLayoutItems(layout)) {
     present.add(icon.id);
   }
-  const missing = Array.from(getInstalledCustomIconIds()).filter((id) => !present.has(id)) as DesktopIconId[];
+  const missingCustom = Array.from(getInstalledCustomIconIds()).filter((id) => !present.has(id)) as DesktopIconId[];
+  const folders = loadDesktopFolders();
+  const inFolder = Object.values(folders).some((f) => f.icons.includes("companion"));
+  const missing: DesktopIconId[] = !present.has("companion") && !inFolder ? ["companion", ...missingCustom] : missingCustom;
   if (missing.length === 0) {
     return layout;
   }

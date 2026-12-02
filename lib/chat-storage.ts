@@ -226,6 +226,8 @@ export type ChatMessage = {
         fileName?: string;
         fileDuration?: number;
         useReferenceImage?: boolean; // AI photo tag: whether to send the character reference image to the generator
+        petScreenCapture?: boolean; // 桌宠聊天附带的当前手机屏幕截图（主聊天折叠卡片展示 + 记忆关联）
+        fromFloatPet?: boolean; // 来自悬浮桌宠状态的对话/主动消息（主聊天上下文带 [桌宠对话] 标记）
         imageGenerationMediaRef?: string;
         imageGenerationPrompt?: string;
         imageGenerationUsedReference?: boolean;

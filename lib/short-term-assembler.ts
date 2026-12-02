@@ -47,6 +47,7 @@ import {
 } from "./prompt-time";
 
 function formatPhotoDirectiveForPrompt(msg: ChatMessage): string {
+    if (msg.mediaData?.petScreenCapture) return "[桌宠屏幕截图]";
     const description = msg.mediaData?.label?.trim() || "图片";
     const mode = msg.mediaData?.useReferenceImage === true ? "使用参考图" : "不使用参考图";
     return `[照片:${mode}:${description}]`;
@@ -278,6 +279,10 @@ export function loadNativeTimeline(
                     msg.mediaData.adminMuteMinutes,
                 );
             }
+            // 桌宠截屏等「带图又带文字」的合并气泡：保留截图标记与用户原话，确保记忆总结能精准绑定画面与对话
+            else if (content && msg.mediaType === "image") {
+                content = `${formatPhotoDirectiveForPrompt(msg)} ${content}`;
+            }
             // Represent rich media as text when content is empty
             else if (!content && msg.mediaType) {
                 if (msg.mediaType === "sticker") content = `[表情包:${msg.mediaData?.label || "贴纸"}]`;
@@ -398,6 +403,10 @@ export function loadNativeTimeline(
             else if (msg.mediaType === "accept_payment_request") content = "[接受代付]";
             else if (msg.mediaType === "decline_payment_request") content = "[拒绝代付]";
             else if (msg.mediaType === "poke") content = `[我拍了拍${msg.mediaData?.pokeTarget || ""}]`;
+            // 桌宠截屏等「带图又带文字」的合并气泡：保留截图标记与用户原话，确保记忆总结能精准绑定画面与对话
+            else if (content && msg.mediaType === "image") {
+                content = `${formatPhotoDirectiveForPrompt(msg)} ${content}`;
+            }
             // Represent rich media as text when content is empty
             else if (!content && msg.mediaType) {
                 if (msg.mediaType === "sticker") content = `[表情包:${msg.mediaData?.label || "贴纸"}]`;
@@ -456,13 +465,14 @@ export function loadNativeTimeline(
             const feedContent = applyTranslationFeedMode(content.trim(), translationMode);
             if (!feedContent.trim()) continue;
 
+            const petTag = msg.mediaData?.fromFloatPet && !msg.mediaData?.petScreenCapture ? "[桌宠对话] " : "";
             const media = extractChatMessageMediaForTimeline(msg, characterId);
             entries.push({
                 id: msg.id,
                 sourceApp: "chat",
                 sourceDetail: "direct",
                 timestamp: msg.createdAt,
-                content: `${msgLabel} ${sender}: ${feedContent}`,
+                content: `${msgLabel} ${sender}: ${petTag}${feedContent}`,
                 ...(media ? { media } : {}),
             });
         }

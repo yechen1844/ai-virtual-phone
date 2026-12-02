@@ -24,10 +24,19 @@
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <!-- 系统级悬浮球（关掉 float 界面后仍显示在屏幕上） -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- 扫描本机已安装桌面 App 列表（用于可视化选择沉溺/隐私应用及中文名映射） -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" tools:ignore="QueryAllPackagesPermission" />
+    <!-- 读取今日各应用使用时长（需用户在系统“使用情况访问权限”中开启） -->
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" tools:ignore="ProtectedPermissions" />
+    <!-- 读取手机计步器传感器（Android 10+ 需动态申请健身运动权限） -->
+    <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
+    <!-- 帮用户设定系统闹钟 -->
+    <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
     <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-feature android:name="android.hardware.sensor.stepcounter" android:required="false" />
 
     <application
         android:label="@string/app_name"
@@ -79,5 +88,18 @@
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
+
+        <service
+            android:name=".FloatAccessibilityService"
+            android:exported="true"
+            android:label="Float 身旁陪伴"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/float_accessibility_config" />
+        </service>
     </application>
 </manifest>

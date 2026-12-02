@@ -16,9 +16,22 @@ import {
     updateMessageMediaData,
     createResponseBatchId,
     getLatestCharacterStateValues,
+    isSessionStreamingEnabled,
 } from "./chat-storage";
 import type { ChatMessage, StateValue } from "./chat-storage";
-import { generateChatCompletion, flattenCompletionResult } from "./chat-engine";
+import {
+    buildChatPromptMessages,
+    buildNativeChatTools,
+    generateChatCompletion,
+    flattenCompletionResult,
+    nativeToolSourceKey,
+    stripOnlineThinkingTag,
+    stripPresetTexts,
+} from "./chat-engine";
+import { extractThinkingTag } from "./chat-offline-storage";
+import { buildProviderRequest, nativeToolProtocolForConfig, toLlmRequestMessages } from "./llm-provider-adapter";
+import { getEnabledTools } from "./tool-storage";
+import { PHONE_GUARDIAN_CAPABILITY_ID } from "./internal-capability-storage";
 import { armFollowUpBailout, armIdleReconnectBailout, cancelBailoutKey, cancelBailoutPrefix, cancelFollowUpBailout, startBailoutHeartbeat } from "./push-bailout-client";
 import { isWithinPushQuietHours } from "./push-client";
 import {
@@ -29,12 +42,25 @@ import {
     suppressIdleReconnectUntil,
     type IdleReconnectRule,
 } from "./idle-reconnect-storage";
-import { loadFollowUpConfig, resolveUserIdentity } from "./settings-storage";
+import { loadFollowUpConfig, loadApiConfigs, loadBindingConfig, loadPresets, resolveBinding, resolveUserIdentity } from "./settings-storage";
 import { parseAIResponse } from "./rich-message-parser";
 import type { ParsedMessagePart } from "./rich-message-parser";
 import { getStatusRegionConfig, isCustomStatusRegionActive } from "./chat-status-region";
-import { isKnownStickerLabel } from "./sticker-data";
+import { isKnownStickerLabel, STICKER_PACKS, findStickerByName } from "./sticker-data";
+import { findCustomStickerByName, loadCustomStickers, resolveCustomStickerUrl } from "./custom-sticker-storage";
+import { isMediaStoreRef, loadMediaBlob, storeMediaBase64 } from "./media-cache-storage";
+import { kvGet, kvSet } from "./kv-db";
 import { loadCharacters } from "./character-storage";
+import {
+    appendCompanionLog,
+    clearNativePendingTurnsBefore,
+    consumeNativeDeliveredWakes,
+    isFloatCompanionNativeAvailable,
+    loadPetConfig,
+    takeRealPhoneScreenshot,
+    toPetBubbleItem,
+    type PetBubbleItem,
+} from "./float-companion";
 import { bgSetInterval, bgSetTimeout } from "./bg-timer";
 import { dispatchChatMessageNotice } from "./chat-notification-events";
 import { settleShoppingPaymentRequest } from "./shopping-payment-request";
@@ -61,6 +87,8 @@ import {
     buildInstantNoticeText,
     buildReminderContext,
     buildStateEndNoticeText,
+    loadScheduleNotes,
+    markScheduleNoteFired,
     sweepScheduleNotes,
     type ScheduleNote,
 } from "./schedule-note-storage";
@@ -224,6 +252,9 @@ export function scheduleFollowUp(sessionId: string, count: number, stateValues?:
     saveFollowUpSchedule({ sessionId, fireAt, count, delaySec });
     // 离线推送兜底：把本轮追问的完整请求快照预约到服务端，App 被杀时由服务端接管
     void armFollowUpBailout(sessionId, count, delaySec, fireAt);
+    if (typeof window !== "undefined") {
+        window.setTimeout(() => { void syncTimedWakesToNative(); }, 50);
+    }
 }
 
 export async function requestBackgroundChatReply(sessionId: string): Promise<{ ok: boolean; skipped?: string }> {
@@ -346,7 +377,7 @@ async function saveBackgroundCompletionRounds(
     currentCount: number,
     followUpIndex: number | undefined,
     contextMessages: ChatMessage[],
-    options?: { senderCharacterId?: string; senderName?: string; silent?: boolean },
+    options?: { senderCharacterId?: string; senderName?: string; silent?: boolean; fromFloatPet?: boolean },
 ): Promise<{ hasVisible: boolean; newCount: number; stateValues: StateValue[] }> {
     let hasVisible = false;
     let newCount = currentCount;
@@ -378,7 +409,7 @@ async function saveBackgroundCompletionRounds(
     return { hasVisible, newCount, stateValues };
 }
 
-function pollSchedules() {
+export function pollSchedules() {
     try {
         const schedules = loadAllFollowUpSchedules();
         const now = Date.now();
@@ -406,6 +437,7 @@ function pollSchedules() {
 }
 
 function pollTimedWakeSchedules(now: number) {
+    reconcileNativeDeliveredWakes();
     const schedules = loadTimedWakeSchedules();
     for (const sched of schedules) {
         if (sched.fireAt > now) continue;
@@ -415,6 +447,570 @@ function pollTimedWakeSchedules(now: number) {
         fireTimedWake(sched);
     }
 }
+
+const RECONCILED_NATIVE_IDS_KEY = "ai_phone_reconciled_native_ids_v1";
+
+function loadReconciledNativeIdSet(): Set<string> {
+    try {
+        const raw = kvGet(RECONCILED_NATIVE_IDS_KEY);
+        const arr = raw ? (JSON.parse(raw) as unknown[]) : [];
+        return new Set(Array.isArray(arr) ? arr.filter((x): x is string => typeof x === "string") : []);
+    } catch {
+        return new Set();
+    }
+}
+
+function saveReconciledNativeIdSet(set: Set<string>): void {
+    try {
+        kvSet(RECONCILED_NATIVE_IDS_KEY, JSON.stringify([...set].slice(-400)));
+    } catch { /* ignore */ }
+}
+
+let reconcileNativeQueue: Promise<void> = Promise.resolve();
+
+function extractAndStripSessionThinking(
+    rawText: string,
+    sessionId: string,
+): { cleanedText: string; reasoningText?: string } {
+    if (!rawText) return { cleanedText: "" };
+    const sess = loadChatSessions().find(s => s.id === sessionId);
+    const binding = loadBindingConfig();
+    const presets = loadPresets();
+    const slot = sess ? resolveBinding(binding, sess.contactId, "chat") : undefined;
+    const preset = (slot?.presetId ? presets.find(p => p.id === slot.presetId) : undefined)
+        ?? presets.find(p => p.builtIn)
+        ?? presets[0];
+
+    let text = rawText;
+    let reasoningText = "";
+    const configuredTag = preset?.online_thinking_tag?.trim() || "thinking";
+    if (preset?.online_thinking_enabled === true) {
+        reasoningText = extractThinkingTag(text, configuredTag);
+        text = stripOnlineThinkingTag(text, configuredTag);
+    } else if (/<\s*\/?\s*(?:thinking|think|thought)\b/i.test(text)) {
+        // 即使未拿到预设开启标记，也自动剥离模型显式吐出的 <thinking>/<think>/<thought> 思维链块
+        for (const fallbackTag of ["thinking", "think", "thought"]) {
+            const extracted = extractThinkingTag(text, fallbackTag);
+            if (extracted && !reasoningText) reasoningText = extracted;
+            text = stripOnlineThinkingTag(text, fallbackTag);
+        }
+    }
+
+    text = stripPresetTexts(text, preset);
+    return {
+        cleanedText: text.trim(),
+        ...(reasoningText.trim() ? { reasoningText: reasoningText.trim() } : {}),
+    };
+}
+
+function pushBackgroundErrorNotice(sessionId: string, label: string, detail: string): void {
+    if (!sessionId) return;
+    pushChatMessage({
+        sessionId,
+        role: "system",
+        content: detail.startsWith("⚠️") ? detail : `⚠️ ${detail}`,
+        mediaType: "tool_notice",
+        mediaData: { label },
+    });
+    if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("chat-messages-updated", { detail: { sessionId } }));
+    }
+}
+
+let isReconcilingNativeWakes = false;
+
+/** 认领并合并原生后台已发送的主动联系/日程提醒/沉溺提醒/桌宠直聊消息，按时间戳顺序幂等落库 */
+export function reconcileNativeDeliveredWakes(): Promise<void> {
+    const run = async () => {
+        const delivered = consumeNativeDeliveredWakes();
+        if (delivered.length === 0) return;
+
+        isReconcilingNativeWakes = true;
+        try {
+            delivered.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+            const seenIds = loadReconciledNativeIdSet();
+            let mutated = false;
+            let maxDeliveredAt = 0;
+
+            for (const item of delivered) {
+                if (typeof item.createdAt === "number" && item.createdAt > maxDeliveredAt) {
+                    maxDeliveredAt = item.createdAt;
+                }
+                if (item.schedId && seenIds.has(item.schedId)) continue;
+                if (item.schedId) {
+                    seenIds.add(item.schedId);
+                    mutated = true;
+                }
+
+                const kind = item.kind || "timed_wake";
+                const ruleId = item.ruleId || item.schedId.replace(/^timedwake:/, "");
+
+                if (item.errorText) {
+                    const errBrief = item.errorText.slice(0, 120);
+                    appendCompanionLog("pet_chat", `后台主动联系失败（${kind}）：${errBrief}`);
+                    if (item.sessionId) {
+                        const noticeLabel = kind === "pet_error" ? "桌宠回复失败" : "后台回复失败";
+                        const detail = kind === "pet_error"
+                            ? `刚才网络波动或模型报错（${errBrief}），这条桌宠消息未能成功回复，可以再试一次。`
+                            : `后台主动消息调用失败（${kind}：${errBrief}）。`;
+                        pushBackgroundErrorNotice(item.sessionId, noticeLabel, detail);
+                    }
+                    if (kind === "timed_wake" && ruleId) {
+                        removeTimedWakeSchedule(ruleId);
+                        void cancelBailoutKey(`timedwake:${ruleId}`);
+                    } else if (kind === "schedule_reminder" && ruleId) {
+                        markScheduleNoteFired(ruleId, item.createdAt || Date.now());
+                    }
+                    continue;
+                }
+
+                if (kind === "timed_wake" && ruleId) {
+                    removeTimedWakeSchedule(ruleId);
+                    void cancelBailoutKey(`timedwake:${ruleId}`);
+                } else if (kind === "schedule_reminder" && ruleId) {
+                    markScheduleNoteFired(ruleId, item.createdAt || Date.now());
+                } else if (kind === "follow_up" && item.sessionId) {
+                    clearFollowUpSchedule(item.sessionId);
+                    cancelFollowUpBailout(item.sessionId);
+                } else if (kind === "idle_reconnect" && ruleId) {
+                    markIdleReconnectFired(ruleId, item.createdAt || Date.now());
+                    void cancelBailoutPrefix(`idle:${ruleId}:`);
+                }
+
+                if (!item.sessionId || !item.replyText) continue;
+
+                if (kind === "pet_user") {
+                    cancelFollowUp(item.sessionId);
+                    let mediaRef: string | undefined;
+                    if (item.screenshotDataUrl && item.screenshotDataUrl.startsWith("data:image/")) {
+                        const b64 = item.screenshotDataUrl.split(";base64,")[1];
+                        const mime = item.screenshotDataUrl.slice(5, item.screenshotDataUrl.indexOf(";"));
+                        if (b64) {
+                            try {
+                                const stored = await storeMediaBase64(b64, mime || "image/jpeg");
+                                mediaRef = stored.ref;
+                            } catch { /* ignore media-store write error */ }
+                        }
+                    }
+                    pushChatMessage({
+                        sessionId: item.sessionId,
+                        role: "user",
+                        content: item.replyText,
+                        ...(mediaRef ? {
+                            mediaType: "image" as const,
+                            mediaUrl: mediaRef,
+                            mediaData: { label: "桌宠屏幕截图", petScreenCapture: true, fromFloatPet: true },
+                        } : {
+                            mediaData: { fromFloatPet: true },
+                        }),
+                        ...(item.createdAt ? { createdAt: new Date(item.createdAt).toISOString() } : {}),
+                    });
+                    if (typeof window !== "undefined") {
+                        window.dispatchEvent(new CustomEvent("chat-messages-updated", { detail: { sessionId: item.sessionId } }));
+                    }
+                    continue;
+                }
+
+                if (kind === "pet_tool_notice") {
+                    pushChatMessage({
+                        sessionId: item.sessionId,
+                        role: "system",
+                        content: item.replyText,
+                        mediaType: "tool_notice",
+                        ...(item.createdAt ? { createdAt: new Date(item.createdAt).toISOString() } : {}),
+                    });
+                    if (item.ruleId === "lock" || item.ruleId === "unlock" || item.ruleId === "call" || item.ruleId === "return" || item.ruleId === "peek" || item.ruleId === "usage" || item.ruleId === "steps" || item.ruleId === "alarm") {
+                        appendCompanionLog(item.ruleId, item.replyText);
+                    }
+                    if (typeof window !== "undefined") {
+                        window.dispatchEvent(new CustomEvent("chat-messages-updated", { detail: { sessionId: item.sessionId } }));
+                    }
+                    continue;
+                }
+
+                if (kind === "timed_wake" || kind === "pet_proactive") {
+                    cancelFollowUp(item.sessionId);
+                    resetIdleReconnectForSession(item.sessionId);
+                }
+                if (kind === "indulgence" && item.screenshotDataUrl && item.screenshotDataUrl.startsWith("data:image/")) {
+                    const b64 = item.screenshotDataUrl.split(";base64,")[1];
+                    const mime = item.screenshotDataUrl.slice(5, item.screenshotDataUrl.indexOf(";"));
+                    if (b64) {
+                        try {
+                            const stored = await storeMediaBase64(b64, mime || "image/jpeg");
+                            pushChatMessage({
+                                sessionId: item.sessionId,
+                                role: "user",
+                                content: "（触发沉溺提醒，切回前瞥了一眼屏幕）",
+                                mediaType: "image",
+                                mediaUrl: stored.ref,
+                                mediaData: { label: "桌宠屏幕截图", petScreenCapture: true, fromFloatPet: true },
+                                createdAt: new Date((item.createdAt || Date.now()) - 1).toISOString(),
+                            });
+                        } catch { /* ignore media-store write error */ }
+                    }
+                }
+                const history = loadChatMessages(item.sessionId, 200);
+                const { cleanedText, reasoningText } = extractAndStripSessionThinking(item.replyText, item.sessionId);
+                const isFloatPetTurn = kind === "pet_assistant" || kind === "pet_proactive" || kind === "indulgence";
+                await parseAndSaveResponse(
+                    cleanedText,
+                    item.sessionId,
+                    0,
+                    undefined,
+                    history,
+                    {
+                        silent: true,
+                        fromFloatPet: isFloatPetTurn,
+                        rawResponseText: cleanedText,
+                        ...(reasoningText ? { reasoningText } : {}),
+                        createdAt: item.createdAt ? new Date(item.createdAt).toISOString() : undefined,
+                    },
+                );
+                if (kind !== "pet_assistant") {
+                    const logType = kind === "indulgence" ? "timeout" : "pet_chat";
+                    appendCompanionLog(logType, `后台主动发送：「${item.replyText.slice(0, 24)}」`);
+                }
+                if (typeof window !== "undefined") {
+                    window.dispatchEvent(new CustomEvent("chat-messages-updated", { detail: { sessionId: item.sessionId } }));
+                }
+            }
+
+            if (mutated) saveReconciledNativeIdSet(seenIds);
+            // 先清掉已被主聊天吸收的原生增量缓存，再全量同步桌宠列表，避免 user/char 消息各出现两遍
+            if (maxDeliveredAt > 0) {
+                clearNativePendingTurnsBefore(maxDeliveredAt);
+            }
+        } finally {
+            isReconcilingNativeWakes = false;
+        }
+        await syncPetHistoryToNative();
+    };
+
+    reconcileNativeQueue = reconcileNativeQueue.then(run, run);
+    return reconcileNativeQueue;
+}
+
+async function buildNativeRequestSpec(
+    session: Parameters<typeof buildChatPromptMessages>[0],
+    history: ChatMessage[],
+    options?: Parameters<typeof buildChatPromptMessages>[2],
+) {
+    // 后台同步剧本绝不触发重排与联网下载，但允许秒读本地 media-store / 已缓存 GIF，避免底稿丢图
+    const built = await buildChatPromptMessages(session, history, {
+        ...options,
+        skipMemoryRerank: true,
+        skipRemoteVisionFetch: true,
+    });
+    const usesNativeTools = Boolean(built.toolsEnabled && nativeToolProtocolForConfig(built.config));
+    const guardianTools = usesNativeTools
+        ? getEnabledTools("chat").filter(t => t.source === "internal" && t.sourceId === PHONE_GUARDIAN_CAPABILITY_ID)
+        : [];
+    const guardianBundle = guardianTools.length > 0
+        ? buildNativeChatTools(guardianTools, guardianTools.map(nativeToolSourceKey), {
+            characterName: built.character.name,
+            userName: built.userIdentity?.name ?? "用户",
+        })
+        : null;
+    const payload = buildProviderRequest(
+        built.config,
+        built.preset,
+        toLlmRequestMessages(built.llmMessages),
+        guardianBundle?.definitions.length ? { tools: guardianBundle.definitions } : {},
+    );
+    const streamEnabled = isSessionStreamingEnabled(session, true);
+    return {
+        url: payload.url,
+        headers: payload.headers,
+        body: payload.body,
+        providerKind: payload.providerKind,
+        streamEnabled,
+        ...(guardianBundle?.nameMap.size ? { toolNameMap: Object.fromEntries(guardianBundle.nameMap) } : {}),
+        ...(built.preset?.online_thinking_enabled === true
+            ? { onlineThinkingTag: built.preset.online_thinking_tag?.trim() || "thinking" }
+            : {}),
+        ...(built.preset?.strip_texts?.length ? { stripTexts: built.preset.strip_texts } : {}),
+    };
+}
+
+const yieldUiFrame = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+
+let syncTimedWakesInFlight: Promise<void> | null = null;
+let syncTimedWakesNeedsRerun = false;
+let lastSyncedBgBundleSig = "";
+
+/** 将前端待触发的 TimedWake / FollowUp / IdleReconnect / 日程提醒 / 桌宠主动搭话 / 沉溺提醒模板同步给安卓原生后台（带互斥排队与让帧） */
+export async function syncTimedWakesToNative(): Promise<void> {
+    if (!isFloatCompanionNativeAvailable()) return;
+    if (syncTimedWakesInFlight) {
+        syncTimedWakesNeedsRerun = true;
+        return syncTimedWakesInFlight;
+    }
+
+    syncTimedWakesInFlight = (async () => {
+        do {
+            syncTimedWakesNeedsRerun = false;
+            await runSyncTimedWakesToNativeOnce();
+        } while (syncTimedWakesNeedsRerun);
+    })().finally(() => {
+        syncTimedWakesInFlight = null;
+    });
+
+    return syncTimedWakesInFlight;
+}
+
+async function runSyncTimedWakesToNativeOnce(): Promise<void> {
+    if (!isFloatCompanionNativeAvailable()) return;
+    try {
+        const chars = loadCharacters();
+        const sessions = loadChatSessions();
+        const charNameOf = (characterId: string) =>
+            chars.find(ch => ch.id === characterId)?.name || "Char";
+
+        type NativeTaskEntry = {
+            id: string;
+            kind: "timed_wake" | "follow_up" | "idle_reconnect" | "schedule_reminder";
+            ruleId: string;
+            sessionId: string;
+            characterId: string;
+            charName: string;
+            fireAt: number;
+            requestSpec: Awaited<ReturnType<typeof buildNativeRequestSpec>>;
+        };
+        const tasks: NativeTaskEntry[] = [];
+
+        // 1. TimedWake
+        for (const s of loadTimedWakeSchedules()) {
+            const sess = sessions.find(item => item.id === s.sessionId);
+            if (!sess) continue;
+            try {
+                const msgs = loadChatMessages(s.sessionId, 200);
+                const elapsedMin = Math.max(1, Math.round((s.fireAt - s.createdAt) / 60_000));
+                const wakeTag = s.source === "user" ? "user_timed_wake" : "timed_wake";
+                const spec = await buildNativeRequestSpec(sess, msgs, {
+                    appTags: ["chat", "text", wakeTag],
+                    timedWakeIntent: s.intent,
+                    timedWakeElapsedMinutes: elapsedMin,
+                });
+                tasks.push({
+                    id: `timedwake:${s.id}`,
+                    kind: "timed_wake",
+                    ruleId: s.id,
+                    sessionId: s.sessionId,
+                    characterId: s.characterId,
+                    charName: charNameOf(s.characterId),
+                    fireAt: s.fireAt,
+                    requestSpec: spec,
+                });
+                await yieldUiFrame();
+            } catch (err) {
+                console.warn("[FloatCompanion] build TimedWake spec failed:", err);
+            }
+        }
+
+        // 2. FollowUp
+        for (const f of loadAllFollowUpSchedules()) {
+            if (isFollowUpDisabledForSession(f.sessionId)) continue;
+            const sess = sessions.find(item => item.id === f.sessionId);
+            if (!sess) continue;
+            try {
+                const msgs = loadChatMessages(f.sessionId, 200);
+                const count = f.count + 1;
+                const spec = await buildNativeRequestSpec(sess, msgs, {
+                    followUpCount: count,
+                    followUpDelay: f.delaySec ?? 60,
+                    appTags: ["chat", "text", "followup"],
+                });
+                tasks.push({
+                    id: `followup:${f.sessionId}:${f.fireAt}`,
+                    kind: "follow_up",
+                    ruleId: f.sessionId,
+                    sessionId: f.sessionId,
+                    characterId: sess.contactId,
+                    charName: charNameOf(sess.contactId),
+                    fireAt: f.fireAt,
+                    requestSpec: spec,
+                });
+                await yieldUiFrame();
+            } catch (err) {
+                console.warn("[FloatCompanion] build FollowUp spec failed:", err);
+            }
+        }
+
+        // 3. IdleReconnect
+        const followUpSessionIds = new Set(loadAllFollowUpSchedules().map(item => item.sessionId));
+        for (const rule of loadIdleReconnectRules()) {
+            if (followUpSessionIds.has(rule.sessionId)) continue;
+            const sess = sessions.find(item => item.id === rule.sessionId);
+            if (!sess || sess.isGroup || sess.contactId !== rule.characterId) continue;
+            const msgs = loadChatMessages(rule.sessionId, 200);
+            const lastUser = [...msgs].reverse().find(m => m.role === "user");
+            if (!lastUser) continue;
+            const lastUserAt = new Date(lastUser.createdAt).getTime();
+            const effectiveConsecutive = rule.lastFiredAt && rule.lastFiredAt > lastUserAt ? rule.consecutiveCount : 0;
+            if (effectiveConsecutive >= IDLE_RECONNECT_MAX_CONSECUTIVE) continue;
+
+            const intervalMs = Math.max(1, rule.intervalMinutes) * 60_000;
+            const nextDueAt = Math.max(
+                lastUserAt + intervalMs,
+                rule.lastFiredAt ? rule.lastFiredAt + intervalMs : 0,
+                rule.suppressedUntil ?? 0,
+            );
+            try {
+                const spec = await buildNativeRequestSpec(sess, msgs, {
+                    appTags: ["chat", "text", "idle_wake"],
+                    timedWakeElapsedMinutes: Math.max(1, rule.intervalMinutes),
+                });
+                tasks.push({
+                    id: `idle:${rule.id}:${nextDueAt}`,
+                    kind: "idle_reconnect",
+                    ruleId: rule.id,
+                    sessionId: rule.sessionId,
+                    characterId: rule.characterId,
+                    charName: charNameOf(rule.characterId),
+                    fireAt: nextDueAt,
+                    requestSpec: spec,
+                });
+                await yieldUiFrame();
+            } catch (err) {
+                console.warn("[FloatCompanion] build IdleReconnect spec failed:", err);
+            }
+        }
+
+        // 3.5 ScheduleNote Reminders（本地前后台统一接管，不再走云端兜底）
+        for (const note of loadScheduleNotes()) {
+            if (note.done || note.firedAt || note.kind !== "reminder") continue;
+            const atMs = new Date(note.at).getTime();
+            if (!Number.isFinite(atMs)) continue;
+            const sess = sessions.find(s => s.id === note.sessionId && s.contactId === note.characterId)
+                || sessions.find(s => !s.isGroup && s.contactId === note.characterId);
+            if (!sess || sess.isGroup) continue;
+            try {
+                const msgs = loadChatMessages(sess.id, 200);
+                const ownerName = resolveNoteOwnerName(sess);
+                const fireDate = new Date(Math.max(Date.now(), atMs));
+                const spec = await buildNativeRequestSpec(sess, msgs, {
+                    appTags: ["chat", "text", "schedule_reminder"],
+                    scheduleReminderContext: buildReminderContext(note, fireDate, ownerName),
+                });
+                tasks.push({
+                    id: `snote:${note.id}`,
+                    kind: "schedule_reminder",
+                    ruleId: note.id,
+                    sessionId: sess.id,
+                    characterId: note.characterId,
+                    charName: charNameOf(note.characterId),
+                    fireAt: atMs,
+                    requestSpec: spec,
+                });
+                await yieldUiFrame();
+            } catch (err) {
+                console.warn("[FloatCompanion] build ScheduleReminder spec failed:", err);
+            }
+        }
+
+        // 4. 桌宠后台定时主动发起聊天 & 桌宠后台直聊模板 & 沉溺超时模板（分别匹配对应预设作用域）
+        const petCfg = loadPetConfig();
+        const petSess = resolvePetTargetSession();
+        let petProactive: Record<string, unknown> | undefined;
+        let petDirectChat: Record<string, unknown> | undefined;
+        let indulgenceSpec: Record<string, unknown> | undefined;
+        let petStickers: Record<string, { imageUrl?: string; emoji?: string }> | undefined;
+        const bundleBuiltAt = Date.now();
+        if (petSess) {
+            try {
+                const petMsgs = loadChatMessages(petSess.id, 200);
+                const lastMsg = petMsgs[petMsgs.length - 1];
+                const lastChatActivityAt = lastMsg?.createdAt ? new Date(lastMsg.createdAt).getTime() : Date.now();
+                const petDirectSpec = await buildNativeRequestSpec(petSess, petMsgs, {
+                    appTags: ["chat", "text"],
+                    floatPetMode: true,
+                });
+                await yieldUiFrame();
+                const petProactiveSpec = await buildNativeRequestSpec(petSess, petMsgs, {
+                    appTags: ["chat", "text", "pet_proactive"],
+                    floatPetMode: true,
+                });
+                await yieldUiFrame();
+                const indulgenceRequestSpec = await buildNativeRequestSpec(petSess, petMsgs, {
+                    appTags: ["chat", "text", "indulgence_wake"],
+                    floatPetMode: true,
+                });
+                await yieldUiFrame();
+                const cName = charNameOf(petSess.contactId);
+                const uName = resolveUserIdentity(petSess.contactId, "chat")?.name?.trim() || "你";
+                petProactive = {
+                    enabled: Boolean(petCfg.enabled && petCfg.proactiveEnabled !== false),
+                    intervalMinutes: Math.max(1, petCfg.proactiveIntervalMinutes || 10),
+                    lastChatActivityAt: Number.isFinite(lastChatActivityAt) ? lastChatActivityAt : Date.now(),
+                    sessionId: petSess.id,
+                    characterId: petSess.contactId,
+                    charName: cName,
+                    userName: uName,
+                    requestSpec: petProactiveSpec,
+                };
+                petDirectChat = {
+                    sessionId: petSess.id,
+                    characterId: petSess.contactId,
+                    charName: cName,
+                    userName: uName,
+                    allowVision: Boolean(petCfg.allowVision),
+                    requestSpec: petDirectSpec,
+                };
+                indulgenceSpec = {
+                    sessionId: petSess.id,
+                    characterId: petSess.contactId,
+                    charName: cName,
+                    userName: uName,
+                    allowVision: Boolean(petCfg.allowVision),
+                    requestSpec: indulgenceRequestSpec,
+                };
+                petStickers = await buildPetStickersMap(petSess.contactId);
+            } catch (err) {
+                console.warn("[FloatCompanion] build PetProactive spec failed:", err);
+            }
+        }
+
+        const bundleSig = JSON.stringify({
+            tasks,
+            ...(petProactive ? { petProactive } : {}),
+            ...(petDirectChat ? { petDirectChat } : {}),
+            ...(indulgenceSpec ? { indulgenceSpec } : {}),
+            ...(petStickers ? { petStickers } : {}),
+        });
+        if (bundleSig !== lastSyncedBgBundleSig) {
+            lastSyncedBgBundleSig = bundleSig;
+            // 清空旧格式队列避免重复触发，由统一 nativeBgBundle 接管
+            window.FloatCompanion!.saveNativeTimedWakesJson("[]");
+            window.FloatCompanion!.saveNativeBgBundleJson(JSON.stringify({
+                builtAt: bundleBuiltAt,
+                tasks,
+                ...(petProactive ? { petProactive } : {}),
+                ...(petDirectChat ? { petDirectChat } : {}),
+                ...(indulgenceSpec ? { indulgenceSpec } : {}),
+                ...(petStickers ? { petStickers } : {}),
+            }));
+        }
+
+        // 保留旧 LLM 配置同步（兜底用）
+        const apiConfigs = loadApiConfigs();
+        const binding = loadBindingConfig();
+        const activeCharId = petSess?.contactId || loadPetConfig().charId;
+        const slot = activeCharId ? resolveBinding(binding, activeCharId, "chat") : undefined;
+        const cfg = (slot?.apiConfigId ? apiConfigs.find(a => a.id === slot.apiConfigId) : undefined) || apiConfigs[0];
+        if (cfg && cfg.baseUrl && cfg.defaultModel) {
+            window.FloatCompanion!.saveLlmConfigJson(JSON.stringify({
+                apiUrl: cfg.baseUrl,
+                apiKey: cfg.apiKey || "",
+                model: cfg.defaultModel,
+            }));
+        }
+    } catch (e) {
+        console.warn("[FloatCompanion] syncTimedWakesToNative failed:", e);
+    }
+}
+
+export const syncNativeBackgroundTasks = syncTimedWakesToNative;
 
 // ── 日程便签 ──────────────────────────────────────────────
 // 到点后：瞬间/未来事件写一条一次性系统提示进聊天记录并归档；状态事件写「已结束」提示；
@@ -1021,6 +1617,7 @@ export async function parseAndSaveResponse(
         senderCharacterId?: string;
         senderName?: string;
         silent?: boolean;
+        fromFloatPet?: boolean;
         responseBatchId?: string;
         /** 离线回端时沿用云端生成时间，避免多轮补账被“当前时间”打乱因果顺序。 */
         createdAt?: string;
@@ -1033,14 +1630,18 @@ export async function parseAndSaveResponse(
     },
 ): Promise<{ hasVisible: boolean; newCount: number; stateValues: StateValue[] }> {
     const responseBatchId = options?.responseBatchId || createResponseBatchId();
-    const rawResponseText = options?.rawResponseText ?? rawText;
-    const reasoningText = options?.reasoningText;
+    const fallbackThinking = !options?.reasoningText && /<\s*\/?\s*(?:thinking|think|thought)\b/i.test(rawText)
+        ? extractAndStripSessionThinking(rawText, sessionId)
+        : null;
+    const effectiveRawText = fallbackThinking ? fallbackThinking.cleanedText : rawText;
+    const rawResponseText = options?.rawResponseText ?? effectiveRawText;
+    const reasoningText = options?.reasoningText ?? fallbackThinking?.reasoningText;
     void contextMessages;
     const sessions = loadChatSessions();
     const sess = sessions.find(s => s.id === sessionId);
     const previousState = sess && !sess.isGroup ? getLatestCharacterStateValues(sess.contactId) : [];
 
-    const { parts, stateValues, freshStateValues, statusPanel, innerMonologue } = parseAIResponse(rawText, previousState);
+    const { parts, stateValues, freshStateValues, statusPanel, innerMonologue } = parseAIResponse(effectiveRawText, previousState);
 
     // 自定义状态栏渲染戳：追发/屏幕速聊/离线回传落库的消息此前从不盖
     // statusRegionMode，custom 模式下 [状态栏] 原文被当 markdown 渲染成一坨
@@ -1203,7 +1804,9 @@ export async function parseAndSaveResponse(
             createdAt,
             mediaType: generatedPart.mediaType,
             mediaUrl: generatedPart.mediaUrl,
-            mediaData: generatedPart.mediaData,
+            mediaData: options?.fromFloatPet
+                ? { ...(generatedPart.mediaData || {}), fromFloatPet: true }
+                : generatedPart.mediaData,
             responseBatchId,
             rawResponseText,
             statusPanel: i === metaIdx && statusPanel ? statusPanel : undefined,
@@ -1268,4 +1871,342 @@ export async function parseAndSaveResponse(
     }
 
     return { hasVisible: true, newCount: currentCount + 1, stateValues };
+}
+
+function resolvePetTargetSession() {
+    const sessions = loadChatSessions().filter(s => !s.isGroup);
+    if (sessions.length === 0) return null;
+    const cfg = loadPetConfig();
+    if (cfg.charId) {
+        const matched = sessions.find(s => s.contactId === cfg.charId);
+        if (matched) return matched;
+    }
+    return sessions.sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""))[0];
+}
+
+let petDirectChatQueue: Promise<void> = Promise.resolve();
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(reader.error);
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.readAsDataURL(blob);
+    });
+}
+
+async function resolvePetImageUrl(rawUrl: string): Promise<string> {
+    const u = (rawUrl || "").trim();
+    if (!u) return "";
+    if (isMediaStoreRef(u)) {
+        try {
+            const entry = await loadMediaBlob(u);
+            if (entry?.blob && entry.blob.size <= 3.5 * 1024 * 1024) {
+                return await blobToDataUrl(entry.blob);
+            }
+        } catch {
+            return "";
+        }
+        return "";
+    }
+    if (u.startsWith("/") && typeof window !== "undefined") {
+        return `${window.location.origin}${u}`;
+    }
+    return u;
+}
+
+async function buildMessageBubbleForPet(msg: ChatMessage, characterId?: string): Promise<PetBubbleItem | null> {
+    const isUser = msg.role === "user";
+    if (msg.mediaType === "sticker") {
+        const directUrl = (msg.mediaData?.stickerUrl || msg.mediaUrl || "").trim();
+        let resolvedUrl = directUrl ? await resolvePetImageUrl(directUrl) : "";
+        let emoji = "";
+        const label = (msg.mediaData?.label || "").trim();
+
+        if (!resolvedUrl && label) {
+            if (characterId) {
+                const custom = findCustomStickerByName(characterId, label);
+                if (custom?.externalUrl) {
+                    resolvedUrl = await resolvePetImageUrl(custom.externalUrl);
+                } else if (custom?.assetId) {
+                    const assetData = await resolveCustomStickerUrl(custom.assetId).catch(() => null);
+                    if (assetData) resolvedUrl = assetData;
+                }
+            }
+            if (!resolvedUrl) {
+                const builtin = findStickerByName(label);
+                if (builtin?.stickerUrl) {
+                    resolvedUrl = await resolvePetImageUrl(builtin.stickerUrl);
+                } else if (builtin?.emoji) {
+                    emoji = builtin.emoji;
+                }
+            }
+        }
+        if (resolvedUrl) return toPetBubbleItem(isUser, "", resolvedUrl);
+        if (emoji) return toPetBubbleItem(isUser, "", undefined, emoji);
+        return toPetBubbleItem(isUser, label ? `[${label}]` : "[表情]");
+    }
+
+    if (msg.mediaType === "image") {
+        if (msg.mediaData?.petScreenCapture) {
+            const text = (msg.content || "").trim();
+            return toPetBubbleItem(isUser, text ? `${text} · 📷` : "[桌宠屏幕截图]");
+        }
+        const imgUrl = msg.mediaUrl ? await resolvePetImageUrl(msg.mediaUrl) : "";
+        const caption = (msg.content || "").trim() || (imgUrl ? "" : `[照片${msg.mediaData?.label ? `: ${msg.mediaData.label}` : ""}]`);
+        return toPetBubbleItem(isUser, caption, imgUrl || undefined);
+    }
+
+    const text = (msg.content || "").trim() || (msg.mediaData?.label ? `[${msg.mediaData.label}]` : "");
+    return toPetBubbleItem(isUser, text);
+}
+
+let cachedPetStickersSig = "";
+let cachedPetStickersMap: Record<string, { imageUrl?: string; emoji?: string }> | null = null;
+
+/** 构造给原生后台拆条器使用的表情包映射表（带签名缓存 + 内置 Emoji），避免每次同步重复读取 IndexedDB */
+async function buildPetStickersMap(characterId?: string): Promise<Record<string, { imageUrl?: string; emoji?: string }>> {
+    const customList = characterId ? loadCustomStickers(characterId) : [];
+    const originKey = typeof window !== "undefined" ? window.location.origin : "";
+    const sig = `${characterId || ""}|${originKey}|${customList.map(item => `${item.id}:${item.name}:${item.externalUrl || item.assetId || ""}`).join(",")}`;
+    if (cachedPetStickersMap && cachedPetStickersSig === sig) {
+        return cachedPetStickersMap;
+    }
+
+    const map: Record<string, { imageUrl?: string; emoji?: string }> = {};
+    for (const pack of STICKER_PACKS) {
+        for (const s of pack.stickers) {
+            const url = s.stickerUrl ? await resolvePetImageUrl(s.stickerUrl) : "";
+            map[s.name] = url ? { imageUrl: url } : { emoji: s.emoji };
+        }
+    }
+    if (!characterId) {
+        cachedPetStickersSig = sig;
+        cachedPetStickersMap = map;
+        return map;
+    }
+
+    let totalDataBytes = 0;
+    const MAX_STICKER_BUNDLE_BYTES = 1.5 * 1024 * 1024;
+    for (const item of customList) {
+        const name = (item.name || "").trim();
+        if (!name) continue;
+        if (item.externalUrl) {
+            const abs = await resolvePetImageUrl(item.externalUrl);
+            if (abs) map[name] = { imageUrl: abs };
+            continue;
+        }
+        if (item.assetId && totalDataBytes < MAX_STICKER_BUNDLE_BYTES) {
+            const dataUrl = await resolveCustomStickerUrl(item.assetId).catch(() => null);
+            if (dataUrl && dataUrl.length <= 400_000) {
+                totalDataBytes += dataUrl.length;
+                map[name] = { imageUrl: dataUrl };
+            }
+        }
+    }
+    cachedPetStickersSig = sig;
+    cachedPetStickersMap = map;
+    return map;
+}
+
+let petHistorySyncSeq = 0;
+
+/** 将主聊天室最近几条干净消息同步到桌宠原生气泡，保持两端一致（含表情包真图/Emoji解析） */
+export async function syncPetHistoryToNative(): Promise<void> {
+    if (!isFloatCompanionNativeAvailable() || isReconcilingNativeWakes) return;
+    const session = resolvePetTargetSession();
+    if (!session) return;
+    const mySeq = ++petHistorySyncSeq;
+    try {
+        const recent = loadChatMessages(session.id, 60)
+            .filter(m =>
+                (m.role === "user" || m.role === "assistant")
+                && m.mediaType !== "tool_call"
+                && m.mediaType !== "tool_notice"
+            )
+            .slice(-16);
+        const bubbles: PetBubbleItem[] = [];
+        for (const msg of recent) {
+            const item = await buildMessageBubbleForPet(msg, session.contactId);
+            if (mySeq !== petHistorySyncSeq) return;
+            if (item) bubbles.push(item);
+        }
+        if (mySeq !== petHistorySyncSeq) return;
+        window.FloatCompanion?.syncPetHistoryJson(JSON.stringify(bubbles));
+    } catch (e) {
+        console.warn("[FloatPet] syncPetHistoryToNative failed:", e);
+    }
+}
+
+/** 退出 Float 前台后，用户在桌宠悬浮直聊窗发消息时调用：存入主聊天室并生成回复推回桌宠 */
+export function handleFloatPetDirectChat(userText: string, includeScreen: boolean): Promise<void> {
+    const run = async () => {
+        const trimmed = userText.trim();
+        if (!trimmed) return;
+        const session = resolvePetTargetSession();
+        if (!session) {
+            window.FloatCompanion?.sendPetReplyBubblesJson(JSON.stringify([
+                { isUser: false, original: "请先在 Float 小手机里开启至少一个角色聊天哦~" },
+            ]));
+            return;
+        }
+
+        try {
+            // 取消当前会话未触发的主动追发/静默重连，防止回消息同时“打架”
+            cancelFollowUp(session.id);
+
+            const cfg = loadPetConfig();
+            let imageDataUrl: string | undefined;
+            let savedScreenRef: string | undefined;
+            if (includeScreen && cfg.allowVision) {
+                const shot = await takeRealPhoneScreenshot();
+                if (shot.ok && shot.dataUrl) {
+                    imageDataUrl = shot.dataUrl;
+                    if (shot.dataUrl.startsWith("data:image/")) {
+                        const b64 = shot.dataUrl.split(";base64,")[1];
+                        const mime = shot.dataUrl.slice(5, shot.dataUrl.indexOf(";"));
+                        if (b64) {
+                            try {
+                                const stored = await storeMediaBase64(b64, mime || "image/jpeg");
+                                savedScreenRef = stored.ref;
+                            } catch { /* fallback to attachedImages */ }
+                        }
+                    }
+                }
+            }
+
+            // 桌宠直聊截屏与用户消息强绑定落库：主聊天展示折叠卡片、多轮对话与记忆总结都能精准对应画面
+            const userMsg = pushChatMessage({
+                sessionId: session.id,
+                role: "user",
+                content: trimmed,
+                ...(savedScreenRef ? {
+                    mediaType: "image" as const,
+                    mediaUrl: savedScreenRef,
+                    mediaData: { label: "桌宠屏幕截图", petScreenCapture: true, fromFloatPet: true },
+                } : {
+                    mediaData: { fromFloatPet: true },
+                }),
+            });
+            if (typeof window !== "undefined") {
+                window.dispatchEvent(new CustomEvent("followup-message-saved", {
+                    detail: { sessionId: session.id, message: userMsg },
+                }));
+            }
+            await syncPetHistoryToNative();
+
+            appendCompanionLog("pet_chat", `桌宠直聊：「${trimmed.slice(0, 24)}」`);
+            const latestMessages = loadChatMessages(session.id);
+            const beforeIds = new Set(latestMessages.map(m => m.id));
+
+            const rounds = await generateBackgroundCompletionRounds(session, latestMessages, {
+                appTags: ["chat", "text"],
+                floatPetMode: true,
+                ...(!savedScreenRef && imageDataUrl ? {
+                    attachedImages: [imageDataUrl],
+                    attachedImageLabel: "桌宠屏幕截图",
+                } : {}),
+            });
+
+            const { hasVisible } = await saveBackgroundCompletionRounds(
+                rounds,
+                session.id,
+                latestMessages.length,
+                undefined,
+                latestMessages,
+                { silent: true, fromFloatPet: true },
+            );
+
+            // 先从主聊天存储全量对齐桌宠历史，再派发冒泡（面板已展开时不重复追加气泡）
+            await syncPetHistoryToNative();
+            void syncTimedWakesToNative();
+            if (typeof window !== "undefined") {
+                window.dispatchEvent(new CustomEvent("chat-messages-updated", {
+                    detail: { sessionId: session.id },
+                }));
+            }
+
+            // 读取实际落库的助手消息，拆分为独立气泡与双语/表情包结构推回桌宠
+            const afterMessages = loadChatMessages(session.id);
+            const addedAssistant = afterMessages.filter(m =>
+                !beforeIds.has(m.id)
+                && m.role === "assistant"
+                && m.mediaType !== "tool_call"
+                && m.mediaType !== "tool_notice"
+            );
+            const bubbles: PetBubbleItem[] = [];
+            for (const msg of addedAssistant) {
+                const item = await buildMessageBubbleForPet(msg, session.contactId);
+                if (item) bubbles.push(item);
+            }
+
+            if (bubbles.length > 0) {
+                window.FloatCompanion?.sendPetReplyBubblesJson(JSON.stringify(bubbles));
+            } else if (!hasVisible) {
+                const emptyTip = "刚才模型返回了空内容，这条消息没能生成有效回复，请再试一次。";
+                pushBackgroundErrorNotice(session.id, "桌宠回复失败", emptyTip);
+                window.FloatCompanion?.sendPetReplyBubblesJson(JSON.stringify([
+                    { isUser: false, original: `（${emptyTip}）` },
+                ]));
+            }
+        } catch (err) {
+            const rawMsg = err instanceof Error ? err.message : String(err);
+            const shortMsg = rawMsg.trim().slice(0, 100) || "网络或接口异常";
+            console.error("[FloatPet] direct chat failed:", err);
+            appendCompanionLog("pet_chat", `桌宠直聊失败：${shortMsg}`);
+            pushBackgroundErrorNotice(
+                session.id,
+                "桌宠回复失败",
+                `刚才网络波动或模型接口报错（${shortMsg}），消息没能发回来，可以检查网络后重试。`,
+            );
+            window.FloatCompanion?.sendPetReplyBubblesJson(JSON.stringify([
+                { isUser: false, original: `刚才网络或模型开小差了（${shortMsg}），再试一次吧~` },
+            ]));
+        }
+    };
+
+    petDirectChatQueue = petDirectChatQueue.then(run, run);
+    return petDirectChatQueue;
+}
+
+/** 沉溺应用停留超时，由原生心跳踢醒 AI 组织一句温柔提醒并冒泡 */
+export async function handleFloatIndulgenceTimeout(appLabel: string, stayMinutes: number): Promise<void> {
+    const session = resolvePetTargetSession();
+    if (!session) return;
+    try {
+        appendCompanionLog("timeout", `在「${appLabel}」停留 ${stayMinutes} 分钟，触发桌宠提醒`);
+        const latestMessages = loadChatMessages(session.id);
+        const beforeIds = new Set(latestMessages.map(m => m.id));
+        const userName = resolveUserIdentity(session.contactId, "chat")?.name?.trim() || "你";
+        const rounds = await generateBackgroundCompletionRounds(session, latestMessages, {
+            appTags: ["chat", "text", "indulgence_wake"],
+            floatPetMode: true,
+            timedWakeElapsedMinutes: stayMinutes,
+            timedWakeIntent: `${userName}已经在「${appLabel}」连续停留了 ${stayMinutes} 分钟，请结合人设温柔自然地提醒或关心一下（简短 1-2 句即可）。`,
+        });
+        await saveBackgroundCompletionRounds(
+            rounds,
+            session.id,
+            latestMessages.length,
+            undefined,
+            latestMessages,
+            { silent: true, fromFloatPet: true },
+        );
+        const addedAssistant = loadChatMessages(session.id).filter(m =>
+            !beforeIds.has(m.id)
+            && m.role === "assistant"
+            && m.mediaType !== "tool_call"
+            && m.mediaType !== "tool_notice"
+        );
+        const bubbles: PetBubbleItem[] = [];
+        for (const msg of addedAssistant) {
+            const item = await buildMessageBubbleForPet(msg, session.contactId);
+            if (item) bubbles.push(item);
+        }
+        if (bubbles.length > 0) {
+            window.FloatCompanion?.sendPetReplyBubblesJson(JSON.stringify(bubbles));
+        }
+    } catch (err) {
+        console.warn("[FloatPet] indulgence timeout reply failed:", err);
+    }
 }

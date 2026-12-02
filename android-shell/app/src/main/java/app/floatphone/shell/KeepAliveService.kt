@@ -1,6 +1,5 @@
 package app.floatphone.shell
 
-import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -9,47 +8,87 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.graphics.Color
-import android.graphics.PixelFormat
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.media.AudioAttributes
+import android.media.MediaMetadata
 import android.media.MediaPlayer
-import android.net.Uri
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
-import android.provider.Settings
-import android.view.Gravity
-import android.view.MotionEvent
-import android.view.View
-import android.view.WindowManager
-import android.widget.TextView
-import androidx.core.app.NotificationCompat
+import android.os.Looper
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
- * float 保活服务（纯本地，不依赖账号/网络）：
- *  - 前台服务 + 常驻通知（系统认为是媒体类前台服务）
- *  - 内置 20s 静音音频本地循环 → "正在播放"，存活优先级高
- *  - 系统级悬浮球（SYSTEM_ALERT_WINDOW overlay）——关闭 float 界面后仍在
- *  [KeepAliveService] 同时承载保活与悬浮球，网页经 JS 桥启停。
+ * Float 原生保活 & 桌宠 & 身旁后台陪伴核心服务：
+ *  - 标准 MediaSession + MediaStyle 媒体通知 + 微弱静音循环（系统控制中心正式识别为播放状态，高保活且不抢占用户音乐）
+ *  - 托管 FloatPetOverlay（退出前台自动亮出 Char 桌宠、冒泡、悬浮迷你直聊）
+ *  - 原生心跳与计步器（不依赖被冻结的 WebView 定时器，实时统计沉溺 App 停留时长与今日步数）
  */
 class KeepAliveService : Service() {
 
     companion object {
         private const val CH = "float_keepalive"
         private const val NOTIF_ID = 81
-        /** companion 持有当前实例，供 JS 桥调用（避免跨线程查 findService） */
         @Volatile var instance: KeepAliveService? = null
+        @Volatile var isMediaSessionActive: Boolean = false
 
         fun start(c: Context) {
             val i = Intent(c, KeepAliveService::class.java)
             if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i) else c.startService(i)
         }
+
         fun stop(c: Context) {
             c.stopService(Intent(c, KeepAliveService::class.java))
         }
     }
 
     private var player: MediaPlayer? = null
-    private var wm: WindowManager? = null
-    private var ball: View? = null
+    private var mediaSession: MediaSession? = null
+    private var petOverlay: FloatPetOverlay? = null
+    private val heartbeatHandler = Handler(Looper.getMainLooper())
+    private val lastIndulgenceNotifyAt = mutableMapOf<String, Long>()
+    private val indulgenceAccumMs = mutableMapOf<String, Long>()
+    private val indulgenceLastSeenAt = mutableMapOf<String, Long>()
+    private var lastHeartbeatAt = 0L
+    private var stepSensorRegistered = false
+    private val stepSensorListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent?) {
+            val raw = event?.values?.firstOrNull()?.toInt() ?: return
+            FloatCompanionStore.recordStepCounterSensorValue(this@KeepAliveService, raw)
+        }
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
+    private val firingTimedWakeIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    private val completedBgTaskIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    private val networkExecutor = Executors.newSingleThreadExecutor()
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(180, TimeUnit.SECONDS)
+        .callTimeout(210, TimeUnit.SECONDS)
+        .build()
+    private var isAppForeground = false
+
+    private val heartbeatTask = object : Runnable {
+        override fun run() {
+            runCatching { checkCompanionHeartbeat() }
+            heartbeatHandler.postDelayed(this, 15_000L)
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -57,34 +96,1866 @@ class KeepAliveService : Service() {
         super.onCreate()
         instance = this
         createChannel()
+        initMediaSession()
         startForeground(
             NOTIF_ID,
-            buildNotif("保活运行中"),
+            buildNotif("Float 身旁陪伴中"),
             if (Build.VERSION.SDK_INT >= 29)
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
             else 0,
         )
         startSilenceLoop()
+        ensureStepSensorRegistered()
+
+        petOverlay = FloatPetOverlay(this) { userText, includeScreen ->
+            handleNativePetChatSend(userText, includeScreen)
+        }
+        petOverlay?.refreshConfig()
+
+        // 注册无障碍约定锁定监听
+        FloatAccessibilityService.onAppGateTriggeredListener = { pkg, label, reason, unlockAt ->
+            petOverlay?.showAppGateOverlay(pkg, label, reason, unlockAt)
+        }
+        FloatAccessibilityService.onPackageChangedListener = { pkg, _ ->
+            // 绝不能因为弹出本应用的约定锁定遮罩（pkg == packageName）而把自己刚弹出的遮罩关掉
+            if (pkg != packageName && FloatCompanionStore.getActiveLockFor(this, pkg) == null) {
+                petOverlay?.hideAppGateOverlay()
+            }
+        }
+
+        heartbeatHandler.postDelayed(heartbeatTask, 15_000L)
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // 悬浮球默认不显示：只保留依赖，要显示时由网页 window.FloatKeepAlive.showBall() 触发
-        return START_STICKY
+    fun ensureStepSensorRegistered() {
+        if (stepSensorRegistered) return
+        if (!PhoneStatsAlarmHelper.hasStepPermission(this)) return
+        val sm = getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return
+        val sensor = sm.getDefaultSensor(Sensor.TYPE_STEP_COUNTER) ?: return
+        stepSensorRegistered = runCatching {
+            sm.registerListener(stepSensorListener, sensor, SensorManager.SENSOR_DELAY_NORMAL)
+        }.getOrDefault(false)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_NOT_STICKY
+
+    /** 用户从系统“最近任务”划掉 Float 后台时，干脆清理悬浮窗并停止保活服务，不留幽灵球 */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        petOverlay?.hideAllPetUi()
+        petOverlay?.hideAppGateOverlay()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
-        player?.release(); player = null
-        removeBall()
+        heartbeatHandler.removeCallbacksAndMessages(null)
+        if (stepSensorRegistered) {
+            runCatching {
+                (getSystemService(Context.SENSOR_SERVICE) as? SensorManager)?.unregisterListener(stepSensorListener)
+            }
+            stepSensorRegistered = false
+        }
+        FloatAccessibilityService.onAppGateTriggeredListener = null
+        FloatAccessibilityService.onPackageChangedListener = null
+        petOverlay?.hideAllPetUi()
+        petOverlay?.hideAppGateOverlay()
+        petOverlay = null
+
+        runCatching { player?.stop() }
+        runCatching { player?.release() }
+        player = null
+
+        runCatching {
+            mediaSession?.isActive = false
+            mediaSession?.release()
+        }
+        mediaSession = null
+        isMediaSessionActive = false
         instance = null
         super.onDestroy()
     }
 
-    // ── 静音音频循环保活 ──
+    fun setAppForeground(isForeground: Boolean) {
+        isAppForeground = isForeground
+        petOverlay?.setAppForeground(isForeground)
+    }
+
+    fun refreshPetConfig() {
+        petOverlay?.refreshConfig()
+    }
+
+    /** 旧 JS 接口兼容 */
+    fun showBall() {
+        petOverlay?.showPet()
+    }
+
+    fun hideBall() {
+        petOverlay?.hideAllPetUi()
+    }
+
+    fun showPetBubble(text: String) {
+        petOverlay?.showBubble(text)
+    }
+
+    fun setOverlayTemporarilyHidden(hidden: Boolean) {
+        petOverlay?.setTemporarilyHidden(hidden)
+    }
+
+    fun receivePetChatReply(replyText: String) {
+        petOverlay?.onChatReplyArrived(replyText)
+    }
+
+    fun receivePetChatReplyBubbles(bubblesJson: String) {
+        petOverlay?.onChatReplyBubblesArrived(bubblesJson)
+    }
+
+    private fun parseThinkingPrefsFromSpec(spec: JSONObject?): Pair<String?, List<String>> {
+        if (spec == null) return Pair(null, emptyList())
+        val tag = spec.optString("onlineThinkingTag", "").trim().takeIf { it.isNotEmpty() }
+        val arr = spec.optJSONArray("stripTexts")
+        val stripList = if (arr != null) {
+            (0 until arr.length()).mapNotNull { arr.optString(it, "").takeIf { s -> s.isNotEmpty() } }
+        } else {
+            emptyList()
+        }
+        return Pair(tag, stripList)
+    }
+
+    fun syncPetHistoryJson(historyJson: String) {
+        val baseArr = runCatching { JSONArray(historyJson) }.getOrElse { JSONArray() }
+        val bundle = FloatCompanionStore.getNativeBgBundle(this)
+        val directOrPro = bundle.optJSONObject("petDirectChat") ?: bundle.optJSONObject("petProactive")
+        val sessionId = directOrPro?.optString("sessionId") ?: ""
+        val (thinkingTag, stripTexts) = parseThinkingPrefsFromSpec(directOrPro?.optJSONObject("requestSpec"))
+        val pending = FloatCompanionStore.getPendingNativeTurns(this, sessionId)
+        if (pending.length() > 0) {
+            val stickersMap = bundle.optJSONObject("petStickers")
+            val pendingList = mutableListOf<JSONObject>()
+            for (i in 0 until pending.length()) {
+                val turn = pending.optJSONObject(i) ?: continue
+                val isUser = turn.optString("role") == "user"
+                val text = turn.optString("text")
+                if (isUser) {
+                    if (text.isNotBlank()) {
+                        pendingList.add(JSONObject().apply {
+                            put("isUser", true)
+                            put("original", text.trim())
+                            put("translated", "")
+                            put("imageUrl", "")
+                            put("emoji", "")
+                        })
+                    }
+                } else {
+                    val parsed = PetReplyParser.parseToBubbles(text, stickersMap, isUser = false, thinkingTag, stripTexts)
+                    for (j in 0 until parsed.length()) {
+                        parsed.optJSONObject(j)?.let { pendingList.add(it) }
+                    }
+                }
+            }
+            // 去重：若前端已通过 consumeDeliveredWakes 把这段增量写入主聊天并传了过来，
+            // 跳过与 baseArr 尾部重合的条目，避免桌宠出现两遍 user/char 消息
+            fun bubbleEquals(a: JSONObject, b: JSONObject): Boolean {
+                return a.optBoolean("isUser", false) == b.optBoolean("isUser", false) &&
+                    a.optString("original").trim() == b.optString("original").trim() &&
+                    a.optString("translated").trim() == b.optString("translated").trim() &&
+                    a.optString("imageUrl").trim() == b.optString("imageUrl").trim() &&
+                    a.optString("emoji").trim() == b.optString("emoji").trim()
+            }
+            var overlap = 0
+            val maxOverlap = minOf(baseArr.length(), pendingList.size)
+            for (k in maxOverlap downTo 1) {
+                var matched = true
+                for (idx in 0 until k) {
+                    val baseItem = baseArr.optJSONObject(baseArr.length() - k + idx)
+                    if (baseItem == null || !bubbleEquals(baseItem, pendingList[idx])) {
+                        matched = false
+                        break
+                    }
+                }
+                if (matched) {
+                    overlap = k
+                    break
+                }
+            }
+            for (idx in overlap until pendingList.size) {
+                baseArr.put(pendingList[idx])
+            }
+        }
+        petOverlay?.replaceChatHistoryJson(baseArr.toString())
+    }
+
+    /** 触发全屏查岗来电提醒（若处于安静免打扰期则自动降级为桌宠轻声气泡） */
+    fun triggerCompanionCallOrDowngrade(charName: String, reason: String) {
+        if (FloatCompanionStore.isInQuietPeriod(this)) {
+            petOverlay?.showBubble("（轻声模式）$reason")
+            return
+        }
+        val intent = Intent(this, IncomingCallActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            putExtra("caller_name", charName)
+            putExtra("caller_subtitle", reason)
+        }
+        runCatching { startActivity(intent) }.onFailure {
+            petOverlay?.showBubble(reason)
+        }
+    }
+
+    /**
+     * 桌宠迷你框直聊：优先在安卓原生后台直接 OkHttp 请求 AI，
+     * 彻底摆脱“切出 Float 后 WebView 被系统冻结导致回复卡死”的问题；
+     * 若尚未同步过主聊天模板，则回退通知存活中的 WebView 兜底。
+     */
+    private fun handleNativePetChatSend(userText: String, includeScreen: Boolean) {
+        val trimmed = userText.trim()
+        if (trimmed.isEmpty()) return
+        FloatCompanionStore.setLastNativeProactiveAt(this, System.currentTimeMillis())
+        petOverlay?.setReplyingState(true)
+
+        val bundle = FloatCompanionStore.getNativeBgBundle(this)
+        val directCfg = bundle.optJSONObject("petDirectChat") ?: bundle.optJSONObject("petProactive")
+        val spec = directCfg?.optJSONObject("requestSpec")
+        val wv = MainActivity.webViewRef
+        // 前台小手机网页端处于活跃状态时，优先交给完整网页端引擎处理（全量工具、插件、媒体库直接生效）
+        if (spec == null || (isAppForeground && wv != null)) {
+            if (wv == null) {
+                petOverlay?.onChatReplyArrived("请先打开一次小手机并打开过任意角色对话，再使用桌宠后台直聊~")
+                return
+            }
+            val safeText = JSONObject.quote(trimmed)
+            wv.post {
+                wv.evaluateJavascript(
+                    "window.__onFloatPetChatSend && window.__onFloatPetChatSend($safeText, $includeScreen);",
+                    null,
+                )
+            }
+            return
+        }
+
+        val sessionId = directCfg.optString("sessionId")
+        val characterId = directCfg.optString("characterId")
+        val charName = directCfg.optString("charName").ifBlank { "Char" }
+        val allowVision = directCfg.optBoolean("allowVision", true)
+        val stickersMap = bundle.optJSONObject("petStickers")
+        val userTs = System.currentTimeMillis()
+        val userSeq = FloatCompanionStore.nextTurnSeq(this)
+        val userSchedId = "pet_user:${userTs}_$userSeq"
+
+        networkExecutor.execute {
+            val imageDataUrl = if (includeScreen && allowVision) captureScreenForPetSync() else ""
+            val screenshotPath = if (imageDataUrl.isNotBlank()) FloatCompanionStore.savePetScreenshotFile(this, imageDataUrl) else ""
+
+            // 先抓切到后台后还没回端合流的增量对话历史，再把本条 user 消息（含截屏路径）压入增量栈
+            val priorPendingTurns = FloatCompanionStore.getPendingNativeTurns(this, sessionId)
+            FloatCompanionStore.appendPendingNativeTurn(this, sessionId, "user", trimmed, userTs, screenshotPath)
+            if (sessionId.isNotBlank()) {
+                FloatCompanionStore.appendDeliveredWake(
+                    this,
+                    userSchedId,
+                    sessionId,
+                    characterId,
+                    trimmed,
+                    kind = "pet_user",
+                    screenshotPath = screenshotPath,
+                )
+            }
+
+            val realHint = buildLivePhoneHint()
+            val url = spec.optString("url").trim()
+            val providerKind = spec.optString("providerKind", "openai-compatible")
+            val headersObj = spec.optJSONObject("headers")
+            val rawBody = spec.optJSONObject("body")
+            val bodyObj = rawBody?.let { runCatching { JSONObject(it.toString()) }.getOrNull() }
+            if (url.isBlank() || bodyObj == null) {
+                val errTip = "API 请求模板尚未就绪，请先回小手机聊天室检查配置"
+                if (sessionId.isNotBlank()) {
+                    FloatCompanionStore.appendDeliveredWake(
+                        this,
+                        "pet_err:${System.currentTimeMillis()}_${FloatCompanionStore.nextTurnSeq(this)}",
+                        sessionId,
+                        characterId,
+                        "",
+                        kind = "pet_error",
+                        errorText = errTip,
+                    )
+                }
+                petOverlay?.onChatReplyArrived("$errTip~")
+                return@execute
+            }
+
+            val streamEnabled = spec.optBoolean("streamEnabled", false)
+            val toolNameMap = spec.optJSONObject("toolNameMap")
+            appendPendingTurnsToBody(bodyObj, providerKind, priorPendingTurns, skipImages = imageDataUrl.isNotBlank())
+            val userTurnText = buildString {
+                if (imageDataUrl.isNotBlank()) {
+                    append("[桌宠屏幕截图]\n")
+                }
+                append(trimmed)
+                if (realHint.isNotBlank()) {
+                    append("\n\n").append(realHint)
+                }
+            }
+            appendTurnToBody(bodyObj, providerKind, "user", userTurnText, imageDataUrl)
+
+            val (ok, replyOrErr) = executePetChatWithToolLoop(
+                baseUrl = url,
+                providerKind = providerKind,
+                headersObj = headersObj,
+                bodyObj = bodyObj,
+                streamEnabled = streamEnabled,
+                toolNameMap = toolNameMap,
+                sessionId = sessionId,
+                characterId = characterId,
+                charName = charName,
+            )
+            if (ok && replyOrErr.isNotBlank()) {
+                val aiTs = System.currentTimeMillis()
+                val aiSeq = FloatCompanionStore.nextTurnSeq(this)
+                val aiSchedId = "pet_ai:${aiTs}_$aiSeq"
+                FloatCompanionStore.appendPendingNativeTurn(this, sessionId, "assistant", replyOrErr, aiTs)
+                if (sessionId.isNotBlank()) {
+                    FloatCompanionStore.appendDeliveredWake(
+                        this,
+                        aiSchedId,
+                        sessionId,
+                        characterId,
+                        replyOrErr,
+                        kind = "pet_assistant",
+                    )
+                }
+                FloatCompanionStore.setLastNativeProactiveAt(this, aiTs)
+
+                val (thinkingTag, stripTexts) = parseThinkingPrefsFromSpec(spec)
+                val bubbles = PetReplyParser.parseToBubbles(replyOrErr, stickersMap, isUser = false, thinkingTag, stripTexts)
+                if (bubbles.length() > 0) {
+                    petOverlay?.onChatReplyBubblesArrived(bubbles.toString())
+                } else {
+                    petOverlay?.onChatReplyArrived("（已收到，暂时没有话要回~）")
+                }
+
+                val activeWv = MainActivity.webViewRef
+                if (isAppForeground && activeWv != null) {
+                    activeWv.post {
+                        activeWv.evaluateJavascript("window.__onFloatResumeSync && window.__onFloatResumeSync();", null)
+                    }
+                }
+            } else {
+                val msg = if (replyOrErr.isNotBlank()) replyOrErr.take(100) else "empty_reply"
+                if (sessionId.isNotBlank()) {
+                    FloatCompanionStore.appendDeliveredWake(
+                        this,
+                        "pet_err:${System.currentTimeMillis()}_${FloatCompanionStore.nextTurnSeq(this)}",
+                        sessionId,
+                        characterId,
+                        "",
+                        kind = "pet_error",
+                        errorText = msg,
+                    )
+                }
+                petOverlay?.onChatReplyArrived("刚才网络或模型开小差了（$msg），再试一次吧~")
+                val activeWv = MainActivity.webViewRef
+                if (isAppForeground && activeWv != null) {
+                    activeWv.post {
+                        activeWv.evaluateJavascript("window.__onFloatResumeSync && window.__onFloatResumeSync();", null)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun captureScreenForPetSync(): String {
+        val a11y = FloatAccessibilityService.instance ?: return ""
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var resultDataUrl = ""
+        petOverlay?.setTemporarilyHidden(true)
+        runCatching { Thread.sleep(120L) }
+        a11y.takeScreenshotBase64 { ok, dataOrErr ->
+            if (ok && dataOrErr.startsWith("data:image", ignoreCase = true)) {
+                resultDataUrl = dataOrErr
+            }
+            latch.countDown()
+        }
+        runCatching { latch.await(4L, TimeUnit.SECONDS) }
+        petOverlay?.setTemporarilyHidden(false)
+        return resultDataUrl
+    }
+
+    /** 原生心跳检查：校准当前应用、容错累计沉溺时长、执行全部到期主动联系任务 */
+    private fun checkCompanionHeartbeat() {
+        val now = System.currentTimeMillis()
+        val rawDelta = if (lastHeartbeatAt > 0L) (now - lastHeartbeatAt).coerceIn(0L, 30_000L) else 15_000L
+        lastHeartbeatAt = now
+
+        // 主动校准一次当前前台外部 App，防止无障碍切窗事件被系统漏掉
+        FloatAccessibilityService.instance?.syncActivePackageNow()
+        val curPkg = FloatAccessibilityService.currentPackage
+        val curLabel = FloatAccessibilityService.currentAppLabel.ifBlank { curPkg }
+
+        if (curPkg.isNotBlank() && curPkg != packageName) {
+            FloatCompanionStore.getActiveLockFor(this, curPkg)?.let { lock ->
+                petOverlay?.showAppGateOverlay(
+                    curPkg,
+                    curLabel,
+                    lock.optString("reason", "约定休息时间到啦，先陪我歇一会儿吧"),
+                    lock.optLong("unlockAt", 0L),
+                )
+            }
+        }
+        if (isAppForeground) {
+            // 回到 Float 前台后清空所有沉溺累计计时
+            indulgenceAccumMs.clear()
+            indulgenceLastSeenAt.clear()
+            return
+        }
+
+        // 1. 后台原生直发到期的全部主动消息任务（TimedWake / FollowUp / IdleReconnect / 日程提醒 / 桌宠主动搭话）
+        checkAndFireNativeBgTasks(now)
+        checkAndFireNativeTimedWakes()
+
+        val wv = MainActivity.webViewRef
+        wv?.post {
+            wv.evaluateJavascript("window.__onFloatNativeTick && window.__onFloatNativeTick();", null)
+        }
+
+        if (FloatCompanionStore.isPausedReading(this)) return
+        val rules = FloatCompanionStore.getRulesObject(this)
+        val indulgenceApps = rules.optJSONArray("indulgenceApps") ?: return
+
+        // 清理已切走超过 60 秒的沉溺 App 累计时长（短弹窗/广告/切屏 60 秒内不重置）
+        val stalePkgs = indulgenceLastSeenAt.entries
+            .filter { it.key != curPkg && now - it.value > 60_000L }
+            .map { it.key }
+        for (pkg in stalePkgs) {
+            indulgenceAccumMs.remove(pkg)
+            indulgenceLastSeenAt.remove(pkg)
+        }
+
+        if (curPkg.isBlank() || curPkg == packageName) return
+
+        for (i in 0 until indulgenceApps.length()) {
+            val item = indulgenceApps.optJSONObject(i) ?: continue
+            if (item.optString("packageName") != curPkg) continue
+
+            val prevAccum = indulgenceAccumMs[curPkg]
+            val accumMs = if (prevAccum == null) {
+                val since = FloatAccessibilityService.currentPackageSince
+                val seed = if (since > 0L) (now - since).coerceIn(0L, 120_000L) else rawDelta
+                seed
+            } else {
+                prevAccum + rawDelta
+            }
+            indulgenceAccumMs[curPkg] = accumMs
+            indulgenceLastSeenAt[curPkg] = now
+
+            val limitMin = item.optInt("limitMinutes", 20).coerceAtLeast(1)
+            val forceReturn = item.optBoolean("forceReturn", false)
+            val stayMinutes = accumMs / 60_000L
+            if (stayMinutes >= limitMin) {
+                val lastNotify = lastIndulgenceNotifyAt[curPkg] ?: 0L
+                val cooldownMs = rules.optInt("cooldownMinutes", 10).coerceAtLeast(1) * 60_000L
+                if (now - lastNotify >= cooldownMs) {
+                    lastIndulgenceNotifyAt[curPkg] = now
+                    triggerNativeIndulgenceTimeout(curPkg, curLabel, stayMinutes, forceReturn)
+                }
+            }
+            break
+        }
+    }
+
+    private fun emitNativeReplyBubbles(
+        replyText: String,
+        stickersMap: JSONObject?,
+        showNotification: Boolean,
+        charName: String,
+        fallbackBubble: String = "",
+        extraThinkingTag: String? = null,
+        stripTexts: List<String>? = null,
+    ) {
+        val bubbles = PetReplyParser.parseToBubbles(replyText, stickersMap, isUser = false, extraThinkingTag, stripTexts)
+        if (bubbles.length() > 0) {
+            petOverlay?.onChatReplyBubblesArrived(bubbles.toString())
+        } else if (fallbackBubble.isNotBlank()) {
+            petOverlay?.showBubble(fallbackBubble)
+        }
+        val preview = PetReplyParser.cleanForNotificationPreview(replyText, 120, extraThinkingTag, stripTexts).ifBlank { fallbackBubble }
+        if (showNotification && preview.isNotBlank() && !FloatCompanionStore.isInQuietPeriod(this)) {
+            showWakeNotification(charName, preview)
+        }
+    }
+
+    private fun triggerNativeIndulgenceTimeout(
+        appPkg: String,
+        appLabel: String,
+        stayMinutes: Long,
+        forceReturn: Boolean,
+    ) {
+        val bundle = FloatCompanionStore.getNativeBgBundle(this)
+        val specWrapper = bundle.optJSONObject("indulgenceSpec")
+        val spec = specWrapper?.optJSONObject("requestSpec")
+        val stickersMap = bundle.optJSONObject("petStickers")
+        val rules = FloatCompanionStore.getRulesObject(this)
+        val fallbackTip = if (forceReturn) {
+            "已经在「$appLabel」停留了 $stayMinutes 分钟，敲门喊你回来休息啦~"
+        } else {
+            "你在「$appLabel」已经连续停留 $stayMinutes 分钟啦，要不要先歇一会儿？"
+        }
+
+        val bringTargetToFront = {
+            heartbeatHandler.post {
+                val returnTarget = rules.optString("returnTargetPackage", "")
+                if (returnTarget.isNotBlank() && returnTarget != packageName) {
+                    packageManager.getLaunchIntentForPackage(returnTarget)?.let {
+                        it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        runCatching { startActivity(it) }
+                    }
+                } else {
+                    runCatching {
+                        startActivity(
+                            Intent(this, MainActivity::class.java).addFlags(
+                                Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        if (spec != null) {
+            val sessionId = specWrapper.optString("sessionId")
+            val characterId = specWrapper.optString("characterId")
+            val charName = specWrapper.optString("charName").ifBlank { "Char" }
+            val userName = specWrapper.optString("userName").ifBlank { "你" }
+            val allowVision = specWrapper.optBoolean("allowVision", false) ||
+                runCatching { JSONObject(FloatCompanionStore.getPetConfigJson(this)).optBoolean("allowVision", false) }.getOrDefault(false)
+
+            networkExecutor.execute {
+                // 勾选强制敲门切回且允许看图时：先在切回前拍一张当前屏幕快照，再切回 Float 并发消息
+                val imageDataUrl = if (forceReturn && allowVision &&
+                    !FloatCompanionStore.isPausedReading(this) &&
+                    !FloatCompanionStore.isPrivacyPackage(this, appPkg)
+                ) {
+                    captureScreenForPetSync()
+                } else {
+                    ""
+                }
+                val screenshotPath = if (imageDataUrl.isNotBlank()) {
+                    FloatCompanionStore.savePetScreenshotFile(this, imageDataUrl)
+                } else {
+                    ""
+                }
+                if (forceReturn) {
+                    bringTargetToFront()
+                }
+
+                val extraHint = buildString {
+                    if (imageDataUrl.isNotBlank()) append("[桌宠屏幕截图]\n")
+                    append("<indulgence_timeout>\n")
+                    append("${userName}已经在「$appLabel」连续停留了 $stayMinutes 分钟")
+                    if (forceReturn) append("，你刚刚敲门把对方切回来了")
+                    append("。请结合人设")
+                    if (imageDataUrl.isNotBlank()) append("与刚才瞥到的屏幕截图")
+                    append("温柔自然地提醒或关心一下（简短 1-2 句即可）。\n</indulgence_timeout>")
+                }
+                val (ok, replyOrErr) = executeProviderRequestSpec(spec, extraHint, imageDataUrl)
+                val finalText = if (ok && replyOrErr.isNotBlank()) replyOrErr else fallbackTip
+                if (ok && replyOrErr.isNotBlank() && sessionId.isNotBlank()) {
+                    val nowTs = System.currentTimeMillis()
+                    FloatCompanionStore.appendDeliveredWake(
+                        this,
+                        "indulgence:$nowTs",
+                        sessionId,
+                        characterId,
+                        replyOrErr,
+                        kind = "indulgence",
+                        screenshotPath = screenshotPath,
+                    )
+                    FloatCompanionStore.appendPendingNativeTurn(this, sessionId, "assistant", replyOrErr, nowTs)
+                    FloatCompanionStore.setLastNativeProactiveAt(this, nowTs)
+                }
+                val (thinkingTag, stripTexts) = parseThinkingPrefsFromSpec(spec)
+                emitNativeReplyBubbles(
+                    finalText,
+                    stickersMap,
+                    showNotification = true,
+                    charName = charName,
+                    fallbackBubble = fallbackTip,
+                    extraThinkingTag = thinkingTag,
+                    stripTexts = stripTexts,
+                )
+                if (forceReturn) {
+                    heartbeatHandler.postDelayed({
+                        MainActivity.webViewRef?.evaluateJavascript(
+                            "window.__onFloatResumeSync && window.__onFloatResumeSync();",
+                            null,
+                        )
+                    }, 350L)
+                }
+            }
+            return
+        }
+
+        if (forceReturn) {
+            bringTargetToFront()
+        }
+        // 若尚未同步 AI 模板，则保底原生气泡+通知，同时推前端兜底
+        petOverlay?.showBubble(fallbackTip)
+        if (!FloatCompanionStore.isInQuietPeriod(this)) {
+            showWakeNotification(appLabel, fallbackTip)
+        }
+        val wv = MainActivity.webViewRef
+        if (wv != null) {
+            val safeLabel = JSONObject.quote(appLabel)
+            wv.post {
+                wv.evaluateJavascript(
+                    "window.__onFloatIndulgenceTimeout && window.__onFloatIndulgenceTimeout($safeLabel, $stayMinutes);",
+                    null,
+                )
+            }
+        }
+    }
+
+    private fun checkAndFireNativeBgTasks(now: Long) {
+        val bundle = FloatCompanionStore.getNativeBgBundle(this)
+        val stickersMap = bundle.optJSONObject("petStickers")
+        val tasks = bundle.optJSONArray("tasks")
+        var hasImminentTask = false
+
+        if (tasks != null) {
+            for (i in 0 until tasks.length()) {
+                val item = tasks.optJSONObject(i) ?: continue
+                val id = item.optString("id")
+                val fireAt = item.optLong("fireAt", 0L)
+                if (id.isBlank() || fireAt <= 0L) continue
+                if (fireAt <= now + 60_000L) hasImminentTask = true
+                if (fireAt > now) continue
+                if (completedBgTaskIds.contains(id) || !firingTimedWakeIds.add(id)) continue
+
+                val kind = item.optString("kind", "timed_wake")
+                val ruleId = item.optString("ruleId", "")
+                val sessionId = item.optString("sessionId")
+                val characterId = item.optString("characterId")
+                val charName = item.optString("charName").ifBlank { "Char" }
+                val spec = item.optJSONObject("requestSpec")
+                if (spec == null) {
+                    firingTimedWakeIds.remove(id)
+                    continue
+                }
+
+                networkExecutor.execute {
+                    try {
+                        val realHint = buildLivePhoneHint()
+                        val (ok, replyOrErr) = executeProviderRequestSpec(spec, realHint)
+                        if (ok && replyOrErr.isNotBlank()) {
+                            completedBgTaskIds.add(id)
+                            val nowTs = System.currentTimeMillis()
+                            FloatCompanionStore.appendDeliveredWake(
+                                this, id, sessionId, characterId, replyOrErr,
+                                kind = kind, ruleId = ruleId,
+                            )
+                            FloatCompanionStore.appendPendingNativeTurn(this, sessionId, "assistant", replyOrErr, nowTs)
+                            FloatCompanionStore.setLastNativeProactiveAt(this, nowTs)
+                            val (thinkingTag, stripTexts) = parseThinkingPrefsFromSpec(spec)
+                            emitNativeReplyBubbles(replyOrErr, stickersMap, showNotification = true, charName = charName, extraThinkingTag = thinkingTag, stripTexts = stripTexts)
+                        } else if (!ok) {
+                            // 记录真实错误而不是静默吞掉，方便回小手机查看原因
+                            completedBgTaskIds.add(id)
+                            FloatCompanionStore.appendDeliveredWake(
+                                this, id, sessionId, characterId, "",
+                                kind = kind, ruleId = ruleId, errorText = replyOrErr,
+                            )
+                        }
+                    } finally {
+                        firingTimedWakeIds.remove(id)
+                    }
+                }
+            }
+        }
+
+        // 桌宠后台定时主动发起聊天（受开关、间隔与安静时段控制）
+        val petPro = bundle.optJSONObject("petProactive") ?: return
+        if (!petPro.optBoolean("enabled", false)) return
+        if (FloatCompanionStore.isInQuietPeriod(this)) return
+        if (hasImminentTask) return
+
+        val intervalMin = petPro.optInt("intervalMinutes", 10).coerceAtLeast(1)
+        val intervalMs = intervalMin * 60_000L
+        val lastChatAt = petPro.optLong("lastChatActivityAt", 0L)
+        val lastNativeAt = FloatCompanionStore.getLastNativeProactiveAt(this)
+        val anchor = maxOf(lastChatAt, lastNativeAt)
+        if (anchor <= 0L || now - anchor < intervalMs) return
+
+        val proId = "pet_proactive:${anchor / 60_000L}"
+        if (completedBgTaskIds.contains(proId) || !firingTimedWakeIds.add(proId)) return
+
+        val sessionId = petPro.optString("sessionId")
+        val characterId = petPro.optString("characterId")
+        val charName = petPro.optString("charName").ifBlank { "Char" }
+        val userName = petPro.optString("userName").ifBlank { "你" }
+        val spec = petPro.optJSONObject("requestSpec") ?: run {
+            firingTimedWakeIds.remove(proId)
+            return
+        }
+
+        networkExecutor.execute {
+            try {
+                val elapsedMin = ((now - anchor) / 60_000L).coerceAtLeast(intervalMin.toLong())
+                val realHint = buildLivePhoneHint()
+                val proHint = buildString {
+                    append("<pet_proactive>\n${userName}退到后台已经大约 ")
+                    append(elapsedMin)
+                    append(" 分钟没有和你说话了，请结合人设和此刻的手机状态主动发一句搭话关心或开启新话题。")
+                    append("\n</pet_proactive>")
+                    if (realHint.isNotBlank()) append("\n\n").append(realHint)
+                }
+                val (ok, replyOrErr) = executeProviderRequestSpec(spec, proHint)
+                if (ok && replyOrErr.isNotBlank()) {
+                    completedBgTaskIds.add(proId)
+                    val nowTs = System.currentTimeMillis()
+                    FloatCompanionStore.appendDeliveredWake(
+                        this, proId, sessionId, characterId, replyOrErr,
+                        kind = "pet_proactive",
+                    )
+                    FloatCompanionStore.appendPendingNativeTurn(this, sessionId, "assistant", replyOrErr, nowTs)
+                    FloatCompanionStore.setLastNativeProactiveAt(this, nowTs)
+                    val (thinkingTag, stripTexts) = parseThinkingPrefsFromSpec(spec)
+                    emitNativeReplyBubbles(replyOrErr, stickersMap, showNotification = true, charName = charName, extraThinkingTag = thinkingTag, stripTexts = stripTexts)
+                } else if (!ok) {
+                    FloatCompanionStore.setLastNativeProactiveAt(this, System.currentTimeMillis())
+                    FloatCompanionStore.appendDeliveredWake(
+                        this, proId, sessionId, characterId, "",
+                        kind = "pet_proactive", errorText = replyOrErr,
+                    )
+                }
+            } finally {
+                firingTimedWakeIds.remove(proId)
+            }
+        }
+    }
+
+    private fun buildLivePhoneHint(): String {
+        val pausedReading = FloatCompanionStore.isPausedReading(this)
+        val curPkg = FloatAccessibilityService.currentPackage
+        val curApp = FloatAccessibilityService.currentAppLabel.ifBlank { "" }
+        val isPrivacy = FloatCompanionStore.isPrivacyPackage(this, curPkg)
+        if (pausedReading || isPrivacy || curApp.isBlank()) return ""
+        FloatAccessibilityService.instance?.refreshScreenTextNow()
+        val txt = FloatAccessibilityService.screenText.take(300)
+        val stepsLine = if (PhoneStatsAlarmHelper.hasStepPermission(this)) {
+            val steps = FloatCompanionStore.getTodayRecordedSteps(this)
+            if (steps > 0) "\n- 今日步数：$steps 步" else ""
+        } else {
+            ""
+        }
+        return if (txt.isNotBlank()) {
+            "<real_phone_context>\n- 当前应用：$curApp$stepsLine\n- 屏幕文字摘要：$txt\n</real_phone_context>"
+        } else {
+            "<real_phone_context>\n- 当前应用：$curApp$stepsLine\n</real_phone_context>"
+        }
+    }
+
+    /** 直接执行前端 buildProviderRequest 预编译好的真实协议请求（兼容 OpenAI / 反代 / 原生 Gemini / Anthropic） */
+    private fun executeProviderRequestSpec(
+        spec: JSONObject,
+        extraUserHint: String,
+        imageDataUrl: String = "",
+    ): Pair<Boolean, String> {
+        val url = spec.optString("url").trim()
+        val providerKind = spec.optString("providerKind", "openai-compatible")
+        val headersObj = spec.optJSONObject("headers")
+        val rawBody = spec.optJSONObject("body") ?: return Pair(false, "empty_request_body")
+        if (url.isBlank()) return Pair(false, "empty_request_url")
+
+        val bodyObj = runCatching { JSONObject(rawBody.toString()) }.getOrElse { return Pair(false, "invalid_body") }
+        if (imageDataUrl.isNotBlank()) {
+            appendTurnToBody(bodyObj, providerKind, "user", extraUserHint, imageDataUrl)
+        } else if (extraUserHint.isNotBlank()) {
+            injectUserHintIntoBody(bodyObj, providerKind, extraUserHint)
+        }
+
+        val res = executeProviderRound(
+            baseUrl = url,
+            providerKind = providerKind,
+            headersObj = headersObj,
+            bodyObj = bodyObj,
+            useStream = spec.optBoolean("streamEnabled", false),
+        )
+        return if (!res.ok) {
+            Pair(false, res.error.ifBlank { "network_error" })
+        } else if (res.text.isBlank()) {
+            Pair(false, "empty_model_reply")
+        } else {
+            Pair(true, res.text)
+        }
+    }
+
+    private data class NativeToolCallItem(
+        val id: String,
+        val name: String,
+        val argsJson: String,
+        val thoughtSignature: String = "",
+    )
+
+    private data class ParsedProviderRound(
+        val ok: Boolean,
+        val text: String = "",
+        val reasoning: String = "",
+        val toolCalls: List<NativeToolCallItem> = emptyList(),
+        val error: String = "",
+    )
+
+    private data class NativeToolExecOutcome(
+        val resultText: String,
+        val attachedImageDataUrl: String = "",
+        val noticeRuleId: String = "",
+        val noticeText: String = "",
+    )
+
+    private fun executePetChatWithToolLoop(
+        baseUrl: String,
+        providerKind: String,
+        headersObj: JSONObject?,
+        bodyObj: JSONObject,
+        streamEnabled: Boolean,
+        toolNameMap: JSONObject?,
+        sessionId: String,
+        characterId: String,
+        charName: String,
+    ): Pair<Boolean, String> {
+        val maxRounds = 5
+        for (round in 0 until maxRounds) {
+            val res = executeProviderRound(baseUrl, providerKind, headersObj, bodyObj, streamEnabled)
+            if (!res.ok) return Pair(false, res.error.ifBlank { "network_error" })
+
+            if (res.toolCalls.isNotEmpty()) {
+                val outcomes = res.toolCalls.map { call ->
+                    val displayName = toolNameMap?.optString(call.name)?.takeIf { it.isNotBlank() } ?: call.name
+                    val argsObj = runCatching { JSONObject(call.argsJson) }.getOrElse { JSONObject() }
+                    val outcome = executeNativeCompanionTool(displayName, argsObj, charName)
+                    if (sessionId.isNotBlank() && outcome.noticeText.isNotBlank()) {
+                        FloatCompanionStore.appendDeliveredWake(
+                            this,
+                            "pet_tool:${System.currentTimeMillis()}_${FloatCompanionStore.nextTurnSeq(this)}",
+                            sessionId,
+                            characterId,
+                            outcome.noticeText,
+                            kind = "pet_tool_notice",
+                            ruleId = outcome.noticeRuleId,
+                        )
+                    }
+                    call to outcome
+                }
+                appendNativeToolRoundToBody(bodyObj, providerKind, res, outcomes)
+                continue
+            }
+
+            // 兼容文本工具标记：[执行动作:动作名({...})]
+            val textActions = extractTextActionCalls(res.text)
+            if (textActions.isNotEmpty()) {
+                val resultsXml = StringBuilder()
+                val attachedImages = mutableListOf<String>()
+                for ((actionName, argsObj) in textActions) {
+                    val outcome = executeNativeCompanionTool(actionName, argsObj, charName)
+                    if (sessionId.isNotBlank() && outcome.noticeText.isNotBlank()) {
+                        FloatCompanionStore.appendDeliveredWake(
+                            this,
+                            "pet_tool:${System.currentTimeMillis()}_${FloatCompanionStore.nextTurnSeq(this)}",
+                            sessionId,
+                            characterId,
+                            outcome.noticeText,
+                            kind = "pet_tool_notice",
+                            ruleId = outcome.noticeRuleId,
+                        )
+                    }
+                    resultsXml.append("<action_result name=\"$actionName\">${outcome.resultText}</action_result>\n")
+                    if (outcome.attachedImageDataUrl.isNotBlank()) {
+                        attachedImages.add(outcome.attachedImageDataUrl)
+                    }
+                }
+                val strippedText = stripTextActionTags(res.text)
+                if (strippedText.isNotBlank()) {
+                    return Pair(true, strippedText)
+                }
+                appendTurnToBody(bodyObj, providerKind, "assistant", res.text, "")
+                val followPrompt = "以下是系统处理结果：\n$resultsXml\n请基于以上结果，继续以角色身份回复用户。不要重复之前说过的内容。"
+                appendTurnToBody(bodyObj, providerKind, "user", followPrompt, attachedImages.firstOrNull().orEmpty())
+                continue
+            }
+
+            return if (res.text.isBlank()) Pair(false, "empty_model_reply") else Pair(true, res.text)
+        }
+        return Pair(false, "tool_loop_limit_exceeded")
+    }
+
+    private fun extractTextActionCalls(text: String): List<Pair<String, JSONObject>> {
+        if (!text.contains("[执行动作")) return emptyList()
+        val rx = Regex("""\[执行动作\s*[:：]\s*([^\](\n]+?)(?:\(([\s\S]*?)\))?\s*\]""")
+        return rx.findAll(text).mapNotNull { m ->
+            val name = m.groupValues[1].trim()
+            if (name.isEmpty()) return@mapNotNull null
+            val rawArgs = m.groupValues[2].trim()
+            val argsObj = if (rawArgs.startsWith("{")) runCatching { JSONObject(rawArgs) }.getOrElse { JSONObject() } else JSONObject()
+            name to argsObj
+        }.toList()
+    }
+
+    private fun stripTextActionTags(text: String): String =
+        text.replace(Regex("""\[执行动作\s*[:：][^\]]*\]"""), "").trim()
+
+    private fun executeNativeCompanionTool(
+        toolName: String,
+        args: JSONObject,
+        charName: String,
+    ): NativeToolExecOutcome {
+        return when (toolName) {
+            "查询手机应用" -> {
+                val apps = FloatCompanionStore.getInstalledLauncherApps(this)
+                val names = apps.map { it.second }.filter { it.isNotBlank() }.take(80)
+                val locks = FloatCompanionStore.getAppLocks(this)
+                val lockedNames = mutableListOf<String>()
+                val lockKeys = locks.keys()
+                while (lockKeys.hasNext()) {
+                    val pkg = lockKeys.next()
+                    val label = apps.firstOrNull { it.first == pkg }?.second ?: pkg
+                    lockedNames.add(label)
+                }
+                val appListStr = if (names.isNotEmpty()) "手机已安装的应用：${names.joinToString("、")}" else "暂未扫描到桌面应用。"
+                val lockStr = if (lockedNames.isNotEmpty()) "\n当前处于约定锁定的应用：${lockedNames.joinToString("、")}" else "\n当前没有处于约定锁定的应用。"
+                NativeToolExecOutcome(resultText = appListStr + lockStr)
+            }
+            "锁定应用" -> {
+                val app = args.optString("app").trim()
+                if (app.isEmpty()) return NativeToolExecOutcome(resultText = "缺少参数 app（应用中文名）")
+                val minutes = args.optInt("minutes", 15).coerceIn(1, 180)
+                val reason = args.optString("reason").trim().ifEmpty { "先陪我歇一会儿吧~" }
+                val pkg = FloatCompanionStore.resolveInstalledAppPackage(this, app)
+                if (pkg == null) {
+                    return NativeToolExecOutcome(resultText = "未在手机上找到名为「$app」的应用。")
+                }
+                val ok = FloatCompanionStore.lockApp(this, pkg, minutes, reason)
+                if (!ok) {
+                    return NativeToolExecOutcome(resultText = "「$app」属于系统核心应用，受保护无法锁定。")
+                }
+                NativeToolExecOutcome(
+                    resultText = "已按约定将「$app」暂时锁定 $minutes 分钟。",
+                    noticeRuleId = "lock",
+                    noticeText = "Char 约定锁定「$app」$minutes 分钟：$reason",
+                )
+            }
+            "解锁应用" -> {
+                val app = args.optString("app").trim()
+                if (app.isEmpty()) return NativeToolExecOutcome(resultText = "缺少参数 app（应用中文名或“全部”）")
+                val (ok, msg) = FloatCompanionStore.unlockAppByName(this, app)
+                NativeToolExecOutcome(
+                    resultText = msg,
+                    noticeRuleId = if (ok) "unlock" else "",
+                    noticeText = if (ok) "Char 解锁约定：$msg" else "",
+                )
+            }
+            "敲门" -> {
+                val rules = FloatCompanionStore.getRulesObject(this)
+                val target = args.optString("target").trim().ifEmpty { rules.optString("returnTargetPackage").trim().ifEmpty { "float" } }
+                val ok = if (target == "float" || target == packageName) {
+                    runCatching {
+                        startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+                    }.isSuccess
+                } else {
+                    val pkg = FloatCompanionStore.resolveInstalledAppPackage(this, target)
+                    val launch = pkg?.let { packageManager.getLaunchIntentForPackage(it) }
+                    if (launch != null) {
+                        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        runCatching { startActivity(launch) }.isSuccess
+                    } else false
+                }
+                NativeToolExecOutcome(
+                    resultText = if (ok) "已轻敲把对方切回「${if (target == "float") "Float 小手机" else target}」。" else "未找到目标应用「$target」。",
+                    noticeRuleId = if (ok) "return" else "",
+                    noticeText = if (ok) "Char 轻敲切回：$target" else "",
+                )
+            }
+            "查岗来电" -> {
+                val reason = args.optString("reason").trim().ifEmpty { "该回来休息啦" }
+                triggerCompanionCallOrDowngrade(charName, reason)
+                val inQuiet = FloatCompanionStore.isInQuietPeriod(this)
+                NativeToolExecOutcome(
+                    resultText = if (inQuiet) "当前处于安静免打扰时段，已自动降级为桌宠轻声气泡提醒：「$reason」。" else "已发起查岗来电提醒：「$reason」。",
+                    noticeRuleId = "call",
+                    noticeText = if (inQuiet) "静音时段轻声气泡：$reason" else "发起查岗来电：$reason",
+                )
+            }
+            "截屏偷看" -> {
+                val shot = captureScreenForPetSync()
+                if (shot.isBlank()) {
+                    NativeToolExecOutcome(resultText = "截屏偷看失败（可能未开启无障碍、处于走神中/隐私应用或系统版本不支持）。")
+                } else {
+                    NativeToolExecOutcome(
+                        resultText = "已拍下当前屏幕画面并附带在附件中。",
+                        attachedImageDataUrl = shot,
+                        noticeRuleId = "peek",
+                        noticeText = "Char 在桌宠中触发一次截屏偷看",
+                    )
+                }
+            }
+            "窥屏应用" -> {
+                val app = args.optString("app").trim()
+                if (app.isEmpty()) return NativeToolExecOutcome(resultText = "缺少参数 app（应用中文名）")
+                val svc = FloatAccessibilityService.instance
+                    ?: return NativeToolExecOutcome(resultText = "窥屏失败：无障碍服务未开启。")
+                if (FloatCompanionStore.isPausedReading(this)) {
+                    return NativeToolExecOutcome(resultText = "当前设为「走神中」，暂时不想被看屏幕。")
+                }
+                val pkg = FloatCompanionStore.resolveInstalledAppPackage(this, app)
+                    ?: return NativeToolExecOutcome(resultText = "未在手机上找到名为「$app」的应用。")
+                if (FloatCompanionStore.isPrivacyPackage(this, pkg)) {
+                    return NativeToolExecOutcome(resultText = "「$app」已被设为隐私保护应用，禁止窥屏。")
+                }
+                val prevPkg = FloatAccessibilityService.currentPackage
+                val launch = packageManager.getLaunchIntentForPackage(pkg)
+                    ?: return NativeToolExecOutcome(resultText = "无法打开「$app」。")
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                runCatching { startActivity(launch) }
+                val startWait = System.currentTimeMillis()
+                while (System.currentTimeMillis() - startWait < 3000L) {
+                    if (FloatAccessibilityService.currentPackage == pkg) break
+                    runCatching { Thread.sleep(150L) }
+                }
+                runCatching { Thread.sleep(1600L) }
+                svc.refreshScreenTextNow()
+                val capturedText = FloatAccessibilityService.screenText.trim().take(600)
+                val appLabel = FloatAccessibilityService.currentAppLabel.ifBlank { app }
+                val wantImg = args.optBoolean("captureImage", false)
+                val shot = if (wantImg) captureScreenForPetSync() else ""
+                if (prevPkg.isNotBlank() && prevPkg != pkg) {
+                    packageManager.getLaunchIntentForPackage(prevPkg)?.let {
+                        it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        runCatching { startActivity(it) }
+                    }
+                }
+                NativeToolExecOutcome(
+                    resultText = if (capturedText.isNotEmpty()) "已打开「$appLabel」看了一眼。屏幕文字摘要：$capturedText" else "已打开「$appLabel」看了一眼，未提取到文字。",
+                    attachedImageDataUrl = shot,
+                    noticeRuleId = "peek",
+                    noticeText = "Char 在桌宠中窥屏了「$appLabel」",
+                )
+            }
+            "查询今日应用使用情况" -> {
+                val res = runCatching { JSONObject(PhoneStatsAlarmHelper.getTodayAppUsageJson(this)) }.getOrElse { JSONObject() }
+                if (!res.optBoolean("ok", false)) {
+                    return NativeToolExecOutcome(resultText = res.optString("error", "暂未开启应用使用情况访问权限"))
+                }
+                val totalMin = res.optInt("totalMinutes", 0)
+                val apps = res.optJSONArray("apps") ?: JSONArray()
+                val lines = mutableListOf<String>()
+                for (i in 0 until minOf(12, apps.length())) {
+                    val item = apps.optJSONObject(i) ?: continue
+                    lines.add("${i + 1}. ${item.optString("name")}：${item.optInt("minutes")} 分钟")
+                }
+                val text = if (lines.isNotEmpty()) {
+                    "今天在手机上累计使用约 $totalMin 分钟，明细如下：\n${lines.joinToString("\n")}"
+                } else {
+                    "今天暂无明显的应用前台使用记录。"
+                }
+                NativeToolExecOutcome(
+                    resultText = text,
+                    noticeRuleId = "usage",
+                    noticeText = "Char 查看了今日应用使用时长（总计 $totalMin 分钟）",
+                )
+            }
+            "查询今日步数" -> {
+                val res = runCatching { JSONObject(PhoneStatsAlarmHelper.getTodayStepsJson(this)) }.getOrElse { JSONObject() }
+                if (!res.optBoolean("ok", false)) {
+                    return NativeToolExecOutcome(resultText = res.optString("error", "暂未开启步数权限或设备不支持"))
+                }
+                val steps = res.optInt("steps", 0)
+                NativeToolExecOutcome(
+                    resultText = "今天目前累计走了 $steps 步。",
+                    noticeRuleId = "steps",
+                    noticeText = "Char 查看了今日步数：$steps 步",
+                )
+            }
+            "设置手机闹钟" -> {
+                val hour = args.optInt("hour", -1)
+                val minutes = args.optInt("minutes", -1)
+                val label = args.optString("label", "").trim()
+                val daysJson = args.optJSONArray("days")?.toString() ?: "[]"
+                val res = runCatching { JSONObject(PhoneStatsAlarmHelper.setPhoneAlarmJson(this, hour, minutes, label, daysJson)) }.getOrElse { JSONObject() }
+                if (!res.optBoolean("ok", false)) {
+                    return NativeToolExecOutcome(resultText = res.optString("error", "设置手机闹钟失败"))
+                }
+                NativeToolExecOutcome(
+                    resultText = res.optString("message", "已触发系统时钟设置闹钟。"),
+                    noticeRuleId = "alarm",
+                    noticeText = "Char 帮忙设置手机闹钟 %02d:%02d".format(hour.coerceIn(0, 23), minutes.coerceIn(0, 59)),
+                )
+            }
+            else -> NativeToolExecOutcome(resultText = "当前在后台桌宠模式，暂不支持该工具「$toolName」，请直接回复用户或在 Float 主界面执行。")
+        }
+    }
+
+    private fun resolveEndpointAndStreamBody(
+        baseUrl: String,
+        providerKind: String,
+        bodyObj: JSONObject,
+        useStream: Boolean,
+    ): String {
+        if (providerKind == "gemini") {
+            bodyObj.remove("stream")
+            return if (useStream) {
+                when {
+                    baseUrl.contains(":streamGenerateContent") -> baseUrl
+                    baseUrl.contains(":generateContent?") -> baseUrl.replace(":generateContent?", ":streamGenerateContent?alt=sse&")
+                    baseUrl.contains(":generateContent") -> baseUrl.replace(":generateContent", ":streamGenerateContent?alt=sse")
+                    else -> baseUrl
+                }
+            } else {
+                baseUrl.replace(":streamGenerateContent?alt=sse&", ":generateContent?")
+                    .replace(":streamGenerateContent?alt=sse", ":generateContent")
+                    .replace(":streamGenerateContent", ":generateContent")
+            }
+        }
+        bodyObj.put("stream", useStream)
+        return baseUrl
+    }
+
+    private fun executeProviderRound(
+        baseUrl: String,
+        providerKind: String,
+        headersObj: JSONObject?,
+        bodyObj: JSONObject,
+        useStream: Boolean,
+    ): ParsedProviderRound {
+        val reqBody = JSONObject(bodyObj.toString())
+        val targetUrl = resolveEndpointAndStreamBody(baseUrl, providerKind, reqBody, useStream)
+        val reqBuilder = Request.Builder()
+            .url(targetUrl)
+            .post(reqBody.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+        if (headersObj != null) {
+            val keys = headersObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = headersObj.optString(k)
+                if (k.isNotBlank() && v.isNotBlank()) reqBuilder.header(k, v)
+            }
+        }
+
+        return runCatching {
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val errText = resp.body?.string().orEmpty()
+                    if (useStream && (resp.code == 400 || resp.code == 404 || resp.code == 415)) {
+                        return@use executeProviderRound(baseUrl, providerKind, headersObj, bodyObj, useStream = false)
+                    }
+                    return@use ParsedProviderRound(ok = false, error = "HTTP ${resp.code}: ${errText.take(180)}")
+                }
+                val contentType = resp.header("Content-Type").orEmpty()
+                val bodyStream = resp.body?.byteStream() ?: return@use ParsedProviderRound(ok = false, error = "empty_response_body")
+                if (useStream && contentType.contains("text/event-stream", ignoreCase = true)) {
+                    parseSseStreamRound(providerKind, BufferedReader(InputStreamReader(bodyStream, Charsets.UTF_8)))
+                } else {
+                    val raw = bodyStream.bufferedReader(Charsets.UTF_8).readText()
+                    if (raw.trimStart().startsWith("data:")) {
+                        parseSseStreamRound(providerKind, raw.reader().buffered())
+                    } else {
+                        parseProviderResponseJson(providerKind, raw)
+                    }
+                }
+            }
+        }.getOrElse { e ->
+            ParsedProviderRound(ok = false, error = e.message ?: "network_error")
+        }
+    }
+
+    private fun parseSseStreamRound(providerKind: String, reader: BufferedReader): ParsedProviderRound {
+        val textSb = StringBuilder()
+        val reasoningSb = StringBuilder()
+        val toolDrafts = linkedMapOf<Int, MutableMap<String, String>>()
+        val directToolCalls = mutableListOf<NativeToolCallItem>()
+        val dataSb = StringBuilder()
+
+        fun flushEvent() {
+            val payload = dataSb.toString().trim()
+            dataSb.setLength(0)
+            if (payload.isEmpty() || payload == "[DONE]") return
+            val json = runCatching { JSONObject(payload) }.getOrNull() ?: return
+            when (providerKind) {
+                "gemini" -> {
+                    val parts = json.optJSONArray("candidates")?.optJSONObject(0)?.optJSONObject("content")?.optJSONArray("parts") ?: return
+                    for (i in 0 until parts.length()) {
+                        val p = parts.optJSONObject(i) ?: continue
+                        val fc = p.optJSONObject("functionCall")
+                        if (fc != null) {
+                            val name = fc.optString("name").trim()
+                            if (name.isNotEmpty()) {
+                                val argsJson = fc.optJSONObject("args")?.toString() ?: "{}"
+                                val sig = p.optString("thoughtSignature", "")
+                                directToolCalls.add(NativeToolCallItem("gem_${System.currentTimeMillis()}_${directToolCalls.size}", name, argsJson, sig))
+                            }
+                            continue
+                        }
+                        val t = p.optString("text")
+                        if (t.isNotEmpty()) {
+                            if (p.optBoolean("thought", false)) reasoningSb.append(t) else textSb.append(t)
+                        }
+                    }
+                }
+                "anthropic" -> {
+                    val evType = json.optString("type")
+                    when (evType) {
+                        "content_block_start" -> {
+                            val idx = json.optInt("index", 0)
+                            val block = json.optJSONObject("content_block") ?: return
+                            if (block.optString("type") == "tool_use") {
+                                val map = toolDrafts.getOrPut(idx) { mutableMapOf() }
+                                map["id"] = block.optString("id")
+                                map["name"] = block.optString("name")
+                                val initialInput = block.optJSONObject("input")
+                                if (initialInput != null && initialInput.length() > 0) {
+                                    map["args"] = initialInput.toString()
+                                }
+                            }
+                        }
+                        "content_block_delta" -> {
+                            val idx = json.optInt("index", 0)
+                            val delta = json.optJSONObject("delta") ?: return
+                            when (delta.optString("type")) {
+                                "text_delta" -> textSb.append(delta.optString("text"))
+                                "thinking_delta" -> reasoningSb.append(delta.optString("thinking"))
+                                "input_json_delta" -> {
+                                    val map = toolDrafts.getOrPut(idx) { mutableMapOf() }
+                                    map["args"] = (map["args"] ?: "") + delta.optString("partial_json")
+                                }
+                            }
+                        }
+                    }
+                }
+                else -> {
+                    val delta = json.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta") ?: return
+                    val rc = delta.optString("reasoning_content").ifEmpty { delta.optString("reasoning") }
+                    if (rc.isNotEmpty()) reasoningSb.append(rc)
+                    val c = delta.optString("content")
+                    if (c.isNotEmpty()) textSb.append(c)
+                    val tcArr = delta.optJSONArray("tool_calls") ?: return
+                    for (i in 0 until tcArr.length()) {
+                        val tc = tcArr.optJSONObject(i) ?: continue
+                        val idx = tc.optInt("index", i)
+                        val map = toolDrafts.getOrPut(idx) { mutableMapOf() }
+                        tc.optString("id").takeIf { it.isNotEmpty() }?.let { map["id"] = it }
+                        val fn = tc.optJSONObject("function")
+                        if (fn != null) {
+                            fn.optString("name").takeIf { it.isNotEmpty() }?.let { map["name"] = it }
+                            fn.optString("arguments").takeIf { it.isNotEmpty() }?.let {
+                                map["args"] = (map["args"] ?: "") + it
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        while (true) {
+            val line = reader.readLine() ?: break
+            if (line.isBlank()) {
+                flushEvent()
+                continue
+            }
+            if (line.startsWith("data:")) {
+                if (dataSb.isNotEmpty()) dataSb.append('\n')
+                dataSb.append(line.removePrefix("data:").trimStart())
+            }
+        }
+        flushEvent()
+
+        val allCalls = mutableListOf<NativeToolCallItem>()
+        allCalls.addAll(directToolCalls)
+        for ((idx, map) in toolDrafts.entries.sortedBy { it.key }) {
+            val name = map["name"].orEmpty().trim()
+            if (name.isEmpty()) continue
+            val id = map["id"].orEmpty().ifBlank { "tool_${System.currentTimeMillis()}_$idx" }
+            val rawArgs = map["args"].orEmpty().ifBlank { "{}" }
+            allCalls.add(NativeToolCallItem(id, name, rawArgs))
+        }
+        return ParsedProviderRound(
+            ok = true,
+            text = textSb.toString().trim(),
+            reasoning = reasoningSb.toString().trim(),
+            toolCalls = allCalls,
+        )
+    }
+
+    private fun parseProviderResponseJson(providerKind: String, respStr: String): ParsedProviderRound {
+        val json = runCatching { JSONObject(respStr) }.getOrNull()
+            ?: return ParsedProviderRound(ok = false, error = "invalid_json_response")
+        return when (providerKind) {
+            "gemini" -> {
+                val parts = json.optJSONArray("candidates")?.optJSONObject(0)?.optJSONObject("content")?.optJSONArray("parts")
+                    ?: return ParsedProviderRound(ok = true, text = "")
+                val sb = StringBuilder()
+                val reasoningSb = StringBuilder()
+                val calls = mutableListOf<NativeToolCallItem>()
+                for (i in 0 until parts.length()) {
+                    val p = parts.optJSONObject(i) ?: continue
+                    val fc = p.optJSONObject("functionCall")
+                    if (fc != null) {
+                        val name = fc.optString("name").trim()
+                        if (name.isNotEmpty()) {
+                            calls.add(
+                                NativeToolCallItem(
+                                    id = "gem_${System.currentTimeMillis()}_${calls.size}",
+                                    name = name,
+                                    argsJson = fc.optJSONObject("args")?.toString() ?: "{}",
+                                    thoughtSignature = p.optString("thoughtSignature", ""),
+                                )
+                            )
+                        }
+                        continue
+                    }
+                    val t = p.optString("text")
+                    if (t.isNotEmpty()) {
+                        if (p.optBoolean("thought", false)) reasoningSb.append(t) else sb.append(t)
+                    }
+                }
+                ParsedProviderRound(ok = true, text = sb.toString().trim(), reasoning = reasoningSb.toString().trim(), toolCalls = calls)
+            }
+            "anthropic" -> {
+                val blocks = json.optJSONArray("content") ?: return ParsedProviderRound(ok = true, text = "")
+                val sb = StringBuilder()
+                val reasoningSb = StringBuilder()
+                val calls = mutableListOf<NativeToolCallItem>()
+                for (i in 0 until blocks.length()) {
+                    val b = blocks.optJSONObject(i) ?: continue
+                    when (b.optString("type")) {
+                        "text" -> sb.append(b.optString("text"))
+                        "thinking" -> reasoningSb.append(b.optString("thinking"))
+                        "tool_use" -> {
+                            val name = b.optString("name").trim()
+                            if (name.isNotEmpty()) {
+                                calls.add(
+                                    NativeToolCallItem(
+                                        id = b.optString("id").ifBlank { "anth_${calls.size}" },
+                                        name = name,
+                                        argsJson = b.optJSONObject("input")?.toString() ?: "{}",
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+                ParsedProviderRound(ok = true, text = sb.toString().trim(), reasoning = reasoningSb.toString().trim(), toolCalls = calls)
+            }
+            else -> {
+                val msg = json.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")
+                val text = msg?.optString("content")?.trim().orEmpty()
+                val reasoning = msg?.optString("reasoning_content")?.ifEmpty { msg.optString("reasoning") }?.trim().orEmpty()
+                val calls = mutableListOf<NativeToolCallItem>()
+                val tcArr = msg?.optJSONArray("tool_calls")
+                if (tcArr != null) {
+                    for (i in 0 until tcArr.length()) {
+                        val tc = tcArr.optJSONObject(i) ?: continue
+                        val fn = tc.optJSONObject("function") ?: continue
+                        val name = fn.optString("name").trim()
+                        if (name.isNotEmpty()) {
+                            calls.add(
+                                NativeToolCallItem(
+                                    id = tc.optString("id").ifBlank { "oai_${System.currentTimeMillis()}_$i" },
+                                    name = name,
+                                    argsJson = fn.optString("arguments", "{}").ifBlank { "{}" },
+                                )
+                            )
+                        }
+                    }
+                }
+                ParsedProviderRound(ok = true, text = text, reasoning = reasoning, toolCalls = calls)
+            }
+        }
+    }
+
+    private fun appendNativeToolRoundToBody(
+        bodyObj: JSONObject,
+        providerKind: String,
+        roundResult: ParsedProviderRound,
+        outcomes: List<Pair<NativeToolCallItem, NativeToolExecOutcome>>,
+    ) {
+        when (providerKind) {
+            "gemini" -> {
+                val contents = bodyObj.optJSONArray("contents") ?: JSONArray().also { bodyObj.put("contents", it) }
+                val modelParts = JSONArray()
+                if (roundResult.reasoning.isNotBlank()) {
+                    modelParts.put(JSONObject().apply {
+                        put("thought", true)
+                        put("text", roundResult.reasoning)
+                    })
+                }
+                if (roundResult.text.isNotBlank()) {
+                    modelParts.put(JSONObject().put("text", roundResult.text))
+                }
+                for ((call, _) in outcomes) {
+                    val argsObj = runCatching { JSONObject(call.argsJson) }.getOrElse { JSONObject() }
+                    if (argsObj.length() == 0) argsObj.put("noop", "1")
+                    modelParts.put(JSONObject().apply {
+                        put("functionCall", JSONObject().apply {
+                            put("name", call.name)
+                            put("args", argsObj)
+                        })
+                        if (call.thoughtSignature.isNotBlank()) put("thoughtSignature", call.thoughtSignature)
+                    })
+                }
+                contents.put(JSONObject().apply {
+                    put("role", "model")
+                    put("parts", modelParts)
+                })
+
+                val respParts = JSONArray()
+                for ((call, outcome) in outcomes) {
+                    respParts.put(JSONObject().apply {
+                        put("functionResponse", JSONObject().apply {
+                            put("name", call.name)
+                            put("response", JSONObject().put("result", outcome.resultText))
+                        })
+                    })
+                    val img = outcome.attachedImageDataUrl
+                    if (img.startsWith("data:", ignoreCase = true) && img.contains(";base64,")) {
+                        val mime = img.substringAfter("data:").substringBefore(";base64,").ifBlank { "image/jpeg" }
+                        val b64 = img.substringAfter(";base64,")
+                        if (b64.isNotEmpty()) {
+                            respParts.put(JSONObject().put("inlineData", JSONObject().apply {
+                                put("mimeType", mime)
+                                put("data", b64)
+                            }))
+                        }
+                    }
+                }
+                contents.put(JSONObject().apply {
+                    put("role", "user")
+                    put("parts", respParts)
+                })
+            }
+            "anthropic" -> {
+                val msgs = bodyObj.optJSONArray("messages") ?: JSONArray().also { bodyObj.put("messages", it) }
+                val assistantBlocks = JSONArray()
+                if (roundResult.text.isNotBlank()) {
+                    assistantBlocks.put(JSONObject().put("type", "text").put("text", roundResult.text))
+                }
+                for ((call, _) in outcomes) {
+                    val argsObj = runCatching { JSONObject(call.argsJson) }.getOrElse { JSONObject() }
+                    assistantBlocks.put(JSONObject().apply {
+                        put("type", "tool_use")
+                        put("id", call.id)
+                        put("name", call.name)
+                        put("input", argsObj)
+                    })
+                }
+                msgs.put(JSONObject().apply {
+                    put("role", "assistant")
+                    put("content", assistantBlocks)
+                })
+
+                val userBlocks = JSONArray()
+                for ((call, outcome) in outcomes) {
+                    userBlocks.put(JSONObject().apply {
+                        put("type", "tool_result")
+                        put("tool_use_id", call.id)
+                        put("content", outcome.resultText)
+                    })
+                    val img = outcome.attachedImageDataUrl
+                    if (img.startsWith("data:", ignoreCase = true) && img.contains(";base64,")) {
+                        val mime = img.substringAfter("data:").substringBefore(";base64,").ifBlank { "image/jpeg" }
+                        val b64 = img.substringAfter(";base64,")
+                        if (b64.isNotEmpty()) {
+                            userBlocks.put(JSONObject().apply {
+                                put("type", "image")
+                                put("source", JSONObject().apply {
+                                    put("type", "base64")
+                                    put("media_type", mime)
+                                    put("data", b64)
+                                })
+                            })
+                        }
+                    }
+                }
+                msgs.put(JSONObject().apply {
+                    put("role", "user")
+                    put("content", userBlocks)
+                })
+            }
+            else -> {
+                val msgs = bodyObj.optJSONArray("messages") ?: JSONArray().also { bodyObj.put("messages", it) }
+                val tcArr = JSONArray()
+                for ((call, _) in outcomes) {
+                    tcArr.put(JSONObject().apply {
+                        put("id", call.id)
+                        put("type", "function")
+                        put("function", JSONObject().apply {
+                            put("name", call.name)
+                            put("arguments", call.argsJson)
+                        })
+                    })
+                }
+                msgs.put(JSONObject().apply {
+                    put("role", "assistant")
+                    put("content", if (roundResult.text.isNotBlank()) roundResult.text else JSONObject.NULL)
+                    put("tool_calls", tcArr)
+                })
+                for ((call, outcome) in outcomes) {
+                    msgs.put(JSONObject().apply {
+                        put("role", "tool")
+                        put("tool_call_id", call.id)
+                        put("content", outcome.resultText)
+                    })
+                    val img = outcome.attachedImageDataUrl
+                    if (img.startsWith("data:", ignoreCase = true) && img.contains(";base64,")) {
+                        appendTurnToBody(bodyObj, providerKind, "user", "系统记录：这是你刚才通过工具获取到的屏幕截图。", img)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun appendPendingTurnsToBody(
+        bodyObj: JSONObject,
+        providerKind: String,
+        turns: JSONArray,
+        skipImages: Boolean = false,
+    ) {
+        // 本轮若已附上新截屏，则旧轮次仅保留文本标记；否则只回放最近 1 张历史截屏，避免上下文膨胀
+        var latestShotIndex = -1
+        if (!skipImages) {
+            for (i in turns.length() - 1 downTo 0) {
+                val p = turns.optJSONObject(i)?.optString("screenshotPath", "").orEmpty()
+                if (p.isNotBlank()) {
+                    latestShotIndex = i
+                    break
+                }
+            }
+        }
+        for (i in 0 until turns.length()) {
+            val t = turns.optJSONObject(i) ?: continue
+            val role = t.optString("role")
+            val text = t.optString("text")
+            val shotPath = t.optString("screenshotPath", "")
+            val hasShot = shotPath.isNotBlank()
+            val turnImg = if (i == latestShotIndex && hasShot) FloatCompanionStore.readPetScreenshotDataUrl(shotPath) else ""
+            val turnText = if (hasShot && text.isNotBlank()) "[桌宠屏幕截图]\n$text" else if (hasShot) "[桌宠屏幕截图]" else text
+            if ((turnText.isNotBlank() || turnImg.isNotBlank()) && (role == "user" || role == "assistant")) {
+                appendTurnToBody(bodyObj, providerKind, role, turnText, turnImg)
+            }
+        }
+    }
+
+    private fun appendTurnToBody(
+        bodyObj: JSONObject,
+        providerKind: String,
+        role: String,
+        text: String,
+        imageDataUrl: String,
+    ) {
+        val hasImage = imageDataUrl.startsWith("data:", ignoreCase = true) && imageDataUrl.contains(";base64,")
+        val mime = if (hasImage) imageDataUrl.substringAfter("data:").substringBefore(";base64,").ifBlank { "image/jpeg" } else ""
+        val b64 = if (hasImage) imageDataUrl.substringAfter(";base64,") else ""
+
+        when (providerKind) {
+            "gemini" -> {
+                val contents = bodyObj.optJSONArray("contents") ?: JSONArray().also { bodyObj.put("contents", it) }
+                val gemRole = if (role == "assistant") "model" else "user"
+                val newParts = JSONArray().apply {
+                    put(JSONObject().put("text", text))
+                    if (hasImage && b64.isNotEmpty()) {
+                        put(JSONObject().put("inlineData", JSONObject().apply {
+                            put("mimeType", mime)
+                            put("data", b64)
+                        }))
+                    }
+                }
+                val last = if (contents.length() > 0) contents.optJSONObject(contents.length() - 1) else null
+                if (last != null && last.optString("role") == gemRole) {
+                    val lastParts = last.optJSONArray("parts") ?: JSONArray().also { last.put("parts", it) }
+                    for (k in 0 until newParts.length()) {
+                        lastParts.put(newParts.get(k))
+                    }
+                } else {
+                    contents.put(JSONObject().apply {
+                        put("role", gemRole)
+                        put("parts", newParts)
+                    })
+                }
+            }
+            "anthropic" -> {
+                val msgs = bodyObj.optJSONArray("messages") ?: JSONArray().also { bodyObj.put("messages", it) }
+                val anthRole = if (role == "assistant") "assistant" else "user"
+                val newBlocks = JSONArray().apply {
+                    put(JSONObject().put("type", "text").put("text", text))
+                    if (hasImage && b64.isNotEmpty()) {
+                        put(JSONObject().apply {
+                            put("type", "image")
+                            put("source", JSONObject().apply {
+                                put("type", "base64")
+                                put("media_type", mime)
+                                put("data", b64)
+                            })
+                        })
+                    }
+                }
+                val last = if (msgs.length() > 0) msgs.optJSONObject(msgs.length() - 1) else null
+                if (last != null && last.optString("role") == anthRole) {
+                    val existing = last.opt("content")
+                    val arr = if (existing is JSONArray) existing else JSONArray().apply {
+                        val s = existing?.toString().orEmpty()
+                        if (s.isNotBlank()) put(JSONObject().put("type", "text").put("text", s))
+                    }
+                    for (k in 0 until newBlocks.length()) arr.put(newBlocks.get(k))
+                    last.put("content", arr)
+                } else {
+                    msgs.put(JSONObject().apply {
+                        put("role", anthRole)
+                        put("content", if (hasImage) newBlocks else text)
+                    })
+                }
+            }
+            else -> {
+                val msgs = bodyObj.optJSONArray("messages") ?: JSONArray().also { bodyObj.put("messages", it) }
+                val oaiRole = if (role == "assistant") "assistant" else "user"
+                if (hasImage) {
+                    val contentArr = JSONArray().apply {
+                        put(JSONObject().put("type", "text").put("text", text))
+                        put(JSONObject().apply {
+                            put("type", "image_url")
+                            put("image_url", JSONObject().put("url", imageDataUrl))
+                        })
+                    }
+                    msgs.put(JSONObject().apply {
+                        put("role", oaiRole)
+                        put("content", contentArr)
+                    })
+                } else {
+                    msgs.put(JSONObject().apply {
+                        put("role", oaiRole)
+                        put("content", text)
+                    })
+                }
+            }
+        }
+    }
+
+    private fun injectUserHintIntoBody(bodyObj: JSONObject, providerKind: String, hint: String) {
+        when (providerKind) {
+            "gemini" -> {
+                val contents = bodyObj.optJSONArray("contents") ?: return
+                for (idx in contents.length() - 1 downTo 0) {
+                    val item = contents.optJSONObject(idx) ?: continue
+                    if (item.optString("role") == "user") {
+                        val parts = item.optJSONArray("parts") ?: JSONArray().also { item.put("parts", it) }
+                        parts.put(JSONObject().apply { put("text", "\n\n$hint") })
+                        return
+                    }
+                }
+                contents.put(JSONObject().apply {
+                    put("role", "user")
+                    put("parts", JSONArray().put(JSONObject().apply { put("text", hint) }))
+                })
+            }
+            "anthropic" -> {
+                val msgs = bodyObj.optJSONArray("messages") ?: return
+                for (idx in msgs.length() - 1 downTo 0) {
+                    val item = msgs.optJSONObject(idx) ?: continue
+                    if (item.optString("role") == "user") {
+                        val c = item.opt("content")
+                        if (c is JSONArray) {
+                            c.put(JSONObject().apply { put("type", "text"); put("text", "\n\n$hint") })
+                        } else {
+                            item.put("content", "${c?.toString().orEmpty()}\n\n$hint".trim())
+                        }
+                        return
+                    }
+                }
+                msgs.put(JSONObject().apply { put("role", "user"); put("content", hint) })
+            }
+            else -> {
+                val msgs = bodyObj.optJSONArray("messages") ?: return
+                for (idx in msgs.length() - 1 downTo 0) {
+                    val item = msgs.optJSONObject(idx) ?: continue
+                    if (item.optString("role") == "user") {
+                        val c = item.opt("content")
+                        if (c is JSONArray) {
+                            c.put(JSONObject().apply { put("type", "text"); put("text", "\n\n$hint") })
+                        } else {
+                            item.put("content", "${c?.toString().orEmpty()}\n\n$hint".trim())
+                        }
+                        return
+                    }
+                }
+                msgs.put(JSONObject().apply { put("role", "user"); put("content", hint) })
+            }
+        }
+    }
+
+    private fun parseReplyFromProviderBody(providerKind: String, respStr: String): String {
+        return parseProviderResponseJson(providerKind, respStr).text
+    }
+
+    private fun checkAndFireNativeTimedWakes() {
+        val wakes = FloatCompanionStore.getNativeTimedWakes(this)
+        if (wakes.length() == 0) return
+        val now = System.currentTimeMillis()
+        for (i in 0 until wakes.length()) {
+            val item = wakes.optJSONObject(i) ?: continue
+            val id = item.optString("id")
+            val fireAt = item.optLong("fireAt", 0L)
+            if (id.isBlank() || fireAt <= 0L || fireAt > now) continue
+            if (!firingTimedWakeIds.add(id)) continue
+
+            FloatCompanionStore.removeNativeTimedWake(this, id)
+            val sessionId = item.optString("sessionId")
+            val characterId = item.optString("characterId")
+            val charName = item.optString("charName").ifBlank { "Char" }
+            val messagesJson = item.optString("messagesJson", "[]")
+            val apiUrl = item.optString("apiUrl").trim()
+            val apiKey = item.optString("apiKey").trim()
+            val model = item.optString("model").trim()
+
+            networkExecutor.execute {
+                try {
+                    val reply = requestLlmWithPresetSnapshot(messagesJson, apiUrl, apiKey, model)
+                    if (reply.isNotBlank()) {
+                        val stickersMap = FloatCompanionStore.getNativeBgBundle(this).optJSONObject("petStickers")
+                        FloatCompanionStore.appendDeliveredWake(this, id, sessionId, characterId, reply)
+                        FloatCompanionStore.appendPendingNativeTurn(this, sessionId, "assistant", reply, System.currentTimeMillis())
+                        emitNativeReplyBubbles(reply, stickersMap, showNotification = true, charName = charName)
+                    }
+                } finally {
+                    firingTimedWakeIds.remove(id)
+                }
+            }
+        }
+    }
+
+    /** 直接原封不动发送由前端主聊天预设组装器生成的 messagesJson 快照，绝不瞎拼假提示词 */
+    private fun requestLlmWithPresetSnapshot(
+        messagesJson: String,
+        overrideUrl: String,
+        overrideKey: String,
+        overrideModel: String,
+    ): String {
+        val llm = FloatCompanionStore.getLlmConfig(this)
+        val rawUrl = overrideUrl.ifBlank { llm.optString("apiUrl").trim() }
+        val apiKey = overrideKey.ifBlank { llm.optString("apiKey").trim() }
+        val model = overrideModel.ifBlank { llm.optString("model").trim() }
+        if (rawUrl.isBlank() || model.isBlank()) return ""
+
+        val messagesArr = runCatching { JSONArray(messagesJson) }.getOrNull() ?: return ""
+        if (messagesArr.length() == 0) return ""
+
+        // 附加此刻真实手机状态到末尾（仅当允许陪伴读屏时）
+        val curApp = FloatAccessibilityService.currentAppLabel.ifBlank { "" }
+        val pausedReading = FloatCompanionStore.isPausedReading(this)
+        val isPrivacy = FloatCompanionStore.isPrivacyPackage(this, FloatAccessibilityService.currentPackage)
+        if (!pausedReading && !isPrivacy && curApp.isNotBlank()) {
+            FloatAccessibilityService.instance?.refreshScreenTextNow()
+            val txt = FloatAccessibilityService.screenText.take(300)
+            val realHint = if (txt.isNotBlank()) {
+                "<real_phone_context>\n- 当前应用：$curApp\n- 屏幕文字摘要：$txt\n</real_phone_context>"
+            } else {
+                "<real_phone_context>\n- 当前应用：$curApp\n</real_phone_context>"
+            }
+            messagesArr.put(JSONObject().apply {
+                put("role", "system")
+                put("content", realHint)
+            })
+        }
+
+        val endpoint = when {
+            rawUrl.endsWith("/chat/completions") -> rawUrl
+            rawUrl.endsWith("/v1") -> "$rawUrl/chat/completions"
+            else -> "${rawUrl.trimEnd('/')}/v1/chat/completions"
+        }
+
+        val bodyObj = JSONObject().apply {
+            put("model", model)
+            put("messages", messagesArr)
+        }
+
+        val reqBuilder = Request.Builder()
+            .url(endpoint)
+            .post(bodyObj.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+        if (apiKey.isNotBlank()) {
+            reqBuilder.addHeader("Authorization", "Bearer $apiKey")
+        }
+        return runCatching {
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return ""
+                val text = resp.body?.string().orEmpty()
+                val json = JSONObject(text)
+                json.optJSONArray("choices")
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("message")
+                    ?.optString("content")
+                    ?.trim()
+                    .orEmpty()
+            }
+        }.getOrElse { "" }
+    }
+
+    private fun showWakeNotification(title: String, body: String) {
+        runCatching {
+            val nm = getSystemService(NotificationManager::class.java)
+            val chId = "float_bg_notify"
+            if (Build.VERSION.SDK_INT >= 26) {
+                nm.createNotificationChannel(
+                    NotificationChannel(chId, "后台通知", NotificationManager.IMPORTANCE_HIGH)
+                )
+            }
+            val click = PendingIntent.getActivity(
+                this, 0,
+                Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                PendingIntent.FLAG_IMMUTABLE,
+            )
+            val notif = Notification.Builder(this, chId)
+                .setSmallIcon(R.drawable.ic_stat)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setAutoCancel(true)
+                .setContentIntent(click)
+                .build()
+            nm.notify((System.currentTimeMillis() % 100000).toInt(), notif)
+        }
+    }
+
+    // ── 标准 MediaSession + 微弱静音保活 ──
+
+    private fun initMediaSession() {
+        runCatching {
+            val session = MediaSession(this, "FloatKeepAliveSession")
+            val state = PlaybackState.Builder()
+                .setActions(PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE)
+                .setState(PlaybackState.STATE_PLAYING, 0L, 1.0f)
+                .build()
+            session.setPlaybackState(state)
+            session.setMetadata(
+                MediaMetadata.Builder()
+                    .putString(MediaMetadata.METADATA_KEY_TITLE, "Float 身旁陪伴")
+                    .putString(MediaMetadata.METADATA_KEY_ARTIST, "后台陪伴运行中")
+                    .build()
+            )
+            session.isActive = true
+            mediaSession = session
+            isMediaSessionActive = true
+        }.onFailure {
+            isMediaSessionActive = false
+        }
+    }
+
     private fun startSilenceLoop() {
         runCatching {
-            val p = MediaPlayer.create(this, R.raw.silence)
+            val p = MediaPlayer()
+            p.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            val afd = resources.openRawResourceFd(R.raw.silence)
+            p.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+            afd.close()
             p.isLooping = true
-            p.setVolume(0f, 0f)
+            // 使用极微弱接近 0 的音量而非 0f，避免部分国产系统将纯零音频静音通道挂起；人耳不可闻
+            p.setVolume(0.001f, 0.001f)
+            p.prepare()
             p.start()
             player = p
         }.onFailure {
@@ -92,79 +1963,21 @@ class KeepAliveService : Service() {
         }
     }
 
-    // ── 悬浮球（系统 overlay）──
-    @SuppressLint("ClickableViewAccessibility")
-    fun showBall() {
-        if (ball != null) return
-        if (!Settings.canDrawOverlays(this)) return
-        wm = getSystemService(WINDOW_SERVICE) as WindowManager
-        val size = (resources.displayMetrics.density * 56).toInt()
-        val lp = WindowManager.LayoutParams(
-            size, size,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-            PixelFormat.TRANSLUCENT,
-        ).apply { gravity = Gravity.TOP or Gravity.START; x = 0; y = 300 }
-        val tv = TextView(this).apply {
-            text = "🎮"
-            textSize = 28f
-            gravity = Gravity.CENTER
-            setBackgroundColor(Color.argb(204, 44, 44, 80))
-        }
-        val origin = IntArray(2)
-        tv.setOnTouchListener { v, e ->
-            when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { v.getLocationInWindow(origin); false }
-                MotionEvent.ACTION_MOVE -> {
-                    val lp2 = lp
-                    lp2.x = origin[0] + e.rawX.toInt() - v.left
-                    lp2.y = origin[1] + e.rawY.toInt() - v.top
-                    wm?.updateViewLayout(v, lp2)
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    val dx = e.rawX - origin[0]
-                    val dy = e.rawY - origin[1]
-                    if (Math.abs(dx) < 8 && Math.abs(dy) < 8) {
-                        rIPToFront()
-                    }
-                    true
-                }
-                else -> false
-            }
-        }
-        try { wm?.addView(tv, lp); ball = tv } catch (e: Exception) { ball = null }
-    }
-
-    fun hideBall() { removeBall() }
-
-    private fun removeBall() {
-        ball?.let { runCatching { wm?.removeView(it) } }
-        ball = null
-    }
-
-    private fun rIPToFront() {
-        val i = Intent(this, MainActivity::class.java).addFlags(
-            Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-        )
-        startActivity(i)
-    }
-
     // ── 通知 ──
+
     private fun createChannel() {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
-            NotificationChannel(CH, "float 保活", NotificationManager.IMPORTANCE_MIN)
+            NotificationChannel(CH, "Float 媒体保活与桌宠", NotificationManager.IMPORTANCE_LOW)
         )
     }
 
-    private fun buildNotif(text: String): Notification =
-        NotificationCompat.Builder(this, CH)
+    private fun buildNotif(text: String): Notification {
+        val builder = Notification.Builder(this, CH)
             .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle("float")
+            .setContentTitle("Float 小手机")
             .setContentText(text)
             .setOngoing(true)
-            .setPriority(NotificationCompat.PRIORITY_MIN)
             .setContentIntent(
                 PendingIntent.getActivity(
                     this, 0,
@@ -172,5 +1985,9 @@ class KeepAliveService : Service() {
                     PendingIntent.FLAG_IMMUTABLE,
                 )
             )
-            .build()
+        mediaSession?.let { session ->
+            builder.style = Notification.MediaStyle().setMediaSession(session.sessionToken)
+        }
+        return builder.build()
+    }
 }

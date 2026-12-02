@@ -177,6 +177,7 @@ export const MessageBubble = memo(function MessageBubble({ msg, onUpdate, charNa
         if (prev.msg.mediaData?.imageGenerationPrompt !== next.msg.mediaData?.imageGenerationPrompt) return false;
         if (prev.msg.mediaData?.imageGenerationStatus !== next.msg.mediaData?.imageGenerationStatus) return false;
         if (prev.msg.mediaData?.imageGenerationError !== next.msg.mediaData?.imageGenerationError) return false;
+        if (prev.msg.mediaData?.petScreenCapture !== next.msg.mediaData?.petScreenCapture) return false;
         if (prev.msg.mediaUrl !== next.msg.mediaUrl) return false;
     }
     if (prev.charName !== next.charName) return false;
@@ -1296,8 +1297,9 @@ function ImageBubble({
     const [retryError, setRetryError] = useState("");
     const [failureNotice, setFailureNotice] = useState("");
     const isPending = regenerating || (!resolvedUrl && d?.imageGenerationStatus === "pending");
-    const canRegenerate = Boolean(d?.label?.trim());
+    const canRegenerate = !d?.petScreenCapture && Boolean(d?.label?.trim());
     const [showPreview, setShowPreview] = useState(false);
+    const [screenExpanded, setScreenExpanded] = useState(false);
 
     const [hasRef, setHasRef] = useState(() => hasCharacterReferenceImage(characterId));
     const [useReferenceDraft, setUseReferenceDraft] = useState(d?.useReferenceImage === true);
@@ -1388,6 +1390,42 @@ function ImageBubble({
             )}
         </>
     );
+
+    if (d?.petScreenCapture) {
+        const textContent = (msg.content || "").trim();
+        return (
+            <div className="flex flex-col gap-1.5 max-w-full">
+                {textContent && <TextBubble content={textContent} />}
+                <div className="rounded-lg bg-black/[0.06] border border-black/[0.08] overflow-hidden max-w-[230px]">
+                    <button
+                        type="button"
+                        onClick={e => { e.stopPropagation(); setScreenExpanded(v => !v); }}
+                        className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left ts-11 opacity-85 hover:opacity-100 cursor-pointer bg-transparent border-none"
+                    >
+                        <span className="truncate font-medium">📱 桌宠附带屏幕截图</span>
+                        <span className="shrink-0 opacity-70">{screenExpanded ? "收起 ▲" : "展开 ▼"}</span>
+                    </button>
+                    {screenExpanded && (
+                        <div className="px-2 pb-2 pt-0.5">
+                            {resolvedUrl ? (
+                                <img
+                                    src={resolvedUrl}
+                                    alt={label}
+                                    onClick={e => { e.stopPropagation(); setShowPreview(true); }}
+                                    className="block w-full max-h-[240px] object-contain rounded cursor-pointer bg-black/5"
+                                />
+                            ) : isMediaStoreRef(rawUrl) && !refExpired ? (
+                                <div className="ts-11 opacity-60 py-2 text-center">截图加载中…</div>
+                            ) : (
+                                <div className="ts-11 opacity-60 py-2 text-center">截图缓存已清理</div>
+                            )}
+                        </div>
+                    )}
+                </div>
+                {previewAndDialog}
+            </div>
+        );
+    }
 
     if (resolvedUrl) {
         return (

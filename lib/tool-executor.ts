@@ -23,7 +23,8 @@ import {
 } from "./tool-storage";
 import { executeCustomAppToolCall } from "./custom-app-tool-runtime";
 import { characterWorkspace, agentComputerRequest, isAgentComputerConfigured } from "./agent-computer";
-import { AGENT_COMPUTER_CAPABILITY_ID, CALENDAR_MANAGEMENT_CAPABILITY_ID, LOCAL_DATA_LIBRARY_CAPABILITY_ID, MEMORY_WRITE_CAPABILITY_ID, MUSIC_CONTROL_CAPABILITY_ID, NOTE_WALL_CAPABILITY_ID, REALITY_BRIDGE_CAPABILITY_ID, SCHEDULE_NOTE_CAPABILITY_ID, SEND_FILE_CAPABILITY_ID, TIMED_WAKE_CAPABILITY_ID, TOOLBOX_MANAGEMENT_CAPABILITY_ID, getInternalCapability } from "./internal-capability-storage";
+import { AGENT_COMPUTER_CAPABILITY_ID, CALENDAR_MANAGEMENT_CAPABILITY_ID, LOCAL_DATA_LIBRARY_CAPABILITY_ID, MEMORY_WRITE_CAPABILITY_ID, MUSIC_CONTROL_CAPABILITY_ID, NOTE_WALL_CAPABILITY_ID, PHONE_GUARDIAN_CAPABILITY_ID, REALITY_BRIDGE_CAPABILITY_ID, SCHEDULE_NOTE_CAPABILITY_ID, SEND_FILE_CAPABILITY_ID, TIMED_WAKE_CAPABILITY_ID, TOOLBOX_MANAGEMENT_CAPABILITY_ID, getInternalCapability } from "./internal-capability-storage";
+import { appendCompanionLog, getActiveAppLocks, getInstalledApps, getRealPhoneState, getTodayAppUsage, getTodaySteps, inspectRealApp, isFloatCompanionNativeAvailable, loadCompanionRules, setPhoneAlarm, takeRealPhoneScreenshot } from "./float-companion";
 import {
     DEFAULT_STATE_EXPIRE_MINUTES,
     SCHEDULE_NOTE_KINDS,
@@ -809,6 +810,7 @@ async function executeInternalTool(call: ToolCall, context?: ToolExecutionContex
     if (isRealityBridgeToolName(call.name)) return executeRealityBridgeTool(call, context);
     if (call.name === "稍后主动联系" || call.name === "设置定时醒来") return executeTimedWakeTool(call, context);
     if (isScheduleNoteToolName(call.name)) return executeScheduleNoteTool(call, context);
+    if (isPhoneGuardianToolName(call.name)) return executePhoneGuardianTool(call, context);
 
     if (call.name !== "写入记忆") return null;
 
@@ -5023,6 +5025,250 @@ function waitForAuthCallback(popup: Window, expectedState: string): Promise<stri
             try { popup?.close(); } catch { /* ignore */ }
         }
     });
+}
+
+// ── FloatCompanion (身旁陪伴) ─────────────────────────
+
+const PHONE_GUARDIAN_TOOL_NAMES = new Set([
+    "查询手机应用",
+    "敲门",
+    "锁定应用",
+    "解锁应用",
+    "查岗来电",
+    "截屏偷看",
+    "窥屏应用",
+    "查询今日应用使用情况",
+    "查询今日步数",
+    "设置手机闹钟",
+]);
+
+function isPhoneGuardianToolName(name: string): boolean {
+    return PHONE_GUARDIAN_TOOL_NAMES.has(name);
+}
+
+async function executePhoneGuardianTool(call: ToolCall, _context?: ToolExecutionContext): Promise<ToolResult> {
+    const capability = getInternalCapability(PHONE_GUARDIAN_CAPABILITY_ID);
+    if (!capability || !capability.enabled || capability.mode === "off") {
+        return { name: call.name, success: false, error: "「身旁陪伴」能力未启用（工具箱 → 内置能力）" };
+    }
+    if (!isFloatCompanionNativeAvailable()) {
+        return { name: call.name, success: false, error: "当前不在 Float 安卓壳环境内，无法操作真实手机。" };
+    }
+
+    const companion = window.FloatCompanion!;
+    const args = call.args || {};
+    const ownerName = resolveUserIdentity(_context?.characterId, "chat")?.name?.trim() || "对方";
+
+    if (call.name === "查询手机应用") {
+        const apps = getInstalledApps(false);
+        const names = apps.map(a => a.name).filter(Boolean).slice(0, 80);
+        const activeLocks = getActiveAppLocks();
+        const lockKeys = Object.keys(activeLocks);
+        const lockedNames = lockKeys.map(pkg => apps.find(a => a.packageName === pkg)?.name || pkg);
+        const lockSummary = lockedNames.length > 0 ? `\n当前处于约定锁定的应用：${lockedNames.join("、")}` : "\n当前没有处于约定锁定的应用。";
+        return {
+            name: call.name,
+            success: true,
+            data: (names.length > 0 ? `${ownerName}手机已安装的应用：${names.join("、")}` : "暂未扫描到桌面应用。") + lockSummary,
+        };
+    }
+
+    if (call.name === "敲门") {
+        const target = typeof args.target === "string" && args.target.trim()
+            ? args.target.trim()
+            : (loadCompanionRules().returnTargetPackage || "float");
+        const ok = companion.bringAppToFront(target);
+        if (ok) appendCompanionLog("return", `Char 轻敲切回：${target}`);
+        return {
+            name: call.name,
+            success: ok,
+            data: ok ? `已轻敲把${ownerName}切回「${target === "float" ? "Float 小手机" : target}」。` : `未找到目标应用「${target}」。`,
+            error: ok ? undefined : `未找到目标应用：${target}`,
+        };
+    }
+
+    if (call.name === "锁定应用") {
+        const app = String(args.app || "").trim();
+        if (!app) return { name: call.name, success: false, error: "缺少参数 app（应用中文名）" };
+        const minutes = Math.max(1, Math.min(180, Number(args.minutes) || 15));
+        const reason = String(args.reason || "先陪我歇一会儿吧~").trim();
+        const ok = companion.lockAppByName(app, minutes, reason);
+        if (ok) appendCompanionLog("lock", `Char 约定锁定「${app}」${minutes} 分钟：${reason}`);
+        return {
+            name: call.name,
+            success: ok,
+            data: ok ? `已按约定将「${app}」暂时锁定 ${minutes} 分钟。` : `未在手机上找到名为「${app}」的应用。`,
+            error: ok ? undefined : `未找到应用：${app}`,
+        };
+    }
+
+    if (call.name === "解锁应用") {
+        const app = String(args.app || "").trim();
+        if (!app) return { name: call.name, success: false, error: "缺少参数 app（应用中文名或“全部”）" };
+        const normalized = app.toLowerCase();
+        if (normalized === "全部" || normalized === "all" || normalized === "*" || normalized === "所有") {
+            const locks = getActiveAppLocks();
+            const pkgs = Object.keys(locks);
+            for (const pkg of pkgs) companion.unlockApp(pkg);
+            appendCompanionLog("unlock", `Char 提前解除了全部锁定应用（共 ${pkgs.length} 个）`);
+            return {
+                name: call.name,
+                success: true,
+                data: pkgs.length > 0 ? `已为${ownerName}解除全部 ${pkgs.length} 个应用的约定锁定。` : "当前本来就没有被锁定的应用。",
+            };
+        }
+        const ok = companion.unlockAppByName
+            ? companion.unlockAppByName(app)
+            : (() => {
+                const apps = getInstalledApps(false);
+                const matched = apps.find(a => a.packageName === app || a.name === app)
+                    || apps.find(a => a.name.toLowerCase().includes(normalized) || normalized.includes(a.name.toLowerCase()));
+                if (!matched) return false;
+                companion.unlockApp(matched.packageName);
+                return true;
+            })();
+        if (ok) appendCompanionLog("unlock", `Char 解锁「${app}」`);
+        return {
+            name: call.name,
+            success: ok,
+            data: ok ? `已解除「${app}」的约定锁定。` : `未找到名为「${app}」的应用或当前未锁定。`,
+            error: ok ? undefined : `未找到应用：${app}`,
+        };
+    }
+
+    if (call.name === "查岗来电") {
+        const reason = String(args.reason || "该回来休息啦").trim();
+        const state = getRealPhoneState();
+        const charName = _context?.characterId
+            ? loadCharacters().find(c => c.id === _context.characterId)?.name || "Char"
+            : "Char";
+        companion.triggerCompanionCall(charName, reason);
+        appendCompanionLog("call", state?.inQuietPeriod ? `静音时段轻声气泡：${reason}` : `发起查岗来电：${reason}`);
+        if (state?.inQuietPeriod) {
+            return {
+                name: call.name,
+                success: true,
+                data: `${ownerName}当前处于安静免打扰时段，系统已自动将全屏来电降级为无声的桌宠小气泡提醒。`,
+            };
+        }
+        return {
+            name: call.name,
+            success: true,
+            data: `已向${ownerName}手机发起查岗来电提醒：「${reason}」。`,
+        };
+    }
+
+    if (call.name === "截屏偷看") {
+        const res = await takeRealPhoneScreenshot();
+        if (!res.ok || !res.dataUrl) {
+            return { name: call.name, success: false, error: `截屏偷看失败：${res.error || "未知原因"}` };
+        }
+        appendCompanionLog("peek", "Char 触发一次截屏偷看当前屏幕");
+        return {
+            name: call.name,
+            success: true,
+            data: "已拍下当前屏幕画面并附带在附件中。",
+            mediaAttachments: [{ type: "image", url: res.dataUrl, title: "real_phone_screenshot.jpg" }],
+        };
+    }
+
+    if (call.name === "窥屏应用") {
+        const app = String(args.app || "").trim();
+        if (!app) return { name: call.name, success: false, error: "缺少参数 app（要窥屏的应用中文名）" };
+        const captureImage = args.captureImage !== false;
+        const res = await inspectRealApp(app, captureImage);
+        if (!res.ok) {
+            return {
+                name: call.name,
+                success: false,
+                error: res.error === "privacy_app_blocked"
+                    ? `「${app}」已被${ownerName}设为隐私保护应用，禁止窥屏。`
+                    : res.error === "privacy_paused_reading" || res.error === "privacy_eyes_closed"
+                    ? `${ownerName}当前设为「走神中」，暂时不想被看屏幕。`
+                    : `窥屏「${app}」失败：${res.error || "未知错误"}`,
+            };
+        }
+        const label = res.appName || app;
+        const textSummary = (res.screenText || "").trim().slice(0, 600);
+        appendCompanionLog("peek", `Char 打开并窥屏了「${label}」`);
+        const toolRes: ToolResult = {
+            name: call.name,
+            success: true,
+            data: textSummary
+                ? `已打开「${label}」看了一眼并切回。看到的屏幕文字摘要：${textSummary}`
+                : `已打开「${label}」看了一眼并切回，但页面没有提取到文字。`,
+        };
+        if (res.imageDataUrl) {
+            toolRes.mediaAttachments = [{ type: "image", url: res.imageDataUrl, title: `${label}_peek.jpg` }];
+        }
+        return toolRes;
+    }
+
+    if (call.name === "查询今日应用使用情况") {
+        const res = getTodayAppUsage();
+        if (!res.ok) {
+            return {
+                name: call.name,
+                success: false,
+                error: res.error || "暂未授权「应用使用情况访问」权限（可在「身旁」App 中一键开启）",
+            };
+        }
+        const topLines = res.apps
+            .slice(0, 12)
+            .map((a, idx) => `${idx + 1}. ${a.name}：${a.minutes} 分钟`);
+        appendCompanionLog("usage", `Char 查看了今日应用使用时长（总计 ${res.totalMinutes} 分钟）`);
+        return {
+            name: call.name,
+            success: true,
+            data: topLines.length > 0
+                ? `${ownerName}今天在手机上累计使用约 ${res.totalMinutes} 分钟，明细如下：\n${topLines.join("\n")}`
+                : `${ownerName}今天暂无明显的应用前台使用记录。`,
+        };
+    }
+
+    if (call.name === "查询今日步数") {
+        const res = getTodaySteps();
+        if (!res.ok) {
+            return {
+                name: call.name,
+                success: false,
+                error: res.error || "暂未开启运动/健身传感器权限或设备不支持计步",
+            };
+        }
+        appendCompanionLog("steps", `Char 查看了今日步数：${res.steps} 步`);
+        return {
+            name: call.name,
+            success: true,
+            data: `${ownerName}今天目前累计走了 ${res.steps} 步。`,
+        };
+    }
+
+    if (call.name === "设置手机闹钟") {
+        const hour = Number(args.hour);
+        const minutes = Number(args.minutes);
+        if (!Number.isFinite(hour) || hour < 0 || hour > 23 || !Number.isFinite(minutes) || minutes < 0 || minutes > 59) {
+            return { name: call.name, success: false, error: "参数 hour(0-23) 或 minutes(0-59) 不合法" };
+        }
+        const h = Math.floor(hour);
+        const m = Math.floor(minutes);
+        const label = typeof args.label === "string" ? args.label.trim() : "";
+        const days = Array.isArray(args.days)
+            ? args.days.map(d => Number(d)).filter(d => Number.isInteger(d) && d >= 1 && d <= 7)
+            : [];
+        const res = setPhoneAlarm(h, m, label, days);
+        if (!res.ok) {
+            return { name: call.name, success: false, error: res.error || "设置系统闹钟失败" };
+        }
+        const hhmm = `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+        appendCompanionLog("alarm", `Char 帮忙设置闹钟 ${hhmm}${label ? `「${label}」` : ""}`);
+        return {
+            name: call.name,
+            success: true,
+            data: res.message || `已帮${ownerName}设定 ${hhmm}${label ? `（「${label}」）` : ""} 的手机闹钟。`,
+        };
+    }
+
+    return { name: call.name, success: false, error: `未知的身旁陪伴动作：${call.name}` };
 }
 
 // ── Format results for prompt injection ───────

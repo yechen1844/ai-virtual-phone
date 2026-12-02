@@ -68,6 +68,24 @@ class MainActivity : AppCompatActivity() {
         if (granted) PushService.start(this)
     }
 
+    private val stepPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) KeepAliveService.instance?.ensureStepSensorRegistered()
+    }
+
+    fun requestStepCounterPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runOnUiThread {
+                if (checkSelfPermission(Manifest.permission.ACTIVITY_RECOGNITION) != PackageManager.PERMISSION_GRANTED) {
+                    stepPermissionLauncher.launch(Manifest.permission.ACTIVITY_RECOGNITION)
+                } else {
+                    KeepAliveService.instance?.ensureStepSensorRegistered()
+                }
+            }
+        }
+    }
+
     // 网页侧 getUserMedia（通话按住说话、语音条录音、视频通话摄像头）触发的
     // WebView 权限请求：先要系统运行时权限，拿到后再转授给页面。
     // 不实现 onPermissionRequest 时 WebView 会静默拒绝，页面永远拿不到麦克风。
@@ -146,6 +164,7 @@ class MainActivity : AppCompatActivity() {
         webView.addJavascriptInterface(ShellBridge(), "AndroidShell")
         webView.addJavascriptInterface(FloatBleBridge(this, webView), "FloatBle")
         webView.addJavascriptInterface(FloatKeepAliveJs(), "FloatKeepAlive")
+        webView.addJavascriptInterface(FloatCompanionBridge(this, webView), "FloatCompanion")
         requestBlePermissions()
         // 本地保活（无需登录/网络）
         KeepAliveService.start(this)
@@ -313,9 +332,28 @@ class MainActivity : AppCompatActivity() {
         if (hasFocus) hideSystemBars()
     }
 
+    override fun onStart() {
+        super.onStart()
+        KeepAliveService.instance?.setAppForeground(true)
+    }
+
+    override fun onPause() {
+        webView.evaluateJavascript("window.__onFloatPauseSync && window.__onFloatPauseSync();", null)
+        super.onPause()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        KeepAliveService.instance?.setAppForeground(false)
+    }
+
     override fun onResume() {
         super.onResume()
+        KeepAliveService.instance?.setAppForeground(true)
         hideSystemBars()
+        webView.post {
+            webView.evaluateJavascript("window.__onFloatResumeSync && window.__onFloatResumeSync();", null)
+        }
     }
 
     private fun hideSystemBars() {

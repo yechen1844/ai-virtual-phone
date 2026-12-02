@@ -7,6 +7,7 @@ import { AccountGate } from "@/components/auth/account-gate";
 import { CloudBackupScheduler } from "@/components/cloud-backup-scheduler";
 import { NativeVaultScheduler } from "@/components/native-vault-scheduler";
 import { RealityBridgeScheduler } from "@/components/reality-bridge-scheduler";
+import { FloatCompanionScheduler } from "@/components/float-companion-scheduler";
 import { MediaMaintenanceScheduler } from "@/components/media-maintenance-scheduler";
 import { DesktopShell } from "./desktop-shell";
 import { OfflinePushRevampAnnouncement } from "./offline-push-revamp-announcement";
@@ -423,6 +424,7 @@ export function MainApp() {
             <CloudBackupScheduler />
             <NativeVaultScheduler />
             <RealityBridgeScheduler />
+            <FloatCompanionScheduler />
             <MediaMaintenanceScheduler />
           </MusicProvider>
         </main>

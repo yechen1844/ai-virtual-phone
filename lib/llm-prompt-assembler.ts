@@ -17,6 +17,7 @@ import { formatCharacterRelationsForPrompt } from "./character-world-storage";
 import { buildCharacterTimeContext, buildGroupTimeContext, type CharacterTimeContext } from "./character-time";
 import { formatShoppingPaymentRequestHistory } from "./shopping-payment-request";
 import { buildGroupAdminBracketText } from "./group-admin";
+import { buildRealPhoneContextForPrompt } from "./float-companion";
 
 export type LLMMessageRole = "system" | "user" | "assistant" | "tool";
 export type LLMToolCallPayload = { id: string; name: string; args: Record<string, unknown>; thoughtSignature?: string };
@@ -83,6 +84,7 @@ export interface AssemblerInput {
     vnBeats?: string;                      // formatted beats outline for {{vnBeats}} macro
     vnCurrentBeat?: string;                // current beat title+description for {{vnCurrentBeat}} macro
     affinity?: string;                     // character's affinity toward user (0-100) for {{affinity}} macro
+    realPhoneContext?: string;             // real phone state from FloatCompanion for {{realPhoneContext}} macro
     tools?: string;                          // formatted tool definitions for {{tools}} macro
     cocreateWriteActions?: string;           // full co-create action set for {{cocreateWriteActions}} macro (write mode)
     cocreateReadActions?: string;            // read-only co-create action set for {{cocreateReadActions}} macro (discuss mode)
@@ -148,6 +150,8 @@ export interface AssemblerInput {
     cocreateWriterNotebook?: string;
     /** 群聊串行模式的「群聊背景」系统块：放在历史之前的系统区，不放 prompt 末尾 */
     groupBackground?: string;
+    /** 当前处于桌面悬浮宠物（桌宠）模式，向角色说明当前所在悬浮窗形态 */
+    floatPetMode?: boolean;
 }
 
 type PromptBlock = {
@@ -281,6 +285,7 @@ function getSilenceMinutes(history: ChatMessage[]): string {
 }
 
 function formatPhotoDirective(msg: ChatMessage, prefix = ""): string {
+    if (msg.mediaData?.petScreenCapture) return `${prefix}[桌宠屏幕截图]`;
     const description = msg.mediaData?.label?.trim() || "图片";
     const mode = msg.mediaData?.useReferenceImage === true ? "使用参考图" : "不使用参考图";
     return `${prefix}[照片:${mode}:${description}]`;
@@ -338,13 +343,18 @@ function formatStickerStoryboardSuffix(msg: ChatMessage): string {
     return `（注：该动图已按时间顺序从左到右、从上到下拆帧拼为 1~${frames} 格静态连环图，请连贯阅读画面与文字变化）`;
 }
 
-function formatDirectVisionBody(msg: ChatMessage, userName: string, charName: string): string {
+function formatDirectVisionBody(msg: ChatMessage, userName: string, charName: string, existingBody = ""): string {
     if (msg.mediaType === "sticker") {
         return `${formatRichMediaForHistory(msg, userName, charName)}${formatStickerStoryboardSuffix(msg)}`;
     }
-    return isImageGenerationMediaMessage(msg)
+    const directive = isImageGenerationMediaMessage(msg)
         ? formatImageGenerationDirective(msg)
         : formatPhotoDirective(msg);
+    const trimmed = existingBody.trim();
+    if (trimmed && msg.mediaType === "image" && trimmed !== directive) {
+        return `${directive}\n${trimmed}`;
+    }
+    return directive;
 }
 
 function getAnnotatedSenderPrefix(body: string, msg: ChatMessage): string {
@@ -717,20 +727,25 @@ function pushChronologicalShortTermBlocks(params: {
             } else {
                 const visionImageUrl = visionEnabled ? getPromptVisionImageUrl(msg) : undefined;
                 if (visionImageUrl) {
-                    body = formatDirectVisionBody(msg, resolvedUserName, characterName);
+                    body = formatDirectVisionBody(msg, resolvedUserName, characterName, body);
                     imageUrl = visionImageUrl;
                 } else {
-                    body = formatRichMediaForHistory(msg, resolvedUserName, characterName);
+                    const mediaTag = formatRichMediaForHistory(msg, resolvedUserName, characterName, false, history);
+                    body = (msg.mediaType === "image" && body.trim())
+                        ? `${mediaTag}\n${body.trim()}`
+                        : mediaTag;
                 }
             }
         }
 
         if (!body.trim() && !imageUrl) return;
 
+        const petPrefix = (msg.mediaData?.fromFloatPet && !msg.mediaData?.petScreenCapture) ? "[桌宠对话] " : "";
+        const bodyWithPetTag = petPrefix ? `${petPrefix}${body}` : body;
         const isAssistantImage = imageUrl && msg.role === "assistant" && msg.mediaType === "media_file";
         const text = isAssistantImage
-            ? formatAssistantImageHistoryText(msg, body, Boolean(showTs), ts)
-            : (showTs ? `${ts}\n${body}` : body);
+            ? formatAssistantImageHistoryText(msg, bodyWithPetTag, Boolean(showTs), ts)
+            : (showTs ? `${ts}\n${bodyWithPetTag}` : bodyWithPetTag);
         blocks.push({
             text,
             role: isAssistantImage ? "user" : promptRole,
@@ -861,6 +876,7 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
         engine.vnBeats = input.vnBeats ?? "";
         engine.vnCurrentBeat = input.vnCurrentBeat ?? "";
         engine.affinity = input.affinity ?? "";
+        engine.realPhoneContext = input.realPhoneContext ?? buildRealPhoneContextForPrompt(input.userIdentity?.name?.trim());
         engine.tools = input.tools ?? "";
         engine.cocreateWriteActions = input.cocreateWriteActions ?? "";
         engine.cocreateReadActions = input.cocreateReadActions ?? "";
@@ -1081,6 +1097,24 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
         });
     }
 
+    // --- 桌宠陪伴模式指令：系统区、历史之前，绝不放在 prompt 末尾 ---
+    if (input.floatPetMode) {
+        blocks.push({
+            text: [
+                "<float_pet_mode>",
+                `当前你正以「桌面悬浮宠物（桌宠）」形态陪伴在 ${resolvedUserName} 现实手机屏幕旁，通过悬浮迷你气泡/小窗和对方对话（而非待在 Float 小手机主聊天室里）。`,
+                "- 保持你一贯的人设、称呼和关系，但回复尽量自然简短、口语化、像随口冒泡搭话，适合小气泡阅读，不要写长篇大论。",
+                "- 你可以直接结合本次附带的 [桌宠屏幕截图] 或 <real_phone_context>（对方此刻正在看的手机应用/屏幕内容）陪聊或关心对方，若没看到画面绝不要凭空编造。",
+                "- 如开启了身旁陪伴工具，你也可以在对话里直接调用「锁定应用」「解锁应用」「敲门」「查岗来电」「截屏偷看」「窥屏应用」「查询今日应用使用情况」「查询今日步数」「设置手机闹钟」等。",
+                "</float_pet_mode>",
+            ].join("\n"),
+            role: "system",
+            depth: resolveBeforeHistoryDepth(history.length, input.unifiedRecentItems?.length),
+            order: Number.MAX_SAFE_INTEGER - 500,
+            marker: "FloatPet Mode",
+        });
+    }
+
     // --- CHAT HISTORY / SHORT-TERM MEMORY ---
     // shortTermMemory/chatHistory 标记条目被关闭时，跳过聊天历史与短期记忆注入
     // （标记的分界作用不受开关影响，见 prompt_order 循环）
@@ -1215,19 +1249,24 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
                 } else {
                     const visionImageUrl = visionEnabled ? getPromptVisionImageUrl(msg) : undefined;
                     if (visionImageUrl) {
-                        body = formatDirectVisionBody(msg, resolvedUserName, character?.name || "对方");
+                        body = formatDirectVisionBody(msg, resolvedUserName, character?.name || "对方", body);
                         imageUrl = visionImageUrl;
                     } else {
-                        body = formatRichMediaForHistory(msg, resolvedUserName, character?.name || "对方");
+                        const mediaTag = formatRichMediaForHistory(msg, resolvedUserName, character?.name || "对方", false, history);
+                        body = (msg.mediaType === "image" && body.trim())
+                            ? `${mediaTag}\n${body.trim()}`
+                            : mediaTag;
                     }
                 }
             }
 
             if (!body.trim() && !imageUrl) return;
+            const petPrefix = (msg.mediaData?.fromFloatPet && !msg.mediaData?.petScreenCapture) ? "[桌宠对话] " : "";
+            const bodyWithPetTag = petPrefix ? `${petPrefix}${body}` : body;
             const isAssistantImage = imageUrl && msg.role === "assistant" && msg.mediaType === "media_file";
             const text = isAssistantImage
-                ? formatAssistantImageHistoryText(msg, body, Boolean(showTs), ts)
-                : (showTs ? `${ts}\n${body}` : body);
+                ? formatAssistantImageHistoryText(msg, bodyWithPetTag, Boolean(showTs), ts)
+                : (showTs ? `${ts}\n${bodyWithPetTag}` : bodyWithPetTag);
             blocks.push({
                 text,
                 role: isAssistantImage ? "user" : promptRole,
@@ -1263,6 +1302,8 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
 
     // --- Aggregate into final LLM messages ---
     // 走预设时只合并相邻的历史消息：预设条目本来就靠 role 交替表达结构，不能合。
+    const totalVisionImages = blocks.reduce((acc, b) => acc + (b.imageUrl ? 1 + (b.extraImageUrls?.length ?? 0) : 0), 0);
+    let visionImageSeq = 0;
     const finalPayload: LLMMessage[] = [];
     blocks.forEach(b => {
         const inputCtx: RegexContext = b.fromHistory
@@ -1287,7 +1328,14 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
         if (b.imageUrl) {
             // Vision message: build multi-part content with image (never merged)
             const parts: LLMContentPart[] = [];
-            if (processedText) parts.push({ type: "text", text: processedText });
+            const extraCount = b.extraImageUrls?.length ?? 0;
+            const firstIdx = ++visionImageSeq;
+            visionImageSeq += extraCount;
+            const indexLabel = totalVisionImages > 1
+                ? (extraCount > 0 ? `[附图 #${firstIdx}~#${firstIdx + extraCount}] ` : `[附图 #${firstIdx}] `)
+                : "";
+            const labeledText = `${indexLabel}${processedText}`.trim();
+            if (labeledText) parts.push({ type: "text", text: labeledText });
             parts.push({ type: "image_url", image_url: { url: b.imageUrl, detail: "low" } });
             for (const extraUrl of b.extraImageUrls ?? []) {
                 parts.push({ type: "image_url", image_url: { url: extraUrl, detail: "low" } });
@@ -1354,7 +1402,13 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
 // ── Rich Media History Formatting ──────────────────────────
 
 /** Format a rich-media message as bracket text for LLM context. */
-export function formatRichMediaForHistory(msg: ChatMessage, userName: string, charName: string, isGroup?: boolean): string {
+export function formatRichMediaForHistory(
+    msg: ChatMessage,
+    userName: string,
+    charName: string,
+    isGroup?: boolean,
+    history?: ChatMessage[],
+): string {
     const d = msg.mediaData;
     switch (msg.mediaType) {
         case "red_packet": {
@@ -1426,8 +1480,21 @@ export function formatRichMediaForHistory(msg: ChatMessage, userName: string, ch
         }
         case "sticker":
             return `[表情包:${d?.label ?? "表情"}]`;
-        case "quote":
-            return `[引用:${d?.quotePreview ?? ""}]${msg.content}`;
+        case "quote": {
+            let preview = d?.quotePreview?.trim() || "";
+            if (!preview && d?.quoteMessageId && history?.length) {
+                const target = history.find(m => m.id === d.quoteMessageId);
+                if (target) {
+                    preview = target.content?.trim()
+                        || (target.mediaType === "image"
+                            ? (target.mediaData?.petScreenCapture ? "[桌宠屏幕截图]" : `[图片:${target.mediaData?.label || "图片"}]`)
+                            : target.mediaType === "sticker"
+                                ? `[表情包:${target.mediaData?.label || "表情"}]`
+                                : `[${target.mediaData?.label || target.mediaType || "消息"}]`);
+                }
+            }
+            return `[引用:${preview}]${msg.content}`;
+        }
         case "music": {
             const artist = d?.musicArtist ? `-${d.musicArtist}` : "";
             return `[音乐:${d?.musicTitle ?? d?.label ?? "未知歌曲"}${artist}]`;

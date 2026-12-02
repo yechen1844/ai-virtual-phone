@@ -273,14 +273,20 @@ export async function armFollowUpBailout(
         if (isWithinPushQuietHours(fireAt + FOLLOWUP_BAILOUT_GRACE_MS)) return; // 安静时段不打扰
         const session = loadChatSessions().find(s => s.id === sessionId);
         if (!session || session.isGroup) return; // 第一期只覆盖单聊追问
-        const latestMessages = loadChatMessages(sessionId);
+        const latestMessages = loadChatMessages(sessionId, 200);
         const count = prevCount + 1;
         const messagesWithHint = buildFollowUpSilenceMessages(session, latestMessages, fireAt);
 
         const { llmMessages, character, config, preset, regexes, userIdentity } = await buildChatPromptMessages(
             session,
             messagesWithHint,
-            { appTags: ["chat", "text", "followup"], followUpCount: count, followUpDelay: delaySec },
+            {
+                appTags: ["chat", "text", "followup"],
+                followUpCount: count,
+                followUpDelay: delaySec,
+                skipMemoryRerank: true,
+                skipVisionImageResolve: true,
+            },
         );
         // 无原生工具重放：服务端执行不了本地工具循环，兜底生成按纯补全组装。
         // 但标记式快捷动作云端是支持的（push-generate 解析【快捷动作：名称】），
@@ -413,7 +419,7 @@ export async function armIdleReconnectBailout(rule: IdleReconnectRule): Promise<
         if (!(await hasAccountPushSubscription()) && !isShellLike()) return { ok: false, reason: "当前账号没有可用的离线推送订阅" };
         const session = loadChatSessions().find(s => s.id === rule.sessionId);
         if (!session || session.isGroup || session.contactId !== rule.characterId) return { ok: false, reason: "找不到对应的单聊会话" };
-        const history = loadChatMessages(session.id);
+        const history = loadChatMessages(session.id, 200);
         const lastUser = [...history].reverse().find(m => m.role === "user");
         if (!lastUser) return { ok: false, reason: "这个会话还没有你的消息，无法计算沉默时间" };
         const lastUserAt = new Date(lastUser.createdAt).getTime();
@@ -442,7 +448,12 @@ export async function armIdleReconnectBailout(rule: IdleReconnectRule): Promise<
         const { llmMessages, character, config, preset, regexes, userIdentity } = await buildChatPromptMessages(
             session,
             history,
-            { appTags: ["chat", "text", "idle_wake"], timedWakeElapsedMinutes: elapsedMinutes },
+            {
+                appTags: ["chat", "text", "idle_wake"],
+                timedWakeElapsedMinutes: elapsedMinutes,
+                skipMemoryRerank: true,
+                skipVisionImageResolve: true,
+            },
         );
         maybeAppendCallInvite(llmMessages, rule.characterId);
         maybeAppendShortcutCapability(llmMessages, { continuationAvailable: true });
@@ -501,7 +512,7 @@ export async function armTimedWakeBailout(schedule: TimedWakeSchedule): Promise<
         if (isWithinPushQuietHours(schedule.fireAt)) return { ok: false, reason: "触发时间落在推送安静时段内" };
         const session = loadChatSessions().find(s => s.id === schedule.sessionId);
         if (!session || session.isGroup || session.contactId !== schedule.characterId) return { ok: false, reason: "找不到对应的单聊会话" };
-        const history = loadChatMessages(session.id);
+        const history = loadChatMessages(session.id, 200);
         const elapsedMinutes = resolveTimedWakeElapsedMinutes(schedule, history);
 
         const wakeTag = schedule.source === "user" ? "user_timed_wake" : "timed_wake";
@@ -556,7 +567,7 @@ export async function armScheduleReminderBailout(note: ScheduleNote): Promise<Ba
         if (isWithinPushQuietHours(fireMs)) return { ok: false, reason: "触发时间落在推送安静时段内" };
         const session = loadChatSessions().find(s => s.id === note.sessionId);
         if (!session || session.isGroup || session.contactId !== note.characterId) return { ok: false, reason: "找不到对应的单聊会话" };
-        const history = loadChatMessages(session.id);
+        const history = loadChatMessages(session.id, 200);
         const ownerName = resolveUserIdentity(session.contactId, "chat")?.name?.trim() || "对方";
 
         const { llmMessages, character, config, preset, regexes, userIdentity } = await buildChatPromptMessages(
@@ -630,7 +641,7 @@ export async function armPeriodCareBailouts(): Promise<void> {
                 seen.add(session.contactId);
                 if (hasMenstrualPeriodCareTriggered(session.contactId, event.cycleKey)) continue;
                 const characterName = loadCharacters().find(c => c.id === session.contactId)?.name ?? "小手机";
-                const history = loadChatMessages(session.id);
+                const history = loadChatMessages(session.id, 200);
                 const { llmMessages, config: apiConfig, preset, regexes, userIdentity } = await buildChatPromptMessages(
                     session,
                     history,

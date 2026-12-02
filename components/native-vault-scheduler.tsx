@@ -14,9 +14,8 @@ import {
 import { hydrateSettingsDb } from "@/lib/settings-db";
 
 let nativeVaultRunning = false;
-const INITIAL_IDLE_CHECK_MS = 90_000;
-const AUTO_CHECK_INTERVAL_MS = 15 * 60_000;
-const MIN_RUN_GAP_MS = 10 * 60_000;
+const AUTO_CHECK_INTERVAL_MS = 30 * 60_000;
+const MIN_RUN_GAP_MS = 30 * 60_000;
 const BG_HIDE_MIN_GAP_MS = 3 * 60_000;
 
 /**
@@ -74,13 +73,12 @@ export function NativeVaultScheduler() {
         idleCallbackId = window.requestIdleCallback(() => {
           idleCallbackId = null;
           runBackupNow(minGapMs);
-        }, { timeout: 5000 });
+        });
       } else {
         runBackupNow(minGapMs);
       }
     };
 
-    const initialTimer = window.setTimeout(() => triggerWhenIdle(MIN_RUN_GAP_MS), INITIAL_IDLE_CHECK_MS);
     const interval = window.setInterval(() => triggerWhenIdle(AUTO_CHECK_INTERVAL_MS), AUTO_CHECK_INTERVAL_MS);
     const onVisChange = () => {
       if (document.visibilityState === "hidden") {
@@ -92,7 +90,6 @@ export function NativeVaultScheduler() {
 
     return () => {
       cancelled = true;
-      window.clearTimeout(initialTimer);
       window.clearInterval(interval);
       if (idleCallbackId !== null && typeof window.cancelIdleCallback === "function") {
         window.cancelIdleCallback(idleCallbackId);

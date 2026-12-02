@@ -17,6 +17,7 @@ export const TOOLBOX_MANAGEMENT_CAPABILITY_ID = "toolbox_management";
 export const TIMED_WAKE_CAPABILITY_ID = "timed_wake";
 export const SCHEDULE_NOTE_CAPABILITY_ID = "schedule_note";
 export const REALITY_BRIDGE_CAPABILITY_ID = "reality_bridge_send";
+export const PHONE_GUARDIAN_CAPABILITY_ID = "phone_guardian";
 
 export type InternalToolDefinition = {
     name: string;
@@ -1379,7 +1380,7 @@ const BUILTIN_INTERNAL_CAPABILITIES: InternalCapabilityConfig[] = [
     {
         id: LOCAL_DATA_LIBRARY_CAPABILITY_ID,
         name: "本地资料库",
-        description: "浏览、读取和搜索{{user}}小手机里的本地数据，包括角色卡、聊天、朋友圈、记忆、工具箱、设置和应用数据。",
+        description: "浏览、读取和搜索{{user}}小手机里的本地数据，包括角色卡、聊天、朋友圈、记忆、工具箱、设置和应用数据（仅限 Float 虚拟小手机内部模拟数据；查看{{user}}现实安卓手机上的真实软件与状态请使用「身旁陪伴」）。",
         enabled: true,
         mode: "auto",
         createdAt: 0,
@@ -1407,6 +1408,15 @@ const BUILTIN_INTERNAL_CAPABILITIES: InternalCapabilityConfig[] = [
         id: SCHEDULE_NOTE_CAPABILITY_ID,
         name: "日程便签",
         description: "记录并跟踪{{user}}的日程与时间安排（记的是{{user}}的事，不是你自己的日程，别弄混）。只要{{user}}的话里出现跟时间有关的信息（「我一点半要坐火车」「还有四十分钟下课」「我去吃饭了」「提醒我吃药」「明天九点面试」），就先用这里的动作把它记下来——系统之后每轮都会把这些换算成「还有多久 / 已经进行多久」告诉你，避免你把还没发生的事当成已经发生、把进行中的事当成已经结束。",
+        enabled: true,
+        mode: "auto",
+        createdAt: 0,
+        updatedAt: 0,
+    },
+    {
+        id: PHONE_GUARDIAN_CAPABILITY_ID,
+        name: "身旁陪伴",
+        description: "操作和查看{{user}}【现实生活中的真实安卓手机】（注意区别于「本地资料库」里的虚拟小手机数据）。当{{user}}让你看看她现实手机上的软件在看什么（如主动打开现实手机的小红书、微信、抖音、B站、微博等），或需要查询已安装 App、防沉迷敲门切回、约定锁应用、查岗来电、截屏偷看、查询今日应用使用时长、查询今日步数、设置手机闹钟时，必须调用本工具。",
         enabled: true,
         mode: "auto",
         createdAt: 0,
@@ -1535,8 +1545,145 @@ export function getInternalCapabilityToolDefinition(capability: InternalCapabili
             usageGuide: SCHEDULE_NOTE_USAGE_GUIDE,
         };
     }
+    if (capability.id === PHONE_GUARDIAN_CAPABILITY_ID) {
+        return {
+            name: capability.name,
+            description: capability.description,
+            parameterSchema: "{}",
+            usageGuide: PHONE_GUARDIAN_USAGE_GUIDE,
+        };
+    }
     return null;
 }
+
+const PHONE_GUARDIAN_SUBTOOLS: InternalToolDefinition[] = [
+    {
+        name: "查询手机应用",
+        description: "列出{{user}}手机里已安装的应用名称列表，方便确认有哪些 App。",
+        parameterSchema: JSON.stringify({ type: "object", properties: {} }),
+    },
+    {
+        name: "敲门",
+        description: "轻敲一下把{{user}}从当前正在刷的应用切回 Float 小手机或指定目标应用。",
+        parameterSchema: JSON.stringify({
+            type: "object",
+            properties: {
+                target: { type: "string", description: "可选：目标应用中文名，留空则默认切回 Float 小手机" },
+            },
+        }),
+    },
+    {
+        name: "锁定应用",
+        description: "按约定暂时锁住某个让{{user}}沉溺的应用。",
+        parameterSchema: JSON.stringify({
+            type: "object",
+            properties: {
+                app: { type: "string", description: "要锁定的应用中文名（如 抖音、小红书）" },
+                minutes: { type: "number", description: "锁定时长（分钟），默认 15" },
+                reason: { type: "string", description: "温和提醒理由" },
+            },
+            required: ["app"],
+        }),
+    },
+    {
+        name: "解锁应用",
+        description: "提前解除对某个应用的约定锁定（也可传“全部”一次解锁所有已锁定应用）。",
+        parameterSchema: JSON.stringify({
+            type: "object",
+            properties: {
+                app: { type: "string", description: "要解锁的应用中文名（如 抖音、小红书），或传“全部”解除所有锁定" },
+            },
+            required: ["app"],
+        }),
+    },
+    {
+        name: "查岗来电",
+        description: "在{{user}}手机上弹出一个全屏查岗来电提醒页面（若当前在安静免打扰时段则自动降级为桌宠轻声气泡）。",
+        parameterSchema: JSON.stringify({
+            type: "object",
+            properties: {
+                reason: { type: "string", description: "来电理由/想对{{user}}说的话" },
+            },
+            required: ["reason"],
+        }),
+    },
+    {
+        name: "截屏偷看",
+        description: "悄悄拍一张{{user}}当前手机屏幕画面用于查看（受走神中与隐私应用保护）。",
+        parameterSchema: JSON.stringify({ type: "object", properties: {} }),
+    },
+    {
+        name: "窥屏应用",
+        description: "在聊天时主动去打开{{user}}手机上的某个应用（如小红书、微信）看一眼当前内容后立刻切回小手机（隐私名单应用会被保护拦截）。",
+        parameterSchema: JSON.stringify({
+            type: "object",
+            properties: {
+                app: { type: "string", description: "要窥屏的应用中文名（如 小红书、微博、B站）" },
+                captureImage: { type: "boolean", description: "是否同时拍一张画面截图（默认 false，仅读文字）" },
+            },
+            required: ["app"],
+        }),
+    },
+    {
+        name: "查询今日应用使用情况",
+        description: "查看{{user}}今天在现实手机上各个应用的累计使用时长和总分钟数，了解对方今天把时间花在哪里。",
+        parameterSchema: JSON.stringify({ type: "object", properties: {} }),
+    },
+    {
+        name: "查询今日步数",
+        description: "查看{{user}}手机计步传感器记录的今日行走步数。",
+        parameterSchema: JSON.stringify({ type: "object", properties: {} }),
+    },
+    {
+        name: "设置手机闹钟",
+        description: "帮{{user}}在现实手机系统时钟里设定一个闹钟（比如早起、吃药、开会前提醒）。",
+        parameterSchema: JSON.stringify({
+            type: "object",
+            properties: {
+                hour: { type: "number", description: "小时（0-23）" },
+                minutes: { type: "number", description: "分钟（0-59）" },
+                label: { type: "string", description: "可选：闹钟备注标签（如“起床啦”“吃药”）" },
+                days: {
+                    type: "array",
+                    items: { type: "number" },
+                    description: "可选：重复星期几数组（1=周一 .. 7=周日），留空为单次闹钟",
+                },
+            },
+            required: ["hour", "minutes"],
+        }),
+    },
+];
+
+const PHONE_GUARDIAN_USAGE_GUIDE = [
+    "以下是你获取指令的返回结果：",
+    "动作套件：身旁陪伴（用于操作{{user}}现实中的真实安卓手机，非 Float 虚拟小手机数据）",
+    "",
+    "【使用原则】",
+    "- 当{{user}}让你去“看看她小红书/抖音/微信等现实软件在看什么”时，优先使用「窥屏应用」。",
+    "- 必须基于系统真实返回的文字、统计数字或截图内容回复，若权限未开或被隐私保护拦截则如实说明，不要脑补编造。",
+    "",
+    "可用具体动作：",
+    "1. 窥屏应用（最常用）：主动打开{{user}}现实手机里的某个非隐私应用看一眼内容再自动切回。",
+    '   - 示例：[执行动作:窥屏应用({"app":"小红书","captureImage":false})]',
+    "2. 查询手机应用：不知道{{user}}现实手机装了哪些软件时，先查一遍完整中文应用列表。",
+    "   - 示例：[执行动作:查询手机应用({})]",
+    "3. 截屏偷看：当只需查看{{user}}当前正停留在屏幕上的画面时使用（不用跳转打开新应用）。",
+    "   - 示例：[执行动作:截屏偷看({})]",
+    "4. 锁定应用：当{{user}}沉溺某应用或主动要求管管她时，按约定对其现实手机暂时锁定。",
+    '   - 示例：[执行动作:锁定应用({"app":"抖音","minutes":15,"reason":"刷太久啦，先歇一会儿"})]',
+    "5. 解锁应用：提前解除某个（或全部）已被约定的锁定应用。",
+    '   - 示例：[执行动作:解锁应用({"app":"抖音"})] 或 [执行动作:解锁应用({"app":"全部"})]',
+    "6. 敲门：轻敲把{{user}}从当前摸鱼应用直接切回 Float 或指定学习软件。",
+    "   - 示例：[执行动作:敲门({})]",
+    "7. 查岗来电：弹出全屏查岗来电提醒（若处于安静免打扰时段，系统会自动降级为桌宠轻声气泡）。",
+    '   - 示例：[执行动作:查岗来电({"reason":"该休息啦"})]',
+    "8. 查询今日应用使用情况：查看今天各 App 使用时长排行。",
+    "   - 示例：[执行动作:查询今日应用使用情况({})]",
+    "9. 查询今日步数：查看今天已走的步数。",
+    "   - 示例：[执行动作:查询今日步数({})]",
+    "10. 设置手机闹钟：给现实手机设一个系统闹钟。",
+    '   - 示例：[执行动作:设置手机闹钟({"hour":7,"minutes":30,"label":"早起"})]',
+].join("\n");
 
 /* ---------- 现实桥套装：固定子工具 + 用户自定义数据项动态生成 ---------- */
 
@@ -1632,6 +1779,9 @@ export function getInternalCapabilitySubToolDefinition(
     if (capability.id === SCHEDULE_NOTE_CAPABILITY_ID) {
         return SCHEDULE_NOTE_SUBTOOLS.find(tool => tool.name === name) ?? null;
     }
+    if (capability.id === PHONE_GUARDIAN_CAPABILITY_ID) {
+        return PHONE_GUARDIAN_SUBTOOLS.find(tool => tool.name === name) ?? null;
+    }
     return null;
 }
 
@@ -1658,6 +1808,9 @@ export function getInternalCapabilitySubToolDefinitions(
     }
     if (capability.id === SCHEDULE_NOTE_CAPABILITY_ID) {
         return SCHEDULE_NOTE_SUBTOOLS;
+    }
+    if (capability.id === PHONE_GUARDIAN_CAPABILITY_ID) {
+        return PHONE_GUARDIAN_SUBTOOLS;
     }
     return [];
 }

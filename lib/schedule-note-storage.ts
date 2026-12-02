@@ -33,7 +33,7 @@ export type ScheduleNote = {
     done: boolean;
     /** 一次性提示已注入 / 提醒已触发的时间（instant、future、reminder 用） */
     firedAt?: string;
-    /** 角色记录时的补充说明，UI 展示用 */
+    /** 角色记录时的补充说明（供 UI 展示与上下文/提醒注入） */
     note?: string;
     createdAt: string;
     updatedAt: string;
@@ -80,27 +80,15 @@ export function loadScheduleNotes(): ScheduleNote[] {
     }
 }
 
+function notifyScheduleNotesChanged(): void {
+    if (typeof window === "undefined") return;
+    window.dispatchEvent(new CustomEvent("float-schedule-notes-changed"));
+}
+
 function saveScheduleNotes(notes: ScheduleNote[]): void {
     if (typeof window === "undefined") return;
     kvSet(SCHEDULE_NOTES_KEY, JSON.stringify(notes));
-}
-
-// ── 提醒事件的服务端离线兜底 ─────────────────────────
-// 提醒到点时若 App 已被杀，前台 3 秒轮询不会跑，只能由服务端到点接管生成并推送。
-// 复用「稍后主动联系」同一条 timed_task 通道，触发键 snote:<便签 id>。
-// 动态引入避免模块环（push-bailout-client 会拉起 chat-engine，而本模块被多处静态引用）。
-
-function armReminderBailout(note: ScheduleNote): void {
-    if (note.kind !== "reminder" || note.done) return;
-    void import("./push-bailout-client")
-        .then(m => m.armScheduleReminderBailout(note))
-        .catch(() => undefined);
-}
-
-function cancelReminderBailout(id: string): void {
-    void import("./push-bailout-client")
-        .then(m => m.cancelBailoutKey(`snote:${id}`))
-        .catch(() => undefined);
+    notifyScheduleNotesChanged();
 }
 
 export function loadScheduleNotesByCharacter(characterId: string): ScheduleNote[] {
@@ -127,7 +115,6 @@ export function addScheduleNote(
     const all = loadScheduleNotes();
     all.push(note);
     saveScheduleNotes(pruneNotes(all, note.characterId));
-    armReminderBailout(note);
     return note;
 }
 
@@ -143,9 +130,24 @@ export function updateScheduleNote(
     if (patch.at !== undefined || patch.kind !== undefined) delete next.firedAt;
     all[index] = next;
     saveScheduleNotes(all);
-    // 提醒事件：重挂（同键先删后插，改时间即刷新）；不再是提醒 / 已归档则撤销
-    if (next.kind === "reminder" && !next.done) armReminderBailout(next);
-    else cancelReminderBailout(next.id);
+    return next;
+}
+
+export function markScheduleNoteFired(id: string, firedAtMs = Date.now()): ScheduleNote | null {
+    const all = loadScheduleNotes();
+    const index = all.findIndex(note => note.id === id);
+    if (index < 0) return null;
+    const prev = all[index];
+    if (prev.done && prev.firedAt) return prev;
+    const firedAt = new Date(firedAtMs).toISOString();
+    const next: ScheduleNote = {
+        ...prev,
+        done: true,
+        firedAt: prev.firedAt || firedAt,
+        updatedAt: firedAt,
+    };
+    all[index] = next;
+    saveScheduleNotes(all);
     return next;
 }
 
@@ -154,16 +156,13 @@ export function removeScheduleNote(id: string): boolean {
     const next = all.filter(note => note.id !== id);
     if (next.length === all.length) return false;
     saveScheduleNotes(next);
-    cancelReminderBailout(id);
     return true;
 }
 
 export function clearDoneScheduleNotes(characterId: string): void {
     const all = loadScheduleNotes();
     const kept = all.filter(note => note.characterId !== characterId || !note.done);
-    for (const note of all) {
-        if (note.characterId === characterId && note.done && !kept.includes(note)) cancelReminderBailout(note.id);
-    }
+    if (kept.length === all.length) return;
     saveScheduleNotes(kept);
 }
 
@@ -259,14 +258,15 @@ export function buildScheduleNotePromptBlock(
         if (!Number.isFinite(atMs)) continue;
         const clock = formatClockLabel(note.at, now);
         const kindLabel = SCHEDULE_NOTE_KIND_LABELS[note.kind];
+        const noteSuffix = note.note?.trim() ? `（备注：${note.note.trim()}）` : "";
 
         if (note.kind === "state") {
             const endMs = resolveStateNoteEnd(note);
             if (nowMs < atMs) {
-                lines.push(`· ${forWhom}「${note.title}」（状态事件）—— ${clock} 开始，距离现在还有 ${formatDurationLabel(atMs - nowMs)}`);
+                lines.push(`· ${forWhom}「${note.title}」（状态事件）—— ${clock} 开始，距离现在还有 ${formatDurationLabel(atMs - nowMs)}${noteSuffix}`);
             } else {
                 const endLabel = `预计 ${formatClockLabel(new Date(endMs).toISOString(), now)} 结束`;
-                lines.push(`· ${forWhom}「${note.title}」（状态事件）—— 从 ${clock} 开始，已进行 ${formatDurationLabel(nowMs - atMs)}，${endLabel}`);
+                lines.push(`· ${forWhom}「${note.title}」（状态事件）—— 从 ${clock} 开始，已进行 ${formatDurationLabel(nowMs - atMs)}，${endLabel}${noteSuffix}`);
             }
             continue;
         }
@@ -274,11 +274,11 @@ export function buildScheduleNotePromptBlock(
         if (nowMs < atMs) {
             const suffix = note.kind === "reminder" ? "到点你会主动发消息提醒" : "";
             lines.push(
-                `· ${forWhom}「${note.title}」（${kindLabel}）—— ${clock}，距离现在还有 ${formatDurationLabel(atMs - nowMs)}${suffix ? `，${suffix}` : ""}`,
+                `· ${forWhom}「${note.title}」（${kindLabel}）—— ${clock}，距离现在还有 ${formatDurationLabel(atMs - nowMs)}${suffix ? `，${suffix}` : ""}${noteSuffix}`,
             );
         } else {
             // 还没被 sweep 处理（例如刚过点），照实说明已经过去了
-            lines.push(`· ${forWhom}「${note.title}」（${kindLabel}）—— ${clock} 已经过去 ${formatDurationLabel(nowMs - atMs)}`);
+            lines.push(`· ${forWhom}「${note.title}」（${kindLabel}）—— ${clock} 已经过去 ${formatDurationLabel(nowMs - atMs)}${noteSuffix}`);
         }
     }
 
@@ -333,8 +333,6 @@ export function sweepScheduleNotes(now = new Date()): ScheduleNoteSweep {
         all[i] = { ...note, done: true, firedAt, updatedAt: firedAt };
         changed = true;
         if (note.kind === "reminder") {
-            // 本地已接手触发：撤销服务端兜底预约，避免两边各发一条
-            cancelReminderBailout(note.id);
             result.reminders.push(all[i]);
         } else {
             result.instantNotices.push(all[i]);
@@ -345,18 +343,23 @@ export function sweepScheduleNotes(now = new Date()): ScheduleNoteSweep {
     return result;
 }
 
+function formatScheduleNoteRemark(note: ScheduleNote): string {
+    const trimmed = note.note?.trim();
+    return trimmed ? `（备注：${trimmed}）` : "";
+}
+
 /** 瞬间/未来事件到点后写进聊天记录的那条一次性提示。 */
 export function buildInstantNoticeText(note: ScheduleNote, now = new Date(), userName?: string): string {
     const forWhom = userName?.trim() || "对方";
     const atLabel = formatClockLabel(note.at, now);
-    return `[日程便签·关于${forWhom}] ${forWhom}「${note.title}」—— ${atLabel} 已经到了（你之前替${forWhom}记下过这件事，现在它已经发生/开始了，不要再当成还没到）`;
+    return `[日程便签·关于${forWhom}] ${forWhom}「${note.title}」—— ${atLabel} 已经到了${formatScheduleNoteRemark(note)}（你之前替${forWhom}记下过这件事，现在它已经发生/开始了，不要再当成还没到）`;
 }
 
 /** 状态事件结束后的那条提示。 */
 export function buildStateEndNoticeText(note: ScheduleNote, now = new Date(), userName?: string): string {
     const forWhom = userName?.trim() || "对方";
     const start = formatClockLabel(note.at, now);
-    return `[日程便签·关于${forWhom}] ${forWhom}「${note.title}」—— 已经结束（从 ${start} 开始，持续了 ${formatDurationLabel(now.getTime() - new Date(note.at).getTime())}）`;
+    return `[日程便签·关于${forWhom}] ${forWhom}「${note.title}」—— 已经结束${formatScheduleNoteRemark(note)}（从 ${start} 开始，持续了 ${formatDurationLabel(now.getTime() - new Date(note.at).getTime())}）`;
 }
 
 /** 提醒事件触发时喂给模型的上下文块。 */
@@ -364,5 +367,5 @@ export function buildReminderContext(note: ScheduleNote, now = new Date(), userN
     const forWhom = userName?.trim() || "对方";
     const atLabel = formatClockLabel(note.at, now);
     const late = formatDurationLabel(now.getTime() - new Date(note.at).getTime());
-    return `⏰ 日程提醒：${forWhom}「${note.title}」（这是你替${forWhom}记下的事，不是你自己的安排；你在 ${atLabel} 记下它，现在到点了，已过 ${late}）`;
+    return `⏰ 日程提醒：${forWhom}「${note.title}」${formatScheduleNoteRemark(note)}（这是你替${forWhom}记下的事，不是你自己的安排；你在 ${atLabel} 记下它，现在到点了，已过 ${late}）`;
 }
