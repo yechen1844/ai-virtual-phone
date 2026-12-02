@@ -1716,7 +1716,10 @@ class KeepAliveService : Service() {
                         put(JSONObject().put("type", "text").put("text", text))
                         put(JSONObject().apply {
                             put("type", "image_url")
-                            put("image_url", JSONObject().put("url", imageDataUrl))
+                            put("image_url", JSONObject().apply {
+                                put("url", imageDataUrl)
+                                put("detail", "low")
+                            })
                         })
                     }
                     msgs.put(JSONObject().apply {

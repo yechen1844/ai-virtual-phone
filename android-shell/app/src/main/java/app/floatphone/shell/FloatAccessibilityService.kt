@@ -278,8 +278,8 @@ class FloatAccessibilityService : AccessibilityService() {
                         val soft = hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
                         hwBitmap.recycle()
 
-                        // 缩放至最大边 1080px，控制体积和视觉大模型 Token 消耗
-                        val maxSide = 1080
+                        // 缩放至最大边 512px（与网页端 LLM_IMAGE_MAX_SIDE 对齐），控制体积和视觉大模型 Token 消耗
+                        val maxSide = 512
                         val w = soft.width
                         val h = soft.height
                         val scaled = if (w > maxSide || h > maxSide) {
