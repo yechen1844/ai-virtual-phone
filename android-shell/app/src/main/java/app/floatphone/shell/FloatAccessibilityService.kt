@@ -278,8 +278,8 @@ class FloatAccessibilityService : AccessibilityService() {
                         val soft = hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
                         hwBitmap.recycle()
 
-                        // 缩放至最大边 512px（与网页端 LLM_IMAGE_MAX_SIDE 对齐），控制体积和视觉大模型 Token 消耗
-                        val maxSide = 512
+                        // 缩放至最大边 768px（512 与 1080 折中，约 346x768）+ JPEG 78 质量，兼顾文字辨识度与 Token 消耗
+                        val maxSide = 768
                         val w = soft.width
                         val h = soft.height
                         val scaled = if (w > maxSide || h > maxSide) {
@@ -294,7 +294,7 @@ class FloatAccessibilityService : AccessibilityService() {
                         }
 
                         val baos = ByteArrayOutputStream()
-                        scaled.compress(Bitmap.CompressFormat.JPEG, 72, baos)
+                        scaled.compress(Bitmap.CompressFormat.JPEG, 78, baos)
                         scaled.recycle()
                         val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
                         onResult(true, "data:image/jpeg;base64,$b64")

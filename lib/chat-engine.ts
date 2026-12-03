@@ -119,6 +119,18 @@ export class ChatEngineError extends Error {
 
 const LLM_IMAGE_MAX_SIDE = 512;
 const LLM_IMAGE_JPEG_QUALITY = 0.72;
+const SCREENSHOT_IMAGE_MAX_SIDE = 768;
+const SCREENSHOT_IMAGE_JPEG_QUALITY = 0.78;
+
+type ImageCompressOptions = {
+    maxSide?: number;
+    quality?: number;
+};
+
+function isPhoneScreenshotAttachment(att: { title?: string }): boolean {
+    const t = att.title || "";
+    return t === "real_phone_screenshot.jpg" || t.endsWith("_peek.jpg") || t === "桌宠屏幕截图";
+}
 
 function blobToDataUrl(blob: Blob): Promise<string> {
     return new Promise((resolve, reject) => {
@@ -151,11 +163,11 @@ function canvasToBlob(canvas: HTMLCanvasElement, mimeType: string, quality?: num
     });
 }
 
-export async function readCompressedImageDataUrl(blob: Blob): Promise<string> {
-    return (await rasterizeImageBlobToJpegDataUrl(blob)) ?? blobToDataUrl(blob);
+export async function readCompressedImageDataUrl(blob: Blob, options?: ImageCompressOptions): Promise<string> {
+    return (await rasterizeImageBlobToJpegDataUrl(blob, options)) ?? blobToDataUrl(blob);
 }
 
-async function rasterizeImageBlobToJpegDataUrl(blob: Blob): Promise<string | null> {
+async function rasterizeImageBlobToJpegDataUrl(blob: Blob, options?: ImageCompressOptions): Promise<string | null> {
     if (typeof document === "undefined" || typeof Image === "undefined") {
         return null;
     }
@@ -166,7 +178,9 @@ async function rasterizeImageBlobToJpegDataUrl(blob: Blob): Promise<string | nul
         const sourceHeight = image.naturalHeight || image.height;
         if (!sourceWidth || !sourceHeight) return null;
 
-        const scale = Math.min(1, LLM_IMAGE_MAX_SIDE / Math.max(sourceWidth, sourceHeight));
+        const maxSide = options?.maxSide ?? LLM_IMAGE_MAX_SIDE;
+        const quality = options?.quality ?? LLM_IMAGE_JPEG_QUALITY;
+        const scale = Math.min(1, maxSide / Math.max(sourceWidth, sourceHeight));
         const width = Math.max(1, Math.round(sourceWidth * scale));
         const height = Math.max(1, Math.round(sourceHeight * scale));
         const canvas = document.createElement("canvas");
@@ -179,7 +193,7 @@ async function rasterizeImageBlobToJpegDataUrl(blob: Blob): Promise<string | nul
         context.fillRect(0, 0, width, height);
         context.drawImage(image, 0, 0, width, height);
 
-        const compressed = await canvasToBlob(canvas, "image/jpeg", LLM_IMAGE_JPEG_QUALITY);
+        const compressed = await canvasToBlob(canvas, "image/jpeg", quality);
         return compressed ? blobToDataUrl(compressed) : null;
     } catch {
         return null;
@@ -195,14 +209,14 @@ function isGifMimeType(mimeType: string | undefined): boolean {
     return (mimeType || "").toLowerCase().includes("image/gif");
 }
 
-export async function resolveCompressedImageDataUrl(imageRef: string): Promise<string | null> {
+export async function resolveCompressedImageDataUrl(imageRef: string, options?: ImageCompressOptions): Promise<string | null> {
     if (isMediaStoreRef(imageRef)) {
         const result = await loadMediaBlob(imageRef);
-        return result ? readCompressedImageDataUrl(result.blob) : null;
+        return result ? readCompressedImageDataUrl(result.blob, options) : null;
     }
     if (imageRef.startsWith("data:image/")) {
         const blob = dataUrlToImageBlob(imageRef);
-        return blob ? readCompressedImageDataUrl(blob) : imageRef;
+        return blob ? readCompressedImageDataUrl(blob, options) : imageRef;
     }
     return imageRef;
 }
@@ -217,6 +231,7 @@ async function resolveVisionBlobResult(
     keyHint: string,
     visionMode?: StickerVisionMode,
     mimeHint?: string,
+    compressOptions?: ImageCompressOptions,
 ): Promise<VisionImageResolveResult> {
     if (visionMode) {
         const built = await buildStickerVisionFromBlob(blob, visionMode, { keyHint });
@@ -233,23 +248,26 @@ async function resolveVisionBlobResult(
             ? { url: sb.dataUrl, storyboardFrames: sb.isStoryboard ? sb.sampledCount : undefined }
             : { drop: true };
     }
-    return { url: await readCompressedImageDataUrl(blob) };
+    return { url: await readCompressedImageDataUrl(blob, compressOptions) };
 }
 
 async function resolveVisionImageRefForApi(
     imageRef: string,
-    options?: { skipRemoteFetch?: boolean; visionMode?: StickerVisionMode },
+    options?: { skipRemoteFetch?: boolean; visionMode?: StickerVisionMode; maxSide?: number; quality?: number },
 ): Promise<VisionImageResolveResult> {
+    const compressOptions = options?.maxSide || options?.quality
+        ? { maxSide: options.maxSide, quality: options.quality }
+        : undefined;
     if (isMediaStoreRef(imageRef)) {
         const result = await loadMediaBlob(imageRef);
         if (!result) return { keep: true };
-        return resolveVisionBlobResult(result.blob, imageRef, options?.visionMode, result.mimeType);
+        return resolveVisionBlobResult(result.blob, imageRef, options?.visionMode, result.mimeType, compressOptions);
     }
 
     if (imageRef.startsWith("data:image/")) {
         const blob = dataUrlToImageBlob(imageRef);
         if (!blob) return { keep: true };
-        return resolveVisionBlobResult(blob, imageRef, options?.visionMode, getImageRefMimeType(imageRef));
+        return resolveVisionBlobResult(blob, imageRef, options?.visionMode, getImageRefMimeType(imageRef), compressOptions);
     }
 
     // 表情包：按用户指定的视觉模式优先秒读本地 Base64 缓存；未缓存时允许按需经代理下载转 Base64 缓存再发送
@@ -323,7 +341,11 @@ export async function prepareVisionPromptImageMessage(
     }
 
     if (!isVisionPromptImageMessage(msg) || !msg.mediaUrl) return;
-    const result = await resolveVisionImageRefForApi(msg.mediaUrl, { skipRemoteFetch: options?.skipRemoteFetch });
+    const isScreenShot = Boolean(msg.mediaData?.petScreenCapture);
+    const result = await resolveVisionImageRefForApi(msg.mediaUrl, {
+        skipRemoteFetch: options?.skipRemoteFetch,
+        ...(isScreenShot ? { maxSide: SCREENSHOT_IMAGE_MAX_SIDE, quality: SCREENSHOT_IMAGE_JPEG_QUALITY } : {}),
+    });
     if ("url" in result) {
         msg.mediaUrl = result.url;
     } else if ("drop" in result) {
@@ -2042,7 +2064,10 @@ export async function buildChatPromptMessages(
                 createdAt: new Date().toISOString(),
                 mediaType: "image",
                 mediaUrl: imageUrl,
-                mediaData: { label: attachedLabel },
+                mediaData: {
+                    label: attachedLabel,
+                    ...(attachedLabel.includes("截图") ? { petScreenCapture: true } : {}),
+                },
             })),
         ]
         : history;
@@ -2664,15 +2689,21 @@ async function generateNativeChatCompletion(
                 throwIfAborted(options?.signal);
                 if (config.enableImageRecognition && att.type === "image" && att.url) {
                     const ref = att.url;
+                    const isScreenShot = isPhoneScreenshotAttachment(att);
                     try {
-                        const dataUrl = await resolveCompressedImageDataUrl(ref);
+                        const dataUrl = await resolveCompressedImageDataUrl(
+                            ref,
+                            isScreenShot
+                                ? { maxSide: SCREENSHOT_IMAGE_MAX_SIDE, quality: SCREENSHOT_IMAGE_JPEG_QUALITY }
+                                : undefined,
+                        );
                         if (dataUrl) {
                             if (dataUrl.startsWith("data:image/")) {
                                 requestMessages.push({
                                     role: "user",
                                     content: [
                                         { type: "text", text: "系统记录：这是你刚才生成的图片。" },
-                                        { type: "image_url", image_url: { url: dataUrl, detail: "low" } },
+                                        { type: "image_url", image_url: { url: dataUrl, detail: isScreenShot ? "auto" : "low" } },
                                     ],
                                 });
                             }
@@ -2906,15 +2937,21 @@ export async function generateChatCompletion(
                         for (const att of r.mediaAttachments || []) {
                             throwIfAborted(options?.signal);
                             if (att.type !== "image" || !att.url) continue;
+                            const isScreenShot = isPhoneScreenshotAttachment(att);
                             try {
-                                const dataUrl = await resolveCompressedImageDataUrl(att.url);
+                                const dataUrl = await resolveCompressedImageDataUrl(
+                                    att.url,
+                                    isScreenShot
+                                        ? { maxSide: SCREENSHOT_IMAGE_MAX_SIDE, quality: SCREENSHOT_IMAGE_JPEG_QUALITY }
+                                        : undefined,
+                                );
                                 if (!dataUrl) continue;
                                 if (dataUrl.startsWith("data:image/")) {
                                     insertions.push({
                                         role: "user",
                                         content: [
                                             { type: "text", text: "系统记录：这是你刚才生成的图片。" },
-                                            { type: "image_url", image_url: { url: dataUrl, detail: "low" } },
+                                            { type: "image_url", image_url: { url: dataUrl, detail: isScreenShot ? "auto" : "low" } },
                                         ],
                                     });
                                 }

@@ -1852,7 +1852,7 @@ class KeepAliveService : Service() {
                             put("type", "image_url")
                             put("image_url", JSONObject().apply {
                                 put("url", imageDataUrl)
-                                put("detail", "low")
+                                put("detail", "auto")
                             })
                         })
                     }

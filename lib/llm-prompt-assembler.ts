@@ -163,6 +163,7 @@ type PromptBlock = {
     fromHistory?: boolean;
     imageUrl?: string;      // vision: image URL/data URL attached to this prompt block
     extraImageUrls?: string[]; // vision: 附加图片（小红书分享多图注入，发送后三轮内）
+    visionDetail?: "low" | "high" | "auto";
     reasoning?: string;
     openRouterReasoningDetails?: unknown[];
     toolCalls?: LLMToolCallPayload[];
@@ -756,6 +757,7 @@ function pushChronologicalShortTermBlocks(params: {
             fromHistory: true,
             imageUrl,
             extraImageUrls,
+            visionDetail: msg.mediaData?.petScreenCapture ? "auto" : undefined,
         });
 
         if (msg.isRetracted) {
@@ -1278,6 +1280,7 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
                 fromHistory: true,
                 imageUrl,
                 extraImageUrls,
+                visionDetail: msg.mediaData?.petScreenCapture ? "auto" : undefined,
             });
 
             // Retracted: keep the original message above, then append a system notice
@@ -1338,7 +1341,7 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
                 : "";
             const labeledText = `${indexLabel}${processedText}`.trim();
             if (labeledText) parts.push({ type: "text", text: labeledText });
-            parts.push({ type: "image_url", image_url: { url: b.imageUrl, detail: "low" } });
+            parts.push({ type: "image_url", image_url: { url: b.imageUrl, detail: b.visionDetail ?? "low" } });
             for (const extraUrl of b.extraImageUrls ?? []) {
                 parts.push({ type: "image_url", image_url: { url: extraUrl, detail: "low" } });
             }
@@ -2091,6 +2094,7 @@ function pushGroupChronologicalShortTermBlocks(params: {
             fromHistory: true,
             imageUrl,
             extraImageUrls,
+            visionDetail: msg.mediaData?.petScreenCapture ? "auto" : undefined,
         });
     });
 
@@ -2589,6 +2593,7 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
                 fromHistory: true,
                 imageUrl,
                 extraImageUrls,
+                visionDetail: msg.mediaData?.petScreenCapture ? "auto" : undefined,
             });
         });
     }
@@ -2619,7 +2624,7 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
             // Vision message: build multi-part content with image (never merged)
             const parts: LLMContentPart[] = [];
             if (processedText) parts.push({ type: "text", text: processedText });
-            parts.push({ type: "image_url", image_url: { url: b.imageUrl, detail: "low" } });
+            parts.push({ type: "image_url", image_url: { url: b.imageUrl, detail: b.visionDetail ?? "low" } });
             for (const extraUrl of b.extraImageUrls ?? []) {
                 parts.push({ type: "image_url", image_url: { url: extraUrl, detail: "low" } });
             }
