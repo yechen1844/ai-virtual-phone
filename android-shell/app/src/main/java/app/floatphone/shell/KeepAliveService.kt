@@ -729,6 +729,8 @@ class KeepAliveService : Service() {
                     extraUserHint = extraHint,
                     imageDataUrl = imageDataUrl,
                     sessionId = sessionId,
+                    characterId = characterId,
+                    charName = charName,
                     prefetchedPendingTurns = priorPendingTurns,
                 )
                 val finalText = if (ok && replyOrErr.isNotBlank()) replyOrErr else fallbackTip
@@ -827,7 +829,13 @@ class KeepAliveService : Service() {
                 networkExecutor.execute {
                     try {
                         val realHint = buildLivePhoneHint()
-                        val (ok, replyOrErr) = executeProviderRequestSpec(spec, realHint, sessionId = sessionId)
+                        val (ok, replyOrErr) = executeProviderRequestSpec(
+                            spec = spec,
+                            extraUserHint = realHint,
+                            sessionId = sessionId,
+                            characterId = characterId,
+                            charName = charName,
+                        )
                         if (ok && replyOrErr.isNotBlank()) {
                             completedBgTaskIds.add(id)
                             cancelCloudBailoutForNativeTask(kind, id, ruleId, sessionId)
@@ -907,7 +915,13 @@ class KeepAliveService : Service() {
                     append("\n</pet_proactive>")
                     if (realHint.isNotBlank()) append("\n\n").append(realHint)
                 }
-                val (ok, replyOrErr) = executeProviderRequestSpec(spec, proHint, sessionId = sessionId)
+                val (ok, replyOrErr) = executeProviderRequestSpec(
+                    spec = spec,
+                    extraUserHint = proHint,
+                    sessionId = sessionId,
+                    characterId = characterId,
+                    charName = charName,
+                )
                 if (ok && replyOrErr.isNotBlank()) {
                     completedBgTaskIds.add(proId)
                     val nowTs = System.currentTimeMillis()
@@ -1041,12 +1055,14 @@ class KeepAliveService : Service() {
         }
     }
 
-    /** 直接执行前端 buildProviderRequest 预编译好的真实协议请求（兼容 OpenAI / 反代 / 原生 Gemini / Anthropic） */
+    /** 直接执行前端 buildProviderRequest 预编译好的真实协议请求（兼容 OpenAI / 反代 / 原生 Gemini / Anthropic 与多轮工具循环） */
     private fun executeProviderRequestSpec(
         spec: JSONObject,
         extraUserHint: String,
         imageDataUrl: String = "",
         sessionId: String = "",
+        characterId: String = "",
+        charName: String = "Char",
         prefetchedPendingTurns: JSONArray? = null,
     ): Pair<Boolean, String> {
         val url = spec.optString("url").trim()
@@ -1128,20 +1144,18 @@ class KeepAliveService : Service() {
             }
         }
 
-        val res = executeProviderRound(
+        return executePetChatWithToolLoop(
             baseUrl = url,
             providerKind = providerKind,
             headersObj = headersObj,
             bodyObj = bodyObj,
-            useStream = spec.optBoolean("streamEnabled", false),
+            streamEnabled = spec.optBoolean("streamEnabled", false),
+            toolNameMap = spec.optJSONObject("toolNameMap"),
+            sessionId = sessionId,
+            characterId = characterId,
+            charName = charName,
+            prefs = prefs,
         )
-        return if (!res.ok) {
-            Pair(false, res.error.ifBlank { "network_error" })
-        } else if (res.text.isBlank()) {
-            Pair(false, "empty_model_reply")
-        } else {
-            Pair(true, res.text)
-        }
     }
 
     private data class NativeToolCallItem(
@@ -1157,6 +1171,9 @@ class KeepAliveService : Service() {
         val reasoning: String = "",
         val toolCalls: List<NativeToolCallItem> = emptyList(),
         val error: String = "",
+        val finishReason: String = "",
+        val blockReason: String = "",
+        val rawSnippet: String = "",
     )
 
     private data class NativeToolExecOutcome(
@@ -1179,13 +1196,16 @@ class KeepAliveService : Service() {
         prefs: NativeReplyPrefs = NativeReplyPrefs(),
     ): Pair<Boolean, String> {
         val maxRounds = 5
+        var lastToolSummary = ""
         for (round in 0 until maxRounds) {
             val res = executeProviderRound(baseUrl, providerKind, headersObj, bodyObj, streamEnabled)
             if (!res.ok) return Pair(false, res.error.ifBlank { "network_error" })
 
             if (res.toolCalls.isNotEmpty()) {
+                val displayNames = mutableListOf<String>()
                 val outcomes = res.toolCalls.map { call ->
                     val displayName = toolNameMap?.optString(call.name)?.takeIf { it.isNotBlank() } ?: call.name
+                    displayNames.add(displayName)
                     val argsObj = runCatching { JSONObject(call.argsJson) }.getOrElse { JSONObject() }
                     val outcome = executeNativeCompanionTool(displayName, argsObj, charName)
                     if (sessionId.isNotBlank() && outcome.noticeText.isNotBlank()) {
@@ -1201,6 +1221,7 @@ class KeepAliveService : Service() {
                     }
                     call to outcome
                 }
+                lastToolSummary = displayNames.joinToString(",")
                 appendNativeToolRoundToBody(bodyObj, providerKind, res, outcomes, prefs)
                 continue
             }
@@ -1210,7 +1231,9 @@ class KeepAliveService : Service() {
             if (textActions.isNotEmpty()) {
                 val resultsXml = StringBuilder()
                 val attachedImages = mutableListOf<String>()
+                val actionNames = mutableListOf<String>()
                 for ((actionName, argsObj) in textActions) {
+                    actionNames.add(actionName)
                     val outcome = executeNativeCompanionTool(actionName, argsObj, charName)
                     if (sessionId.isNotBlank() && outcome.noticeText.isNotBlank()) {
                         FloatCompanionStore.appendDeliveredWake(
@@ -1238,6 +1261,7 @@ class KeepAliveService : Service() {
                 if (visibleText.isNotBlank()) {
                     return Pair(true, strippedText)
                 }
+                lastToolSummary = actionNames.joinToString(",")
                 val cleanedIntermediate = PetReplyParser.cleanNativeTurnForPrompt(
                     res.text,
                     prefs.thinkingTag,
@@ -1252,9 +1276,17 @@ class KeepAliveService : Service() {
                 continue
             }
 
-            return if (res.text.isBlank()) Pair(false, "empty_model_reply") else Pair(true, res.text)
+            return if (res.text.isBlank()) {
+                Pair(false, buildEmptyReplyDiagnostic(res))
+            } else {
+                Pair(true, res.text)
+            }
         }
-        return Pair(false, "tool_loop_limit_exceeded")
+        return if (lastToolSummary.isNotBlank()) {
+            Pair(false, "tool_loop_limit_exceeded($lastToolSummary)")
+        } else {
+            Pair(false, "tool_loop_limit_exceeded")
+        }
     }
 
     private fun extractTextActionCalls(text: String): List<Pair<String, JSONObject>> {
@@ -1535,49 +1567,118 @@ class KeepAliveService : Service() {
         }
     }
 
+    private fun optNonNullString(obj: JSONObject?, key: String): String {
+        if (obj == null || obj.isNull(key)) return ""
+        val value = obj.opt(key) ?: return ""
+        return if (value == JSONObject.NULL) "" else value.toString()
+    }
+
+    private fun extractTextFromUnknownContent(value: Any?): String {
+        if (value == null || value == JSONObject.NULL) return ""
+        if (value is String) return value
+        if (value is JSONArray) {
+            val sb = StringBuilder()
+            for (i in 0 until value.length()) {
+                val item = value.opt(i) ?: continue
+                if (item is String) {
+                    sb.append(item)
+                } else if (item is JSONObject) {
+                    val blockType = optNonNullString(item, "type").lowercase()
+                    if (blockType == "thinking" || blockType == "reasoning") continue
+                    val t = optNonNullString(item, "text").ifEmpty { optNonNullString(item, "content") }
+                    if (t.isNotEmpty()) sb.append(t)
+                }
+            }
+            return sb.toString()
+        }
+        return ""
+    }
+
+    private fun extractOpenAiCompatibleText(json: JSONObject): String {
+        val choice0 = json.optJSONArray("choices")?.optJSONObject(0)
+        val msg = choice0?.optJSONObject("message")
+        val msgText = extractTextFromUnknownContent(msg?.opt("content")).trim()
+        if (msgText.isNotEmpty()) return msgText
+        val legacyText = optNonNullString(choice0, "text").trim()
+        if (legacyText.isNotEmpty()) return legacyText
+        val outputText = optNonNullString(json.optJSONObject("output"), "text").trim()
+        if (outputText.isNotEmpty()) return outputText
+        return optNonNullString(json, "response").trim()
+    }
+
+    private fun sanitizeSnippet(raw: String, maxLen: Int = 160): String =
+        raw.replace(Regex("\\s+"), " ").trim().take(maxLen)
+
+    private fun buildEmptyReplyDiagnostic(res: ParsedProviderRound): String {
+        val parts = mutableListOf<String>()
+        if (res.blockReason.isNotBlank()) parts.add("blockReason=${res.blockReason}")
+        if (res.finishReason.isNotBlank()) parts.add("finishReason=${res.finishReason}")
+        if (res.reasoning.isNotBlank()) parts.add("仅输出思维链(${res.reasoning.length}字)未输出正文")
+        if (res.toolCalls.isNotEmpty()) {
+            parts.add("仅返回未消费工具调用(${res.toolCalls.joinToString(",") { it.name }})")
+        }
+        if (parts.isEmpty() && res.rawSnippet.isNotBlank()) {
+            parts.add("raw=${res.rawSnippet}")
+        }
+        return if (parts.isEmpty()) {
+            "empty_model_reply"
+        } else {
+            "empty_model_reply(${parts.joinToString(", ")})"
+        }
+    }
+
     private fun parseSseStreamRound(providerKind: String, reader: BufferedReader): ParsedProviderRound {
         val textSb = StringBuilder()
         val reasoningSb = StringBuilder()
         val toolDrafts = linkedMapOf<Int, MutableMap<String, String>>()
         val directToolCalls = mutableListOf<NativeToolCallItem>()
         val dataSb = StringBuilder()
+        var finishReason = ""
+        var blockReason = ""
+        var lastPayload = ""
 
         fun flushEvent() {
             val payload = dataSb.toString().trim()
             dataSb.setLength(0)
             if (payload.isEmpty() || payload == "[DONE]") return
+            lastPayload = payload
             val json = runCatching { JSONObject(payload) }.getOrNull() ?: return
             when (providerKind) {
                 "gemini" -> {
-                    val parts = json.optJSONArray("candidates")?.optJSONObject(0)?.optJSONObject("content")?.optJSONArray("parts") ?: return
+                    optNonNullString(json.optJSONObject("promptFeedback"), "blockReason")
+                        .takeIf { it.isNotEmpty() }
+                        ?.let { blockReason = it }
+                    val cand0 = json.optJSONArray("candidates")?.optJSONObject(0) ?: return
+                    optNonNullString(cand0, "finishReason").takeIf { it.isNotEmpty() }?.let { finishReason = it }
+                    val parts = cand0.optJSONObject("content")?.optJSONArray("parts") ?: return
                     for (i in 0 until parts.length()) {
                         val p = parts.optJSONObject(i) ?: continue
                         val fc = p.optJSONObject("functionCall")
                         if (fc != null) {
-                            val name = fc.optString("name").trim()
+                            val name = optNonNullString(fc, "name").trim()
                             if (name.isNotEmpty()) {
                                 val argsJson = fc.optJSONObject("args")?.toString() ?: "{}"
-                                val sig = p.optString("thoughtSignature", "")
+                                val sig = optNonNullString(p, "thoughtSignature")
                                 directToolCalls.add(NativeToolCallItem("gem_${System.currentTimeMillis()}_${directToolCalls.size}", name, argsJson, sig))
                             }
                             continue
                         }
-                        val t = p.optString("text")
+                        val t = optNonNullString(p, "text")
                         if (t.isNotEmpty()) {
                             if (p.optBoolean("thought", false)) reasoningSb.append(t) else textSb.append(t)
                         }
                     }
                 }
                 "anthropic" -> {
-                    val evType = json.optString("type")
+                    val evType = optNonNullString(json, "type")
                     when (evType) {
                         "content_block_start" -> {
                             val idx = json.optInt("index", 0)
                             val block = json.optJSONObject("content_block") ?: return
-                            if (block.optString("type") == "tool_use") {
+                            if (optNonNullString(block, "type") == "tool_use") {
                                 val map = toolDrafts.getOrPut(idx) { mutableMapOf() }
-                                map["id"] = block.optString("id")
-                                map["name"] = block.optString("name")
+                                map["id"] = optNonNullString(block, "id")
+                                map["name"] = optNonNullString(block, "name")
                                 val initialInput = block.optJSONObject("input")
                                 if (initialInput != null && initialInput.length() > 0) {
                                     map["args"] = initialInput.toString()
@@ -1587,36 +1688,50 @@ class KeepAliveService : Service() {
                         "content_block_delta" -> {
                             val idx = json.optInt("index", 0)
                             val delta = json.optJSONObject("delta") ?: return
-                            when (delta.optString("type")) {
-                                "text_delta" -> textSb.append(delta.optString("text"))
-                                "thinking_delta" -> reasoningSb.append(delta.optString("thinking"))
+                            when (optNonNullString(delta, "type")) {
+                                "text_delta" -> textSb.append(optNonNullString(delta, "text"))
+                                "thinking_delta" -> reasoningSb.append(optNonNullString(delta, "thinking"))
                                 "input_json_delta" -> {
                                     val map = toolDrafts.getOrPut(idx) { mutableMapOf() }
-                                    map["args"] = (map["args"] ?: "") + delta.optString("partial_json")
+                                    map["args"] = (map["args"] ?: "") + optNonNullString(delta, "partial_json")
                                 }
                             }
+                        }
+                        "message_delta" -> {
+                            val delta = json.optJSONObject("delta") ?: return
+                            optNonNullString(delta, "stop_reason").takeIf { it.isNotEmpty() }?.let { finishReason = it }
                         }
                     }
                 }
                 else -> {
-                    val delta = json.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta") ?: return
-                    val rc = delta.optString("reasoning_content").ifEmpty { delta.optString("reasoning") }
-                    if (rc.isNotEmpty()) reasoningSb.append(rc)
-                    val c = delta.optString("content")
-                    if (c.isNotEmpty()) textSb.append(c)
-                    val tcArr = delta.optJSONArray("tool_calls") ?: return
-                    for (i in 0 until tcArr.length()) {
-                        val tc = tcArr.optJSONObject(i) ?: continue
-                        val idx = tc.optInt("index", i)
-                        val map = toolDrafts.getOrPut(idx) { mutableMapOf() }
-                        tc.optString("id").takeIf { it.isNotEmpty() }?.let { map["id"] = it }
-                        val fn = tc.optJSONObject("function")
-                        if (fn != null) {
-                            fn.optString("name").takeIf { it.isNotEmpty() }?.let { map["name"] = it }
-                            fn.optString("arguments").takeIf { it.isNotEmpty() }?.let {
-                                map["args"] = (map["args"] ?: "") + it
+                    val choice0 = json.optJSONArray("choices")?.optJSONObject(0) ?: return
+                    optNonNullString(choice0, "finish_reason").takeIf { it.isNotEmpty() }?.let { finishReason = it }
+                    val delta = choice0.optJSONObject("delta")
+                    if (delta != null) {
+                        val rc = optNonNullString(delta, "reasoning_content")
+                            .ifEmpty { optNonNullString(delta, "reasoning") }
+                            .ifEmpty { optNonNullString(delta, "thinking") }
+                        if (rc.isNotEmpty()) reasoningSb.append(rc)
+                        val c = extractTextFromUnknownContent(delta.opt("content"))
+                            .ifEmpty { optNonNullString(choice0, "text") }
+                        if (c.isNotEmpty()) textSb.append(c)
+                        val tcArr = delta.optJSONArray("tool_calls") ?: return
+                        for (i in 0 until tcArr.length()) {
+                            val tc = tcArr.optJSONObject(i) ?: continue
+                            val idx = tc.optInt("index", i)
+                            val map = toolDrafts.getOrPut(idx) { mutableMapOf() }
+                            optNonNullString(tc, "id").takeIf { it.isNotEmpty() }?.let { map["id"] = it }
+                            val fn = tc.optJSONObject("function")
+                            if (fn != null) {
+                                optNonNullString(fn, "name").takeIf { it.isNotEmpty() }?.let { map["name"] = it }
+                                optNonNullString(fn, "arguments").takeIf { it.isNotEmpty() }?.let {
+                                    map["args"] = (map["args"] ?: "") + it
+                                }
                             }
                         }
+                    } else {
+                        val legacyText = optNonNullString(choice0, "text")
+                        if (legacyText.isNotEmpty()) textSb.append(legacyText)
                     }
                 }
             }
@@ -1649,16 +1764,29 @@ class KeepAliveService : Service() {
             text = textSb.toString().trim(),
             reasoning = reasoningSb.toString().trim(),
             toolCalls = allCalls,
+            finishReason = finishReason,
+            blockReason = blockReason,
+            rawSnippet = sanitizeSnippet(lastPayload),
         )
     }
 
     private fun parseProviderResponseJson(providerKind: String, respStr: String): ParsedProviderRound {
+        val rawSnippet = sanitizeSnippet(respStr)
         val json = runCatching { JSONObject(respStr) }.getOrNull()
-            ?: return ParsedProviderRound(ok = false, error = "invalid_json_response")
+            ?: return ParsedProviderRound(ok = false, error = "invalid_json_response: $rawSnippet")
         return when (providerKind) {
             "gemini" -> {
-                val parts = json.optJSONArray("candidates")?.optJSONObject(0)?.optJSONObject("content")?.optJSONArray("parts")
-                    ?: return ParsedProviderRound(ok = true, text = "")
+                val cand0 = json.optJSONArray("candidates")?.optJSONObject(0)
+                val finishReason = optNonNullString(cand0, "finishReason")
+                val blockReason = optNonNullString(json.optJSONObject("promptFeedback"), "blockReason")
+                val parts = cand0?.optJSONObject("content")?.optJSONArray("parts")
+                    ?: return ParsedProviderRound(
+                        ok = true,
+                        text = "",
+                        finishReason = finishReason,
+                        blockReason = blockReason,
+                        rawSnippet = rawSnippet,
+                    )
                 val sb = StringBuilder()
                 val reasoningSb = StringBuilder()
                 val calls = mutableListOf<NativeToolCallItem>()
@@ -1666,42 +1794,57 @@ class KeepAliveService : Service() {
                     val p = parts.optJSONObject(i) ?: continue
                     val fc = p.optJSONObject("functionCall")
                     if (fc != null) {
-                        val name = fc.optString("name").trim()
+                        val name = optNonNullString(fc, "name").trim()
                         if (name.isNotEmpty()) {
                             calls.add(
                                 NativeToolCallItem(
                                     id = "gem_${System.currentTimeMillis()}_${calls.size}",
                                     name = name,
                                     argsJson = fc.optJSONObject("args")?.toString() ?: "{}",
-                                    thoughtSignature = p.optString("thoughtSignature", ""),
+                                    thoughtSignature = optNonNullString(p, "thoughtSignature"),
                                 )
                             )
                         }
                         continue
                     }
-                    val t = p.optString("text")
+                    val t = optNonNullString(p, "text")
                     if (t.isNotEmpty()) {
                         if (p.optBoolean("thought", false)) reasoningSb.append(t) else sb.append(t)
                     }
                 }
-                ParsedProviderRound(ok = true, text = sb.toString().trim(), reasoning = reasoningSb.toString().trim(), toolCalls = calls)
+                ParsedProviderRound(
+                    ok = true,
+                    text = sb.toString().trim(),
+                    reasoning = reasoningSb.toString().trim(),
+                    toolCalls = calls,
+                    finishReason = finishReason,
+                    blockReason = blockReason,
+                    rawSnippet = rawSnippet,
+                )
             }
             "anthropic" -> {
-                val blocks = json.optJSONArray("content") ?: return ParsedProviderRound(ok = true, text = "")
+                val finishReason = optNonNullString(json, "stop_reason")
+                val blocks = json.optJSONArray("content")
+                    ?: return ParsedProviderRound(
+                        ok = true,
+                        text = "",
+                        finishReason = finishReason,
+                        rawSnippet = rawSnippet,
+                    )
                 val sb = StringBuilder()
                 val reasoningSb = StringBuilder()
                 val calls = mutableListOf<NativeToolCallItem>()
                 for (i in 0 until blocks.length()) {
                     val b = blocks.optJSONObject(i) ?: continue
-                    when (b.optString("type")) {
-                        "text" -> sb.append(b.optString("text"))
-                        "thinking" -> reasoningSb.append(b.optString("thinking"))
+                    when (optNonNullString(b, "type")) {
+                        "text" -> sb.append(optNonNullString(b, "text"))
+                        "thinking" -> reasoningSb.append(optNonNullString(b, "thinking"))
                         "tool_use" -> {
-                            val name = b.optString("name").trim()
+                            val name = optNonNullString(b, "name").trim()
                             if (name.isNotEmpty()) {
                                 calls.add(
                                     NativeToolCallItem(
-                                        id = b.optString("id").ifBlank { "anth_${calls.size}" },
+                                        id = optNonNullString(b, "id").ifBlank { "anth_${calls.size}" },
                                         name = name,
                                         argsJson = b.optJSONObject("input")?.toString() ?: "{}",
                                     )
@@ -1710,31 +1853,50 @@ class KeepAliveService : Service() {
                         }
                     }
                 }
-                ParsedProviderRound(ok = true, text = sb.toString().trim(), reasoning = reasoningSb.toString().trim(), toolCalls = calls)
+                ParsedProviderRound(
+                    ok = true,
+                    text = sb.toString().trim(),
+                    reasoning = reasoningSb.toString().trim(),
+                    toolCalls = calls,
+                    finishReason = finishReason,
+                    rawSnippet = rawSnippet,
+                )
             }
             else -> {
-                val msg = json.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")
-                val text = msg?.optString("content")?.trim().orEmpty()
-                val reasoning = msg?.optString("reasoning_content")?.ifEmpty { msg.optString("reasoning") }?.trim().orEmpty()
+                val choice0 = json.optJSONArray("choices")?.optJSONObject(0)
+                val msg = choice0?.optJSONObject("message")
+                val finishReason = optNonNullString(choice0, "finish_reason")
+                val text = extractOpenAiCompatibleText(json)
+                val reasoning = optNonNullString(msg, "reasoning_content")
+                    .ifEmpty { optNonNullString(msg, "reasoning") }
+                    .ifEmpty { optNonNullString(msg, "thinking") }
+                    .trim()
                 val calls = mutableListOf<NativeToolCallItem>()
                 val tcArr = msg?.optJSONArray("tool_calls")
                 if (tcArr != null) {
                     for (i in 0 until tcArr.length()) {
                         val tc = tcArr.optJSONObject(i) ?: continue
                         val fn = tc.optJSONObject("function") ?: continue
-                        val name = fn.optString("name").trim()
+                        val name = optNonNullString(fn, "name").trim()
                         if (name.isNotEmpty()) {
                             calls.add(
                                 NativeToolCallItem(
-                                    id = tc.optString("id").ifBlank { "oai_${System.currentTimeMillis()}_$i" },
+                                    id = optNonNullString(tc, "id").ifBlank { "oai_${System.currentTimeMillis()}_$i" },
                                     name = name,
-                                    argsJson = fn.optString("arguments", "{}").ifBlank { "{}" },
+                                    argsJson = optNonNullString(fn, "arguments").ifBlank { "{}" },
                                 )
                             )
                         }
                     }
                 }
-                ParsedProviderRound(ok = true, text = text, reasoning = reasoning, toolCalls = calls)
+                ParsedProviderRound(
+                    ok = true,
+                    text = text,
+                    reasoning = reasoning,
+                    toolCalls = calls,
+                    finishReason = finishReason,
+                    rawSnippet = rawSnippet,
+                )
             }
         }
     }
