@@ -58,12 +58,14 @@ import {
     appendCompanionLog,
     clearNativePendingTurnsBefore,
     consumeNativeDeliveredWakes,
+    hasNativePendingDeliveredWakes,
     isFloatCompanionNativeAvailable,
     loadPetConfig,
     takeRealPhoneScreenshot,
     toPetBubbleItem,
     type PetBubbleItem,
 } from "./float-companion";
+import { createAbortError, isAbortError } from "./abort-utils";
 import { bgSetInterval, bgSetTimeout } from "./bg-timer";
 import { dispatchChatMessageNotice } from "./chat-notification-events";
 import { settleShoppingPaymentRequest } from "./shopping-payment-request";
@@ -133,6 +135,22 @@ const backgroundReplyFiringSet = new Set<string>();
 // 聊天室挂载时查询它：中途进入也能立刻显示「正在输入」，补上事件错过的缝
 const backgroundGeneratingSessions = new Set<string>();
 const cancelledBackgroundSessions = new Set<string>();
+const backgroundAbortControllers = new Map<string, Set<AbortController>>();
+
+function registerBackgroundAbortController(sessionId: string, controller: AbortController): () => void {
+    let set = backgroundAbortControllers.get(sessionId);
+    if (!set) {
+        set = new Set();
+        backgroundAbortControllers.set(sessionId, set);
+    }
+    set.add(controller);
+    return () => {
+        const current = backgroundAbortControllers.get(sessionId);
+        if (!current) return;
+        current.delete(controller);
+        if (current.size === 0) backgroundAbortControllers.delete(sessionId);
+    };
+}
 
 /** 该会话是否正有后台回复在生成（聊天室中途挂载时用来恢复输入中状态）。 */
 export function isBackgroundReplyGenerating(sessionId: string): boolean {
@@ -140,9 +158,19 @@ export function isBackgroundReplyGenerating(sessionId: string): boolean {
 }
 
 export function cancelBackgroundGeneration(sessionId: string): void {
-    if (!backgroundGeneratingSessions.has(sessionId) && !firingSet.has(sessionId)) return;
+    const hasInFlight =
+        backgroundGeneratingSessions.has(sessionId)
+        || firingSet.has(sessionId)
+        || backgroundAbortControllers.has(sessionId);
+    if (!hasInFlight) return;
     cancelledBackgroundSessions.add(sessionId);
     if (firingSet.has(sessionId)) cancelledWhileFiring.add(sessionId);
+    const controllers = backgroundAbortControllers.get(sessionId);
+    if (controllers) {
+        for (const controller of controllers) {
+            try { controller.abort(); } catch { /* ignore */ }
+        }
+    }
     cancelFollowUpBailout(sessionId);
 }
 
@@ -286,12 +314,17 @@ export async function requestBackgroundChatReply(sessionId: string): Promise<{ o
         if (hasVisible) scheduleFollowUp(session.id, 0, stateValues);
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: session.id } }));
         return { ok: true };
-    } catch (error: any) {
+    } catch (error: unknown) {
+        if (isAbortError(error) || isBackgroundGenerationCancelled(sessionId)) {
+            window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId } }));
+            return { ok: false, skipped: "cancelled" };
+        }
         console.error("[BackgroundReply] Error:", error);
+        const message = error instanceof Error ? error.message : String(error);
         pushChatMessage({
             sessionId,
             role: "system",
-            content: `⚠️ 后台回复失败: ${error?.message || String(error)}`,
+            content: `⚠️ 后台回复失败: ${message}`,
         });
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId } }));
         return { ok: false };
@@ -350,28 +383,46 @@ async function generateBackgroundCompletionRounds(
     messages: Parameters<typeof generateChatCompletion>[1],
     options: Parameters<typeof generateChatCompletion>[2],
 ): Promise<BackgroundCompletionRound[]> {
+    if (isBackgroundGenerationCancelled(session.id) || cancelledWhileFiring.has(session.id)) {
+        throw createAbortError("Background generation cancelled");
+    }
+    const controller = new AbortController();
+    const unregister = registerBackgroundAbortController(session.id, controller);
+    if (options?.signal) {
+        if (options.signal.aborted) controller.abort();
+        else options.signal.addEventListener("abort", () => controller.abort(), { once: true });
+    }
     const rounds: BackgroundCompletionRound[] = [];
     // 每轮 LLM 调用的思维链：onReasoning 先于该轮 onTextPart 触发，挂到该轮文本上
     let pendingReasoning: string | undefined;
-    const result = await generateChatCompletion(session, messages, options, {
-        onReasoning: (t) => { pendingReasoning = t; },
-        onTextPart: (text, _senderInfo, meta) => {
-            if (!text.trim()) return;
-            const reasoningText = pendingReasoning;
-            pendingReasoning = undefined;
-            rounds.push({
-                text,
-                responseBatchId: meta?.responseBatchId,
-                rawResponseText: meta?.rawResponseText ?? text,
-                reasoningText,
-            });
-        },
-    });
-    if (rounds.length === 0) {
-        const fallback = flattenCompletionResult(result);
-        if (fallback.trim()) rounds.push({ text: fallback, rawResponseText: fallback, reasoningText: pendingReasoning });
+    try {
+        const result = await generateChatCompletion(
+            session,
+            messages,
+            { ...options, signal: controller.signal },
+            {
+                onReasoning: (t) => { pendingReasoning = t; },
+                onTextPart: (text, _senderInfo, meta) => {
+                    if (!text.trim()) return;
+                    const reasoningText = pendingReasoning;
+                    pendingReasoning = undefined;
+                    rounds.push({
+                        text,
+                        responseBatchId: meta?.responseBatchId,
+                        rawResponseText: meta?.rawResponseText ?? text,
+                        reasoningText,
+                    });
+                },
+            },
+        );
+        if (rounds.length === 0) {
+            const fallback = flattenCompletionResult(result);
+            if (fallback.trim()) rounds.push({ text: fallback, rawResponseText: fallback, reasoningText: pendingReasoning });
+        }
+        return rounds;
+    } finally {
+        unregister();
     }
-    return rounds;
 }
 
 async function saveBackgroundCompletionRounds(
@@ -414,6 +465,11 @@ async function saveBackgroundCompletionRounds(
 
 export function pollSchedules() {
     try {
+        if (isReconcilingNativeWakes || hasNativePendingDeliveredWakes()) {
+            // 原生后台（如锁屏期间）已触发并待合流时，先等 reconcileNativeDeliveredWakes 完成入库与旧预约清理，避免 Web 轮询抢跑再发一次
+            void reconcileNativeDeliveredWakes();
+            return;
+        }
         const schedules = loadAllFollowUpSchedules();
         const now = Date.now();
         for (const sched of schedules) {
@@ -749,7 +805,10 @@ async function buildNativeRequestSpec(
         built.config,
         built.preset,
         toLlmRequestMessages(built.llmMessages),
-        guardianBundle?.definitions.length ? { tools: guardianBundle.definitions } : {},
+        {
+            ...(guardianBundle?.definitions.length ? { tools: guardianBundle.definitions } : {}),
+            splitBeforeMarker: "shortTermMemory-close",
+        },
     );
     const streamEnabled = isSessionStreamingEnabled(session, true);
     const nativeMacroEngine = new MacroEngine(
@@ -766,6 +825,7 @@ async function buildNativeRequestSpec(
         body: payload.body,
         providerKind: payload.providerKind,
         streamEnabled,
+        ...(typeof payload.splitInsertIndex === "number" ? { pendingTurnsInsertIndex: payload.splitInsertIndex } : {}),
         ...(guardianBundle?.nameMap.size ? { toolNameMap: Object.fromEntries(guardianBundle.nameMap) } : {}),
         ...(built.preset?.online_thinking_enabled === true
             ? { onlineThinkingTag: built.preset.online_thinking_tag?.trim() || "thinking" }
@@ -804,6 +864,10 @@ export async function syncTimedWakesToNative(): Promise<void> {
 async function runSyncTimedWakesToNativeOnce(): Promise<void> {
     if (!isFloatCompanionNativeAvailable()) return;
     try {
+        // 先吸收原生后台尚未合流的对话与提醒，避免用未合流的旧历史重编译模板快照
+        if (!isReconcilingNativeWakes) {
+            await reconcileNativeDeliveredWakes();
+        }
         const chars = loadCharacters();
         const sessions = loadChatSessions();
         const charNameOf = (characterId: string) =>
@@ -1108,6 +1172,7 @@ function pollScheduleNotes(now: number) {
 
 async function fireScheduleReminder(note: ScheduleNote, sessionId: string) {
     scheduleReminderFiringSet.add(note.id);
+    cancelBailoutKey(`snote:${note.id}`);
     try {
         const session = loadChatSessions().find(s => s.id === sessionId);
         if (!session) return;
@@ -1136,12 +1201,17 @@ async function fireScheduleReminder(note: ScheduleNote, sessionId: string) {
 
         if (hasVisible) scheduleFollowUp(session.id, 0, stateValues);
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: session.id } }));
-    } catch (error: any) {
+    } catch (error: unknown) {
+        if (isAbortError(error) || isBackgroundGenerationCancelled(sessionId)) {
+            window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId } }));
+            return;
+        }
         console.error("[ScheduleNote] reminder failed:", error);
+        const message = error instanceof Error ? error.message : String(error);
         pushChatMessage({
             sessionId,
             role: "system",
-            content: `⚠️ 日程提醒失败: ${error?.message || String(error)}`,
+            content: `⚠️ 日程提醒失败: ${message}`,
         });
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId } }));
     } finally {
@@ -1290,12 +1360,17 @@ async function fireFollowUp(sched: { sessionId: string; count: number; delaySec?
         // Notify any mounted UI
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: session.id } }));
 
-    } catch (error: any) {
+    } catch (error: unknown) {
+        if (isAbortError(error) || cancelledWhileFiring.has(sched.sessionId) || isBackgroundGenerationCancelled(sched.sessionId)) {
+            window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: sched.sessionId } }));
+            return;
+        }
         console.error(`[FollowUp] Error:`, error);
+        const message = error instanceof Error ? error.message : String(error);
         pushChatMessage({
             sessionId: sched.sessionId,
             role: "system",
-            content: `⚠️ 追发失败: ${error?.message || String(error)}`,
+            content: `⚠️ 追发失败: ${message}`,
         });
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: sched.sessionId } }));
     } finally {
@@ -1392,6 +1467,13 @@ async function fireIdleReconnect(rule: IdleReconnectRule, lastUserAt: number) {
         const refreshed = loadIdleReconnectRules().find(item => item.id === rule.id);
         if (refreshed) void armIdleReconnectBailout(refreshed);
     } catch (error: unknown) {
+        if (isAbortError(error) || isBackgroundGenerationCancelled(rule.sessionId)) {
+            const intervalMs = Math.max(1, rule.intervalMinutes) * 60_000;
+            const suppressed = suppressIdleReconnectUntil(rule.id, Date.now() + intervalMs);
+            if (suppressed) void armIdleReconnectBailout(suppressed);
+            window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: rule.sessionId } }));
+            return;
+        }
         console.error("[IdleReconnect] Error:", error);
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: rule.sessionId } }));
     } finally {
@@ -1450,13 +1532,18 @@ async function fireTimedWake(sched: TimedWakeSchedule) {
         }
 
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: session.id } }));
-    } catch (error: any) {
+    } catch (error: unknown) {
+        if (isAbortError(error) || isBackgroundGenerationCancelled(sched.sessionId)) {
+            window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: sched.sessionId } }));
+            return;
+        }
         console.error("[TimedWake] Error:", error);
         const failureLabel = sched.source === "user" ? "定时主动消息" : "稍后主动联系";
+        const message = error instanceof Error ? error.message : String(error);
         pushChatMessage({
             sessionId: sched.sessionId,
             role: "system",
-            content: `⚠️ ${failureLabel}失败: ${error?.message || String(error)}`,
+            content: `⚠️ ${failureLabel}失败: ${message}`,
         });
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: sched.sessionId } }));
     } finally {
@@ -1520,12 +1607,17 @@ async function fireMenstrualPeriodCare(input: {
         }
 
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: session.id } }));
-    } catch (error: any) {
+    } catch (error: unknown) {
+        if (isAbortError(error) || isBackgroundGenerationCancelled(input.sessionId)) {
+            window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: input.sessionId } }));
+            return;
+        }
         console.error("[PeriodCare] Error:", error);
+        const message = error instanceof Error ? error.message : String(error);
         pushChatMessage({
             sessionId: input.sessionId,
             role: "system",
-            content: `⚠️ 经期关心失败: ${error?.message || String(error)}`,
+            content: `⚠️ 经期关心失败: ${message}`,
         });
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: input.sessionId } }));
     } finally {
@@ -2094,6 +2186,10 @@ export function handleFloatPetDirectChat(userText: string, includeScreen: boolea
         }
 
         try {
+            // 先吸收切出期间原生桌宠积累的对话，确保网页端接管续聊时上下文完整
+            if (!isReconcilingNativeWakes) {
+                await reconcileNativeDeliveredWakes();
+            }
             // 取消当前会话未触发的主动追发/静默重连，防止回消息同时“打架”
             cancelFollowUp(session.id);
 
@@ -2216,6 +2312,10 @@ export async function handleFloatIndulgenceTimeout(appLabel: string, stayMinutes
     const session = resolvePetTargetSession();
     if (!session) return;
     try {
+        // 先合流安卓原生桌宠增量对话，避免网页端敲门召回漏掉桌宠小窗刚聊过的内容
+        if (!isReconcilingNativeWakes) {
+            await reconcileNativeDeliveredWakes();
+        }
         appendCompanionLog("timeout", `在「${appLabel}」停留 ${stayMinutes} 分钟，触发桌宠提醒`);
         const latestMessages = loadChatMessages(session.id);
         const beforeIds = new Set(latestMessages.map(m => m.id));

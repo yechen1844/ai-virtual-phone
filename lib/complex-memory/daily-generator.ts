@@ -21,6 +21,7 @@ import { renderMemoryPrompt, DEFAULT_PROMPTS } from "./prompts";
 import {
   getCurrentCoreView,
   loadActivePeriods,
+  loadDailies,
   loadEvents,
   saveDaily,
   savePeriod,
@@ -49,59 +50,92 @@ type DailyParseResult = {
   periodProgress: PeriodProgressItem[];
 };
 
-/** 调度器入口：找到最近一个「已结束且有活动、日记未生成」的日期并补生成。
- *  跨天（昨天及更早）日期已结束，直接视为可补；静默条件只约束当天日记。 */
+const dailyCheckInFlight = new Set<string>();
+
+/** 每天检查今天之前是否有遗漏未生成的日记（支持补漏近期有活动但漏写的历史日期，按日期正序补齐）。 */
 export async function maybeGenerateDaily(
   characterId: string,
   characterName: string,
-): Promise<{ generated: boolean; error?: string }> {
-  const timeline = loadSourceTimeline(characterId);
+): Promise<{ generated: boolean; errors: Array<{ date: string; error: string }>; blockedByLock?: boolean }> {
+  const timeline = loadSourceTimeline(characterId, { full: true });
+  const today = dateString(0);
 
-  const byDate = new Map<string, { lastTs: number }>();
+  const activeDates = new Set<string>();
   for (const e of timeline) {
     const d = dateFromTimestamp(e.timestamp);
-    const rec = byDate.get(d);
-    if (rec) {
-      rec.lastTs = Math.max(rec.lastTs, new Date(e.timestamp).getTime());
-    } else {
-      byDate.set(d, { lastTs: new Date(e.timestamp).getTime() });
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(d) || d >= today) continue;
+    activeDates.add(d);
+  }
+  if (activeDates.size === 0) return { generated: false, errors: [] };
+
+  const state = loadCharacterState(characterId);
+  const existingDailies = await loadDailies(characterId);
+  const existingDates = new Set(existingDailies.map((d) => d.date));
+  const failedDates = new Set((state.failedDailyDates ?? []).map((f) => f.date));
+
+  const recentFloor = dateString(-14);
+  const anchors = [
+    state.lastDailyDate,
+    state.ringBuffer.watermarkTimestamp ? dateFromTimestamp(state.ringBuffer.watermarkTimestamp) : null,
+    ...existingDailies.map((d) => d.date),
+  ].filter((x): x is string => Boolean(x && /^\d{4}-\d{2}-\d{2}$/.test(x)));
+
+  let floorDate = dateString(-1);
+  if (anchors.length > 0) {
+    const earliestAnchor = anchors.sort()[0];
+    floorDate = earliestAnchor > recentFloor ? earliestAnchor : recentFloor;
+  }
+
+  const missingDates = [...activeDates]
+    .filter((d) => d >= floorDate && d < today && !existingDates.has(d) && !failedDates.has(d))
+    .sort();
+  if (missingDates.length === 0) return { generated: false, errors: [] };
+
+  let generatedCount = 0;
+  let blockedByLock = false;
+  const errors: Array<{ date: string; error: string }> = [];
+  for (const d of missingDates) {
+    const result = await generateDaily(characterId, characterName, d);
+    if (result.success) {
+      generatedCount++;
+    } else if (result.error?.includes("已有生成任务进行中")) {
+      blockedByLock = true;
+    } else if (result.error !== "当日日记已存在（幂等）") {
+      errors.push({ date: d, error: result.error || "日记生成失败" });
     }
   }
-  if (byDate.size === 0) return { generated: false };
-
-  // 只补「昨天」一个日期；且只在「昨天确实有新活动」时才补。
-  // 绝不补很久以前的历史缺失（避免与迁移/手动冲突 + 疯狂生成无用记忆），也绝不碰最近没有任何新记录的角色。
-  const yesterday = dateString(-1);
-  const existing = await getDaily(characterId, yesterday);
-  if (existing) return { generated: false };
-  const rec = byDate.get(yesterday);
-  if (!rec) return { generated: false };
-  const result = await generateDaily(characterId, characterName, yesterday);
-  if (!result.success) return { generated: false, error: result.error };
-  return { generated: true };
+  return { generated: generatedCount > 0, errors, blockedByLock };
 }
 
 export async function maybeTriggerDailySummary(
   characterId: string,
   characterName: string,
 ): Promise<void> {
-  // 触发式：一天结束（进入新的一天）后，为这个角色生成「昨天」的日记。
-  // 不轮询、不补历史；当天失败则标注失败，供用户手动重生成。
+  // 每日检查：一旦进入新的一天，查今天之前近期有活动但还没生成的日记并补生成。
+  // 只有本次检查真正完整走完（未遇锁冲突、未中途异常中断）后才写 lastDailyCheckDate，避免打断后整天漏补。
   const today = dateString(0);
   const state = loadCharacterState(characterId);
   if (state.lastDailyCheckDate === today) return;
-  setLastDailyCheckDate(characterId, today);
+  if (dailyCheckInFlight.has(characterId)) return;
 
-  const yesterday = dateString(-1);
-  if ((state.failedDailyDates ?? []).some((f) => f.date === yesterday)) return;
-
-  const r = await maybeGenerateDaily(characterId, characterName);
-  if (r.generated === false && r.error) {
-    console.warn("[ComplexMemory] 昨日日记生成失败:", r.error);
-    markFailedDaily(characterId, yesterday, r.error);
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("global-notice", { detail: `复杂记忆·日记生成失败(${yesterday})：${r.error}。请在记忆页手动重新生成。` }));
+  dailyCheckInFlight.add(characterId);
+  try {
+    const r = await maybeGenerateDaily(characterId, characterName);
+    if (r.blockedByLock) return;
+    for (const item of r.errors) {
+      console.warn(`[ComplexMemory] 往日日记生成失败(${item.date}):`, item.error);
+      markFailedDaily(characterId, item.date, item.error);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("global-notice", {
+          detail: `复杂记忆·日记生成失败(${item.date})：${item.error}。请在记忆页手动重新生成。`,
+        }));
+      }
     }
+    setLastDailyCheckDate(characterId, today);
+  } catch (err) {
+    console.warn("[ComplexMemory] 往日日记自动检查异常（将在下次检查重试）:", err);
+  } finally {
+    dailyCheckInFlight.delete(characterId);
   }
 }
 

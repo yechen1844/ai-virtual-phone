@@ -50,7 +50,7 @@ import { loadBindingConfig, loadRegexes, resolveBinding, resolveUserIdentity } f
 import { generateGroupChatCompletion, generateGroupOfflineChatCompletion, parseGroupChatResponse, buildEditableGroupRoundText, stripLeadingSelfName } from "@/lib/group-chat-engine";
 import { appendChatOfflineTurn, deleteChatOfflineTurn, deleteChatOfflineTurnsFrom, extractThinkingTag, loadChatOfflineTurns, parseOfflineResponse, saveChatOfflineTurns, updateChatOfflineTurn, type ChatOfflineTurn } from "@/lib/chat-offline-storage";
 import { applyDisplayRegex, applyEditRegex } from "@/lib/llm-prompt-assembler";
-import { scheduleFollowUp, cancelFollowUp } from "@/lib/follow-up-service";
+import { scheduleFollowUp, cancelFollowUp, cancelBackgroundGeneration } from "@/lib/follow-up-service";
 import { useKeyboardDismissAutoSend } from "@/components/chat/use-keyboard-dismiss-auto-send";
 import { PENDING_REPLY_PREFIX } from "@/lib/friend-request-engine";
 import type { UserIdentity } from "@/components/settings/user-identity";
@@ -2785,10 +2785,11 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                 });
             }
         }
+        cancelBackgroundGeneration(session.id);
         isGeneratingRef.current = false;
         setIsGenerating(false);
         clearGenerationLock(session.id);
-        setPendingGenerate(true);
+        setPendingGenerate(false);
         syncMessagesFromStorage();
         showChatToast("已停止本轮生成");
     };

@@ -443,7 +443,7 @@ object FloatCompanionStore {
             put("createdAt", createdAt)
         })
         val trimmed = JSONArray()
-        val start = (arr.length() - 24).coerceAtLeast(0)
+        val start = (arr.length() - 200).coerceAtLeast(0)
         for (i in start until arr.length()) {
             arr.optJSONObject(i)?.let { trimmed.put(it) }
         }
@@ -480,10 +480,7 @@ object FloatCompanionStore {
     }
 
     fun saveNativeBgBundleJson(ctx: Context, json: String) {
-        val builtAt = runCatching { JSONObject(json).optLong("builtAt", 0L) }.getOrDefault(0L)
-        if (builtAt > 0L) {
-            clearPendingNativeTurnsBefore(ctx, builtAt)
-        }
+        // 不在此处按 builtAt 盲清 pendingNativeTurns；待合流队列只由 reconcileNativeDeliveredWakes 在吸收完 deliveredWakes 后按 maxDeliveredAt 精确清理
         prefs(ctx).edit().putString(KEY_BG_BUNDLE_JSON, json).apply()
     }
 
@@ -497,6 +494,13 @@ object FloatCompanionStore {
 
     fun setLastNativeProactiveAt(ctx: Context, ts: Long) {
         prefs(ctx).edit().putLong(KEY_LAST_PROACTIVE_AT, ts).apply()
+    }
+
+    @Synchronized
+    fun hasPendingDeliveredWakes(ctx: Context): Boolean {
+        val raw = prefs(ctx).getString(KEY_DELIVERED_WAKES_JSON, "[]") ?: "[]"
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return false
+        return arr.length() > 0
     }
 
     @Synchronized

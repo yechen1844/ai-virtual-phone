@@ -415,7 +415,7 @@ class KeepAliveService : Service() {
             val streamEnabled = spec.optBoolean("streamEnabled", false)
             val toolNameMap = spec.optJSONObject("toolNameMap")
             val prefs = parseThinkingPrefsFromSpec(spec)
-            appendPendingTurnsToBody(bodyObj, providerKind, priorPendingTurns, skipImages = imageDataUrl.isNotBlank(), prefs = prefs)
+            val insertIdx = spec.optInt("pendingTurnsInsertIndex", -1)
             val userTurnText = buildString {
                 if (imageDataUrl.isNotBlank()) {
                     append("[桌宠屏幕截图]\n")
@@ -425,7 +425,10 @@ class KeepAliveService : Service() {
                     append("\n\n").append(realHint)
                 }
             }
-            appendTurnToBody(bodyObj, providerKind, "user", userTurnText, imageDataUrl)
+            spliceBodyAtIndex(bodyObj, providerKind, insertIdx) { target ->
+                appendPendingTurnsToBody(target, providerKind, priorPendingTurns, skipImages = imageDataUrl.isNotBlank(), prefs = prefs)
+                appendTurnToBody(target, providerKind, "user", userTurnText, imageDataUrl)
+            }
 
             val (ok, replyOrErr) = executePetChatWithToolLoop(
                 baseUrl = url,
@@ -688,6 +691,12 @@ class KeepAliveService : Service() {
                 runCatching { JSONObject(FloatCompanionStore.getPetConfigJson(this)).optBoolean("allowVision", false) }.getOrDefault(false)
 
             networkExecutor.execute {
+                // 先在切回前快照挂起的桌宠增量对话与屏幕画面，避免 bringTargetToFront 触发合流后把 pendingTurns 清空导致本次召回漏历史
+                val priorPendingTurns = if (sessionId.isNotBlank()) {
+                    FloatCompanionStore.getPendingNativeTurns(this, sessionId)
+                } else {
+                    JSONArray()
+                }
                 // 勾选强制敲门切回且允许看图时：先在切回前拍一张当前屏幕快照，再切回 Float 并发消息
                 val imageDataUrl = if (forceReturn && allowVision &&
                     !FloatCompanionStore.isPausedReading(this) &&
@@ -715,7 +724,13 @@ class KeepAliveService : Service() {
                     if (imageDataUrl.isNotBlank()) append("与刚才瞥到的屏幕截图")
                     append("温柔自然地提醒或关心一下（简短 1-2 句即可）。\n</indulgence_timeout>")
                 }
-                val (ok, replyOrErr) = executeProviderRequestSpec(spec, extraHint, imageDataUrl)
+                val (ok, replyOrErr) = executeProviderRequestSpec(
+                    spec = spec,
+                    extraUserHint = extraHint,
+                    imageDataUrl = imageDataUrl,
+                    sessionId = sessionId,
+                    prefetchedPendingTurns = priorPendingTurns,
+                )
                 val finalText = if (ok && replyOrErr.isNotBlank()) replyOrErr else fallbackTip
                 val prefs = parseThinkingPrefsFromSpec(spec)
                 if (ok && replyOrErr.isNotBlank() && sessionId.isNotBlank()) {
@@ -812,9 +827,10 @@ class KeepAliveService : Service() {
                 networkExecutor.execute {
                     try {
                         val realHint = buildLivePhoneHint()
-                        val (ok, replyOrErr) = executeProviderRequestSpec(spec, realHint)
+                        val (ok, replyOrErr) = executeProviderRequestSpec(spec, realHint, sessionId = sessionId)
                         if (ok && replyOrErr.isNotBlank()) {
                             completedBgTaskIds.add(id)
+                            cancelCloudBailoutForNativeTask(kind, id, ruleId, sessionId)
                             val nowTs = System.currentTimeMillis()
                             val prefs = parseThinkingPrefsFromSpec(spec)
                             FloatCompanionStore.appendDeliveredWake(
@@ -891,7 +907,7 @@ class KeepAliveService : Service() {
                     append("\n</pet_proactive>")
                     if (realHint.isNotBlank()) append("\n\n").append(realHint)
                 }
-                val (ok, replyOrErr) = executeProviderRequestSpec(spec, proHint)
+                val (ok, replyOrErr) = executeProviderRequestSpec(spec, proHint, sessionId = sessionId)
                 if (ok && replyOrErr.isNotBlank()) {
                     completedBgTaskIds.add(proId)
                     val nowTs = System.currentTimeMillis()
@@ -953,11 +969,85 @@ class KeepAliveService : Service() {
         }
     }
 
+    private fun isLastBodyMessageAssistant(bodyObj: JSONObject, providerKind: String): Boolean {
+        return when (providerKind) {
+            "gemini" -> {
+                val contents = bodyObj.optJSONArray("contents") ?: return false
+                contents.length() > 0 && contents.optJSONObject(contents.length() - 1)?.optString("role") == "model"
+            }
+            else -> {
+                val msgs = bodyObj.optJSONArray("messages") ?: return false
+                msgs.length() > 0 && msgs.optJSONObject(msgs.length() - 1)?.optString("role") == "assistant"
+            }
+        }
+    }
+
+    private fun hasUserMessageFrom(bodyObj: JSONObject, providerKind: String, startIndex: Int): Boolean {
+        if (startIndex < 0) return false
+        val key = if (providerKind == "gemini") "contents" else "messages"
+        val arr = bodyObj.optJSONArray(key) ?: return false
+        for (i in startIndex until arr.length()) {
+            if (arr.optJSONObject(i)?.optString("role") == "user") return true
+        }
+        return false
+    }
+
+    private fun spliceBodyAtIndex(
+        bodyObj: JSONObject,
+        providerKind: String,
+        insertAt: Int,
+        block: (JSONObject) -> Unit,
+    ) {
+        val key = if (providerKind == "gemini") "contents" else "messages"
+        val orig = bodyObj.optJSONArray(key)
+        if (insertAt < 0 || orig == null || insertAt >= orig.length()) {
+            block(bodyObj)
+            return
+        }
+        val prefix = JSONArray()
+        for (i in 0 until insertAt) {
+            orig.opt(i)?.let { prefix.put(it) }
+        }
+        val suffix = mutableListOf<JSONObject>()
+        for (i in insertAt until orig.length()) {
+            orig.optJSONObject(i)?.let { suffix.add(it) }
+        }
+        bodyObj.put(key, prefix)
+        block(bodyObj)
+        val updated = bodyObj.optJSONArray(key) ?: JSONArray().also { bodyObj.put(key, it) }
+        for (item in suffix) {
+            if ((providerKind == "gemini" || providerKind == "anthropic") && updated.length() > 0) {
+                val last = updated.optJSONObject(updated.length() - 1)
+                if (last != null && last.optString("role") == item.optString("role")) {
+                    val partKey = if (providerKind == "gemini") "parts" else "content"
+                    val itemArr = item.optJSONArray(partKey)
+                    if (itemArr != null) {
+                        val lastExisting = last.opt(partKey)
+                        val targetArr = if (lastExisting is JSONArray) lastExisting else JSONArray().apply {
+                            val s = lastExisting?.toString().orEmpty()
+                            if (s.isNotBlank() && providerKind == "anthropic") {
+                                put(JSONObject().put("type", "text").put("text", s))
+                            }
+                            last.put(partKey, this)
+                        }
+                        for (k in 0 until itemArr.length()) {
+                            targetArr.put(itemArr.get(k))
+                        }
+                        continue
+                    }
+                }
+            }
+            updated.put(item)
+        }
+    }
+
     /** 直接执行前端 buildProviderRequest 预编译好的真实协议请求（兼容 OpenAI / 反代 / 原生 Gemini / Anthropic） */
     private fun executeProviderRequestSpec(
         spec: JSONObject,
         extraUserHint: String,
         imageDataUrl: String = "",
+        sessionId: String = "",
+        prefetchedPendingTurns: JSONArray? = null,
     ): Pair<Boolean, String> {
         val url = spec.optString("url").trim()
         val providerKind = spec.optString("providerKind", "openai-compatible")
@@ -966,10 +1056,76 @@ class KeepAliveService : Service() {
         if (url.isBlank()) return Pair(false, "empty_request_url")
 
         val bodyObj = runCatching { JSONObject(rawBody.toString()) }.getOrElse { return Pair(false, "invalid_body") }
-        if (imageDataUrl.isNotBlank()) {
-            appendTurnToBody(bodyObj, providerKind, "user", extraUserHint, imageDataUrl)
-        } else if (extraUserHint.isNotBlank()) {
-            injectUserHintIntoBody(bodyObj, providerKind, extraUserHint)
+        val pendingTurns = when {
+            prefetchedPendingTurns != null -> prefetchedPendingTurns
+            sessionId.isNotBlank() -> FloatCompanionStore.getPendingNativeTurns(this, sessionId)
+            else -> null
+        }
+        val prefs = parseThinkingPrefsFromSpec(spec)
+        val insertIdx = spec.optInt("pendingTurnsInsertIndex", -1)
+        val suffixHasUser = hasUserMessageFrom(bodyObj, providerKind, insertIdx)
+        val hasPending = pendingTurns != null && pendingTurns.length() > 0
+
+        if (hasPending) {
+            if (insertIdx >= 0 && suffixHasUser) {
+                spliceBodyAtIndex(bodyObj, providerKind, insertIdx) { target ->
+                    appendPendingTurnsToBody(
+                        target,
+                        providerKind,
+                        pendingTurns!!,
+                        skipImages = imageDataUrl.isNotBlank(),
+                        prefs = prefs,
+                    )
+                }
+                if (imageDataUrl.isNotBlank() || extraUserHint.isNotBlank()) {
+                    injectUserHintIntoBody(bodyObj, providerKind, extraUserHint, imageDataUrl)
+                }
+            } else if (insertIdx >= 0) {
+                var hintHandledInSplice = false
+                spliceBodyAtIndex(bodyObj, providerKind, insertIdx) { target ->
+                    appendPendingTurnsToBody(
+                        target,
+                        providerKind,
+                        pendingTurns!!,
+                        skipImages = imageDataUrl.isNotBlank(),
+                        prefs = prefs,
+                    )
+                    if (imageDataUrl.isNotBlank() || (extraUserHint.isNotBlank() && isLastBodyMessageAssistant(target, providerKind))) {
+                        appendTurnToBody(target, providerKind, "user", extraUserHint, imageDataUrl)
+                        hintHandledInSplice = true
+                    }
+                }
+                if (!hintHandledInSplice && extraUserHint.isNotBlank()) {
+                    injectUserHintIntoBody(bodyObj, providerKind, extraUserHint)
+                }
+            } else {
+                appendPendingTurnsToBody(
+                    bodyObj,
+                    providerKind,
+                    pendingTurns!!,
+                    skipImages = imageDataUrl.isNotBlank(),
+                    prefs = prefs,
+                )
+                if (imageDataUrl.isNotBlank()) {
+                    appendTurnToBody(bodyObj, providerKind, "user", extraUserHint, imageDataUrl)
+                } else if (extraUserHint.isNotBlank()) {
+                    if (isLastBodyMessageAssistant(bodyObj, providerKind)) {
+                        appendTurnToBody(bodyObj, providerKind, "user", extraUserHint, "")
+                    } else {
+                        injectUserHintIntoBody(bodyObj, providerKind, extraUserHint)
+                    }
+                }
+            }
+        } else {
+            if (imageDataUrl.isNotBlank()) {
+                if (suffixHasUser) {
+                    injectUserHintIntoBody(bodyObj, providerKind, extraUserHint, imageDataUrl)
+                } else {
+                    appendTurnToBody(bodyObj, providerKind, "user", extraUserHint, imageDataUrl)
+                }
+            } else if (extraUserHint.isNotBlank()) {
+                injectUserHintIntoBody(bodyObj, providerKind, extraUserHint)
+            }
         }
 
         val res = executeProviderRound(
@@ -1870,7 +2026,15 @@ class KeepAliveService : Service() {
         }
     }
 
-    private fun injectUserHintIntoBody(bodyObj: JSONObject, providerKind: String, hint: String) {
+    private fun injectUserHintIntoBody(
+        bodyObj: JSONObject,
+        providerKind: String,
+        hint: String,
+        imageDataUrl: String = "",
+    ) {
+        val hasImage = imageDataUrl.startsWith("data:", ignoreCase = true) && imageDataUrl.contains(";base64,")
+        val mime = if (hasImage) imageDataUrl.substringAfter("data:").substringBefore(";base64,").ifBlank { "image/jpeg" } else ""
+        val b64 = if (hasImage) imageDataUrl.substringAfter(";base64,") else ""
         when (providerKind) {
             "gemini" -> {
                 val contents = bodyObj.optJSONArray("contents") ?: return
@@ -1878,14 +2042,17 @@ class KeepAliveService : Service() {
                     val item = contents.optJSONObject(idx) ?: continue
                     if (item.optString("role") == "user") {
                         val parts = item.optJSONArray("parts") ?: JSONArray().also { item.put("parts", it) }
-                        parts.put(JSONObject().apply { put("text", "\n\n$hint") })
+                        if (hint.isNotBlank()) parts.put(JSONObject().apply { put("text", "\n\n$hint") })
+                        if (hasImage && b64.isNotEmpty()) {
+                            parts.put(JSONObject().put("inlineData", JSONObject().apply {
+                                put("mimeType", mime)
+                                put("data", b64)
+                            }))
+                        }
                         return
                     }
                 }
-                contents.put(JSONObject().apply {
-                    put("role", "user")
-                    put("parts", JSONArray().put(JSONObject().apply { put("text", hint) }))
-                })
+                appendTurnToBody(bodyObj, providerKind, "user", hint, imageDataUrl)
             }
             "anthropic" -> {
                 val msgs = bodyObj.optJSONArray("messages") ?: return
@@ -1894,14 +2061,38 @@ class KeepAliveService : Service() {
                     if (item.optString("role") == "user") {
                         val c = item.opt("content")
                         if (c is JSONArray) {
-                            c.put(JSONObject().apply { put("type", "text"); put("text", "\n\n$hint") })
-                        } else {
+                            if (hint.isNotBlank()) c.put(JSONObject().apply { put("type", "text"); put("text", "\n\n$hint") })
+                            if (hasImage && b64.isNotEmpty()) {
+                                c.put(JSONObject().apply {
+                                    put("type", "image")
+                                    put("source", JSONObject().apply {
+                                        put("type", "base64")
+                                        put("media_type", mime)
+                                        put("data", b64)
+                                    })
+                                })
+                            }
+                        } else if (hasImage && b64.isNotEmpty()) {
+                            val arr = JSONArray()
+                            val prev = c?.toString().orEmpty()
+                            val merged = listOf(prev, hint).filter { it.isNotBlank() }.joinToString("\n\n")
+                            if (merged.isNotBlank()) arr.put(JSONObject().put("type", "text").put("text", merged))
+                            arr.put(JSONObject().apply {
+                                put("type", "image")
+                                put("source", JSONObject().apply {
+                                    put("type", "base64")
+                                    put("media_type", mime)
+                                    put("data", b64)
+                                })
+                            })
+                            item.put("content", arr)
+                        } else if (hint.isNotBlank()) {
                             item.put("content", "${c?.toString().orEmpty()}\n\n$hint".trim())
                         }
                         return
                     }
                 }
-                msgs.put(JSONObject().apply { put("role", "user"); put("content", hint) })
+                appendTurnToBody(bodyObj, providerKind, "user", hint, imageDataUrl)
             }
             else -> {
                 val msgs = bodyObj.optJSONArray("messages") ?: return
@@ -1910,14 +2101,36 @@ class KeepAliveService : Service() {
                     if (item.optString("role") == "user") {
                         val c = item.opt("content")
                         if (c is JSONArray) {
-                            c.put(JSONObject().apply { put("type", "text"); put("text", "\n\n$hint") })
-                        } else {
+                            if (hint.isNotBlank()) c.put(JSONObject().apply { put("type", "text"); put("text", "\n\n$hint") })
+                            if (hasImage) {
+                                c.put(JSONObject().apply {
+                                    put("type", "image_url")
+                                    put("image_url", JSONObject().apply {
+                                        put("url", imageDataUrl)
+                                        put("detail", "auto")
+                                    })
+                                })
+                            }
+                        } else if (hasImage) {
+                            val arr = JSONArray()
+                            val prev = c?.toString().orEmpty()
+                            val merged = listOf(prev, hint).filter { it.isNotBlank() }.joinToString("\n\n")
+                            if (merged.isNotBlank()) arr.put(JSONObject().put("type", "text").put("text", merged))
+                            arr.put(JSONObject().apply {
+                                put("type", "image_url")
+                                put("image_url", JSONObject().apply {
+                                    put("url", imageDataUrl)
+                                    put("detail", "auto")
+                                })
+                            })
+                            item.put("content", arr)
+                        } else if (hint.isNotBlank()) {
                             item.put("content", "${c?.toString().orEmpty()}\n\n$hint".trim())
                         }
                         return
                     }
                 }
-                msgs.put(JSONObject().apply { put("role", "user"); put("content", hint) })
+                appendTurnToBody(bodyObj, providerKind, "user", hint, imageDataUrl)
             }
         }
     }
@@ -1948,7 +2161,7 @@ class KeepAliveService : Service() {
 
             networkExecutor.execute {
                 try {
-                    val reply = requestLlmWithPresetSnapshot(messagesJson, apiUrl, apiKey, model)
+                    val reply = requestLlmWithPresetSnapshot(messagesJson, apiUrl, apiKey, model, sessionId)
                     if (reply.isNotBlank()) {
                         val bundle = FloatCompanionStore.getNativeBgBundle(this)
                         val stickersMap = bundle.optJSONObject("petStickers")
@@ -1986,6 +2199,7 @@ class KeepAliveService : Service() {
         overrideUrl: String,
         overrideKey: String,
         overrideModel: String,
+        sessionId: String = "",
     ): String {
         val llm = FloatCompanionStore.getLlmConfig(this)
         val rawUrl = overrideUrl.ifBlank { llm.optString("apiUrl").trim() }
@@ -1995,6 +2209,57 @@ class KeepAliveService : Service() {
 
         val messagesArr = runCatching { JSONArray(messagesJson) }.getOrNull() ?: return ""
         if (messagesArr.length() == 0) return ""
+
+        if (sessionId.isNotBlank()) {
+            val pending = FloatCompanionStore.getPendingNativeTurns(this, sessionId)
+            if (pending.length() > 0) {
+                val bundle = FloatCompanionStore.getNativeBgBundle(this)
+                val prefs = resolveSessionReplyPrefs(bundle, sessionId)
+                val pendingObjs = mutableListOf<JSONObject>()
+                for (i in 0 until pending.length()) {
+                    val t = pending.optJSONObject(i) ?: continue
+                    val role = t.optString("role")
+                    if (role != "user" && role != "assistant") continue
+                    val rawTurnText = t.optString("text")
+                    val text = if (role == "assistant") {
+                        PetReplyParser.cleanNativeTurnForPrompt(
+                            rawTurnText,
+                            prefs.thinkingTag,
+                            prefs.stripTexts,
+                            prefs.outputRegexRules,
+                        )
+                    } else {
+                        rawTurnText
+                    }
+                    if (text.isNotBlank()) {
+                        pendingObjs.add(JSONObject().apply {
+                            put("role", role)
+                            put("content", text)
+                        })
+                    }
+                }
+                if (pendingObjs.isNotEmpty()) {
+                    var insertAt = -1
+                    for (j in 0 until messagesArr.length()) {
+                        val m = messagesArr.optJSONObject(j) ?: continue
+                        if (m.optString("role") == "system" && m.optString("content").contains("</shortTermMemory>")) {
+                            insertAt = j
+                            break
+                        }
+                    }
+                    if (insertAt >= 0) {
+                        val rebuilt = JSONArray()
+                        for (j in 0 until insertAt) rebuilt.put(messagesArr.get(j))
+                        for (p in pendingObjs) rebuilt.put(p)
+                        for (j in insertAt until messagesArr.length()) rebuilt.put(messagesArr.get(j))
+                        while (messagesArr.length() > 0) messagesArr.remove(messagesArr.length() - 1)
+                        for (j in 0 until rebuilt.length()) messagesArr.put(rebuilt.get(j))
+                    } else {
+                        for (p in pendingObjs) messagesArr.put(p)
+                    }
+                }
+            }
+        }
 
         // 附加此刻真实手机状态到末尾（仅当允许陪伴读屏时）
         val curApp = FloatAccessibilityService.currentAppLabel.ifBlank { "" }
@@ -2115,6 +2380,44 @@ class KeepAliveService : Service() {
             player = p
         }.onFailure {
             player = null
+        }
+    }
+
+    /** 原生后台先发出主动消息时，异步撤销个人云同一预约，避免十余秒后云端离线推送重复补发 */
+    private fun cancelCloudBailoutForNativeTask(
+        kind: String,
+        taskId: String,
+        ruleId: String,
+        sessionId: String,
+    ) {
+        val sp = getSharedPreferences("float_supabase", Context.MODE_PRIVATE)
+        val url = sp.getString("url", "")?.trim()?.trimEnd('/') ?: ""
+        val key = sp.getString("key", "")?.trim() ?: ""
+        if (url.isBlank() || key.isBlank()) return
+
+        val payload = JSONObject()
+        when (kind) {
+            "timed_wake", "schedule_reminder" -> payload.put("triggerKey", taskId)
+            "idle_reconnect" -> if (ruleId.isNotBlank()) payload.put("triggerPrefix", "idle:$ruleId:") else return
+            "follow_up" -> if (sessionId.isNotBlank()) payload.put("triggerPrefix", "followup:$sessionId:") else return
+            else -> return
+        }
+
+        val endpoint = "$url/functions/v1/ai-phone-push?action=jobs"
+        val reqBody = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+        val request = Request.Builder()
+            .url(endpoint)
+            .delete(reqBody)
+            .header("x-ai-phone-service-key", key)
+            .header("Content-Type", "application/json")
+            .build()
+        runCatching {
+            httpClient.newCall(request).enqueue(object : okhttp3.Callback {
+                override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {}
+                override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                    response.close()
+                }
+            })
         }
     }
 

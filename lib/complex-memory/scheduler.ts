@@ -9,6 +9,7 @@
 import { bgSetInterval } from "../bg-timer";
 import { loadCharacters } from "../character-storage";
 import { getEnabledCharacterIds, loadCharacterState, loadComplexMemoryConfig } from "./config";
+import { maybeTriggerDailySummary } from "./daily-generator";
 import { runVoltageMaintenance } from "./voltage";
 
 const CHECK_INTERVAL_MS = 60_000;
@@ -65,9 +66,15 @@ async function runVoltageCheck(characterId: string): Promise<void> {
 }
 
 async function workerLoop(queue: string[], nameById: Map<string, string>): Promise<void> {
+  const autoSummarize = loadComplexMemoryConfig().autoSummarizeEnabled;
   while (queue.length > 0) {
     const characterId = queue.shift()!;
     const characterName = nameById.get(characterId) ?? "角色";
+    if (autoSummarize) {
+      await maybeTriggerDailySummary(characterId, characterName).catch((err) => {
+        console.warn("[ComplexMemory] 每日往日日记检查失败:", characterName, err);
+      });
+    }
     await runTaskWithRetry(characterName, "电压维护", async () => {
       await runVoltageCheck(characterId);
       return { ok: true };

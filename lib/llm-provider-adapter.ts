@@ -41,6 +41,8 @@ export type LlmRequestPayload = {
     messagesForLog: { role: string; content: string | LLMContentPart[]; marker?: string }[];
     /** 需要经本站 /api/llm-proxy 服务端转发（OpenCode 网关未开放浏览器 CORS 时置 true） */
     serverProxy?: boolean;
+    /** 当传入 splitBeforeMarker 时，目标请求数组（body.messages / body.contents）中对应边界处的插入下标 */
+    splitInsertIndex?: number;
 };
 
 export type LlmParsedResponse = {
@@ -72,6 +74,8 @@ type ProviderRequestOptions = {
     tools?: LlmToolDefinition[];
     /** 单次最大输出 token：按调用覆盖预设值（工坊输出护栏用）。不填则沿用预设/各家默认 */
     maxTokens?: number;
+    /** 原生后台同步专用：标明在哪条 marker（如 shortTermMemory-close）之前保留不合并的切分边界，以插入增量对话 */
+    splitBeforeMarker?: string;
 };
 
 const ANTHROPIC_AUTO_MAX_TOKENS = 8192;
@@ -691,6 +695,11 @@ function shouldUseServerProxy(baseUrl: string): boolean {
     }
 }
 
+function matchesSplitMarker(actualMarker: string | undefined, targetMarker: string | undefined): boolean {
+    if (!actualMarker || !targetMarker) return false;
+    return actualMarker === targetMarker || actualMarker.startsWith(`${targetMarker} | `);
+}
+
 function buildOpenAICompatibleRequest(
     config: ApiConfig,
     preset: PresetConfig | null,
@@ -752,6 +761,9 @@ function buildOpenAICompatibleRequest(
             },
         }));
     }
+    const splitIdx = options.splitBeforeMarker
+        ? messages.findIndex((m) => matchesSplitMarker(m.marker, options.splitBeforeMarker))
+        : -1;
     return {
         url: buildChatCompletionsUrl(baseUrl),
         headers: buildRequestHeaders(config, baseUrl),
@@ -759,6 +771,7 @@ function buildOpenAICompatibleRequest(
         providerKind: "openai-compatible",
         messagesForLog: messages.map(messageForLog),
         serverProxy: shouldUseServerProxy(baseUrl),
+        ...(splitIdx >= 0 ? { splitInsertIndex: splitIdx } : {}),
     };
 }
 
@@ -779,8 +792,14 @@ function buildAnthropicRequest(
     messages: LlmRequestMessage[],
     options: ProviderRequestOptions,
 ): LlmRequestPayload {
+    const splitInFull = options.splitBeforeMarker
+        ? messages.findIndex((m) => matchesSplitMarker(m.marker, options.splitBeforeMarker))
+        : -1;
     const { systemText: system, rest } = splitLeadingSystemMessages(messages);
-    const bodyMessages = compactAnthropicMessages(rest);
+    const leadingCount = messages.length - rest.length;
+    const splitAtRest = splitInFull >= leadingCount ? splitInFull - leadingCount : -1;
+    const { compacted: bodyMessages, splitInsertIndex: compactedSplitIdx } = compactAnthropicMessages(rest, splitAtRest);
+    const splitInsertIndex = splitInFull >= 0 && splitInFull < leadingCount ? 0 : compactedSplitIdx;
     const enabled = resolveEnabledGenerationParameters(preset);
     const body: Record<string, unknown> = {
         model: config.defaultModel,
@@ -809,19 +828,25 @@ function buildAnthropicRequest(
         body,
         providerKind: "anthropic",
         messagesForLog: messages.map(messageForLog),
+        ...(typeof splitInsertIndex === "number" ? { splitInsertIndex } : {}),
     };
 }
 
-function compactAnthropicMessages(messages: LlmRequestMessage[]): Array<{ role: "user" | "assistant"; content: unknown[] }> {
+function compactAnthropicMessages(
+    messages: LlmRequestMessage[],
+    splitAt = -1,
+): { compacted: Array<{ role: "user" | "assistant"; content: unknown[] }>; splitInsertIndex?: number } {
     const compacted: Array<{ role: "user" | "assistant"; content: unknown[] }> = [];
-    for (const message of messages) {
+    let splitInsertIndex: number | undefined;
+    messages.forEach((message, idx) => {
+        if (idx === splitAt) splitInsertIndex = compacted.length;
         const role = message.role === "assistant" ? "assistant" : "user";
         const content = anthropicContentBlocks(message);
         const last = compacted[compacted.length - 1];
-        if (last && last.role === role) last.content.push(...content);
+        if (last && last.role === role && idx !== splitAt) last.content.push(...content);
         else compacted.push({ role, content });
-    }
-    return compacted;
+    });
+    return { compacted, splitInsertIndex };
 }
 
 function anthropicContentBlocks(message: LlmRequestMessage): unknown[] {
@@ -849,7 +874,14 @@ function buildGeminiRequest(
     messages: LlmRequestMessage[],
     options: ProviderRequestOptions,
 ): LlmRequestPayload {
+    const splitInFull = options.splitBeforeMarker
+        ? messages.findIndex((m) => matchesSplitMarker(m.marker, options.splitBeforeMarker))
+        : -1;
     const { systemText, rest } = splitLeadingSystemMessages(messages);
+    const leadingCount = messages.length - rest.length;
+    const splitAtRest = splitInFull >= leadingCount ? splitInFull - leadingCount : -1;
+    const { compacted: contents, splitInsertIndex: compactedSplitIdx } = compactGeminiContents(rest, splitAtRest);
+    const splitInsertIndex = splitInFull >= 0 && splitInFull < leadingCount ? 0 : compactedSplitIdx;
     const headers = buildRequestHeaders(config, baseUrl);
     delete headers.Authorization;
     const enabled = resolveEnabledGenerationParameters(preset);
@@ -867,7 +899,7 @@ function buildGeminiRequest(
         generationConfig.maxOutputTokens = preset.openai_max_tokens;
     }
     const body: Record<string, unknown> = {
-        contents: compactGeminiContents(rest),
+        contents,
         safetySettings: [
             { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
             { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
@@ -895,19 +927,25 @@ function buildGeminiRequest(
         body,
         providerKind: "gemini",
         messagesForLog: messages.map(messageForLog),
+        ...(typeof splitInsertIndex === "number" ? { splitInsertIndex } : {}),
     };
 }
 
-function compactGeminiContents(messages: LlmRequestMessage[]): Array<{ role: "user" | "model" | "tool"; parts: unknown[] }> {
+function compactGeminiContents(
+    messages: LlmRequestMessage[],
+    splitAt = -1,
+): { compacted: Array<{ role: "user" | "model" | "tool"; parts: unknown[] }>; splitInsertIndex?: number } {
     const compacted: Array<{ role: "user" | "model" | "tool"; parts: unknown[] }> = [];
-    for (const message of messages) {
+    let splitInsertIndex: number | undefined;
+    messages.forEach((message, idx) => {
+        if (idx === splitAt) splitInsertIndex = compacted.length;
         const role = message.role === "assistant" ? "model" : message.role === "tool" ? "tool" : "user";
         const parts = geminiParts(message);
         const last = compacted[compacted.length - 1];
-        if (last && last.role === role) last.parts.push(...parts);
+        if (last && last.role === role && idx !== splitAt) last.parts.push(...parts);
         else compacted.push({ role, parts });
-    }
-    return compacted;
+    });
+    return { compacted, splitInsertIndex };
 }
 
 function geminiParts(message: LlmRequestMessage): unknown[] {

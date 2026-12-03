@@ -371,6 +371,10 @@ class FloatCompanionBridge(
     }
 
     @JavascriptInterface
+    fun hasPendingDeliveredWakes(): Boolean =
+        FloatCompanionStore.hasPendingDeliveredWakes(context)
+
+    @JavascriptInterface
     fun consumeDeliveredWakesJson(): String =
         FloatCompanionStore.consumeDeliveredWakesJson(context)
 

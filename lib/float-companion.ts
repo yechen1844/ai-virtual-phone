@@ -138,6 +138,7 @@ interface NativeFloatCompanion {
   saveNativeTimedWakesJson(json: string): void;
   saveNativeBgBundleJson(json: string): void;
   saveLlmConfigJson(json: string): void;
+  hasPendingDeliveredWakes?(): boolean;
   consumeDeliveredWakesJson(): string;
   clearPendingNativeTurnsBefore?(cutoffMs: number): void;
   sendPetReplyBubblesJson(json: string): void;
@@ -298,6 +299,15 @@ export function toPetBubbleItem(
     ...(img ? { imageUrl: img } : {}),
     ...(em ? { emoji: em } : {}),
   };
+}
+
+export function hasNativePendingDeliveredWakes(): boolean {
+  if (!isFloatCompanionNativeAvailable()) return false;
+  try {
+    return window.FloatCompanion?.hasPendingDeliveredWakes?.() === true;
+  } catch {
+    return false;
+  }
 }
 
 export function consumeNativeDeliveredWakes(): DeliveredNativeWake[] {
