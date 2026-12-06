@@ -157,6 +157,10 @@ class MainActivity : AppCompatActivity() {
             mediaPlaybackRequiresUserGesture = false
             allowFileAccess = false
             userAgentString = "$userAgentString FloatShell/$VERSION"
+            // 允许 HTTPS 页面请求 HTTP 子资源。Chrome 浏览器对 127.0.0.1/localhost 有混合内容豁免，
+            // 但 WebView 不做该豁免——不放开的话，GGateway 这类本机反代（http://127.0.0.1:18080）
+            // 会被直接拦截，fetch 报 "Failed to fetch"。壳只加载自家 HTTPS 站点，风险可控。
+            mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         }
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false)
