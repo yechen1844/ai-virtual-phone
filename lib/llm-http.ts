@@ -37,14 +37,12 @@ function isLoopbackUrl(url: string): boolean {
 }
 
 /** 把本机反代（GGGateway 等）在浏览器里被混合内容/PNA 拦截的 Failed to fetch 翻译成可读错误 */
-function explainLocalGatewayFailure(payload: LlmRequestPayload): Error | null {
-    if (!isLoopbackUrl(payload.url)) return null;
+export function explainLocalGatewayFetchFailure(url: string): string | null {
+    if (!isLoopbackUrl(url)) return null;
     if (typeof window === "undefined" || window.location.protocol !== "https:") return null;
-    return new Error(
-        "无法直连本机 API（" + payload.url + "）：本页是 HTTPS，浏览器/WebView 拦截了向本机 HTTP 地址的请求（混合内容策略）。"
+    return "无法直连本机 API（" + url + "）：本页是 HTTPS，浏览器/WebView 拦截了向本机 HTTP 地址的请求（混合内容策略）。"
         + "请使用最新版安卓壳打开 Float（壳已放开该限制）；或在 GGGateway 中确认服务已启动。"
-        + "普通浏览器（Chrome/Safari）打开的网页版 Float 无法调用 127.0.0.1，属于浏览器强策略，无法绕过。",
-    );
+        + "普通浏览器（Chrome/Safari）打开的网页版 Float 无法调用 127.0.0.1，属于浏览器强策略，无法绕过。";
 }
 
 function waitForRetry(ms: number, signal?: AbortSignal): Promise<void> {
@@ -109,8 +107,8 @@ export async function fetchLlmPayload(
             // 用户主动停止 / 超时取消：不重试
             if (isAbortLike(error) || isLastAttempt) throw error;
             // 本机反代被浏览器安全策略拦截：重试毫无意义，直接给出可读错误
-            const explained = explainLocalGatewayFailure(payload);
-            if (explained) throw explained;
+            const explained = explainLocalGatewayFetchFailure(payload.url);
+            if (explained) throw new Error(explained);
             console.warn(`[LLM] request failed, retry ${attempt}/${attempts - 1}`, error);
         }
         await waitForRetry(

@@ -5,6 +5,7 @@
 import type { ApiConfig } from "./settings-types";
 import { pushApiLog } from "./api-log-store";
 import { loadApiConfigs } from "./settings-storage";
+import { explainLocalGatewayFetchFailure } from "./llm-http";
 
 const SIMPLE_ANTHROPIC_AUTO_MAX_TOKENS = 8192;
 /** simpleLLMCall 默认请求超时：LLM 挂起时终止并报错，避免生成任务无限等待。 */
@@ -271,7 +272,11 @@ export async function simpleLLMCall(
                 body: JSON.stringify({ url: fetchUrl, headers, body }),
                 signal,
             })
-            : await fetch(fetchUrl, { method: "POST", headers, body, signal });
+            : await fetch(fetchUrl, { method: "POST", headers, body, signal }).catch((err: unknown) => {
+                // 本机反代被浏览器/WebView 混合内容策略拦截时给出可读错误
+                const explained = explainLocalGatewayFetchFailure(fetchUrl);
+                throw explained ? new Error(explained) : err;
+            });
 
         if (!res.ok) {
             const errText = await res.text().catch(() => "");
