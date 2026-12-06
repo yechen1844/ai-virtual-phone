@@ -38,14 +38,14 @@
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-feature android:name="android.hardware.sensor.stepcounter" android:required="false" />
 
+    <!-- 必须允许明文：GGGateway 等本机反代走 http://127.0.0.1:18080。
+         只有这里放开才真正生效——WebView 的 mixedContentMode 只是浏览器层，
+         系统层默认（targetSdk≥28）拦截一切 HTTP，连 loopback 也拦。 -->
     <application
         android:label="@string/app_name"
         android:icon="@drawable/appicon"
         android:allowBackup="true"
         android:supportsRtl="true"
-        <!-- 必须允许明文：GGGateway 等本机反代走 http://127.0.0.1:18080。
-             只有这里放开才真正生效——WebView 的 mixedContentMode 只是浏览器层，
-             系统层默认（targetSdk≥28）拦截一切 HTTP，连 loopback 也拦。 -->
         android:usesCleartextTraffic="true"
         android:theme="@style/Theme.FloatShell">
 
