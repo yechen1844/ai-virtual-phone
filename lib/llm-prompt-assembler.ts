@@ -85,6 +85,7 @@ export interface AssemblerInput {
     vnCurrentBeat?: string;                // current beat title+description for {{vnCurrentBeat}} macro
     affinity?: string;                     // character's affinity toward user (0-100) for {{affinity}} macro
     realPhoneContext?: string;             // real phone state from FloatCompanion for {{realPhoneContext}} macro
+    commitStepBaseline?: boolean;          // only advance reported step baseline on real sends
     tools?: string;                          // formatted tool definitions for {{tools}} macro
     cocreateWriteActions?: string;           // full co-create action set for {{cocreateWriteActions}} macro (write mode)
     cocreateReadActions?: string;            // read-only co-create action set for {{cocreateReadActions}} macro (discuss mode)
@@ -879,7 +880,9 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
         engine.vnBeats = input.vnBeats ?? "";
         engine.vnCurrentBeat = input.vnCurrentBeat ?? "";
         engine.affinity = input.affinity ?? "";
-        engine.realPhoneContext = input.realPhoneContext ?? buildRealPhoneContextForPrompt(input.userIdentity?.name?.trim());
+        engine.realPhoneContext = input.realPhoneContext ?? buildRealPhoneContextForPrompt(input.userIdentity?.name?.trim(), {
+            commitStepBaseline: input.commitStepBaseline,
+        });
         engine.tools = input.tools ?? "";
         engine.cocreateWriteActions = input.cocreateWriteActions ?? "";
         engine.cocreateReadActions = input.cocreateReadActions ?? "";

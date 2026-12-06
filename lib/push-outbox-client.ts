@@ -1,7 +1,8 @@
 // 离线推送·回端合并：App 打开/回前台时拉取服务端生成的原始输出，
 // 用客户端同一条解析管线（输出正则 → parseAndSaveResponse）落进聊天记录。
 
-import { parseAndSaveResponse, scheduleFollowUp } from "./follow-up-service";
+import { parseAndSaveResponse, reconcileNativeDeliveredWakes, scheduleFollowUp } from "./follow-up-service";
+import { isFloatCompanionNativeAvailable } from "./float-companion";
 import { applyOutputRegex } from "./llm-prompt-assembler";
 import type { RegexConfig } from "./settings-types";
 import { stripHallucinatedTimestamps } from "./llm-provider-adapter";
@@ -127,6 +128,10 @@ export async function consumeServerOutbox(options?: { silent?: boolean; force?: 
     let consumedAnyThisPass = 0;
     const affectedSessions = new Set<string>();
     try {
+        // 回前台或被通知唤醒时，先保证安卓原生后台消息全部合并进本地聊天室，再拉取个人云 outbox 做去重，避免两头重复落账
+        if (isFloatCompanionNativeAvailable()) {
+            await reconcileNativeDeliveredWakes();
+        }
         // 共享回传箱已停用，只读取用户自己的 Supabase。
         const sources: Array<"personal" | "shared"> = ["personal"];
         const handledTriggerKeys = new Set<string>();

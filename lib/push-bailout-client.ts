@@ -85,6 +85,12 @@ function maybeAppendCallInvite(llmMessages: LLMMessage[], characterId: string): 
 
 /** 追问兜底宽限：本地触发开始后有心跳续约，宽限只需覆盖「客户端整个死了」的场景。 */
 export const FOLLOWUP_BAILOUT_GRACE_MS = 15_000;
+/** APK 壳环境下由原生保活服务后台接管生成，宽限放宽到 90 秒给原生留出抢先续命/生成时间窗口。 */
+export const SHELL_BAILOUT_GRACE_MS = 90_000;
+
+function getBailoutGraceMs(): number {
+    return isShellLike() ? SHELL_BAILOUT_GRACE_MS : FOLLOWUP_BAILOUT_GRACE_MS;
+}
 
 /** 发送兜底租约：心跳每 30s 一跳把接管时刻推到 now+90s，为后台定时器降频留足抖动空间。 */
 export const REPLY_BAILOUT_LEASE_MS = 90_000;
@@ -270,7 +276,8 @@ export async function armFollowUpBailout(
     if (!bailoutEnabled()) return;
     try {
         if (!(await hasAccountPushSubscription())) return;
-        if (isWithinPushQuietHours(fireAt + FOLLOWUP_BAILOUT_GRACE_MS)) return; // 安静时段不打扰
+        const graceMs = getBailoutGraceMs();
+        if (isWithinPushQuietHours(fireAt + graceMs)) return; // 安静时段不打扰
         const session = loadChatSessions().find(s => s.id === sessionId);
         if (!session || session.isGroup) return; // 第一期只覆盖单聊追问
         const latestMessages = loadChatMessages(sessionId, 200);
@@ -308,7 +315,7 @@ export async function armFollowUpBailout(
             body: JSON.stringify({
                 triggerKey: `followup:${sessionId}:${count}`,
                 kind: "followup",
-                executeAt: new Date(fireAt + FOLLOWUP_BAILOUT_GRACE_MS).toISOString(),
+                executeAt: new Date(fireAt + graceMs).toISOString(),
                 payload: {
                     request: {
                         url: request.url,
@@ -471,7 +478,7 @@ export async function armIdleReconnectBailout(rule: IdleReconnectRule): Promise<
         const posted = await postBailoutJob({
             triggerKey,
             kind: "timed_task",
-            executeAtMs: fireAt + 15_000,
+            executeAtMs: fireAt + getBailoutGraceMs(),
             request,
             notifyTitle: character.name,
             weixinBotId,
@@ -532,7 +539,7 @@ export async function armTimedWakeBailout(schedule: TimedWakeSchedule): Promise<
         const posted = await postBailoutJob({
             triggerKey: `timedwake:${schedule.id}`,
             kind: "timed_task",
-            executeAtMs: schedule.fireAt + 15_000,
+            executeAtMs: schedule.fireAt + getBailoutGraceMs(),
             request,
             notifyTitle: character.name,
             weixinBotId,
@@ -589,7 +596,7 @@ export async function armScheduleReminderBailout(note: ScheduleNote): Promise<Ba
         const posted = await postBailoutJob({
             triggerKey: `snote:${note.id}`,
             kind: "timed_task",
-            executeAtMs: fireMs + 15_000,
+            executeAtMs: fireMs + getBailoutGraceMs(),
             request,
             notifyTitle: character.name,
             weixinBotId,

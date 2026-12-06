@@ -60,6 +60,9 @@ import {
     consumeNativeDeliveredWakes,
     hasNativePendingDeliveredWakes,
     isFloatCompanionNativeAvailable,
+    isNativeBackgroundGenerating,
+    isNativeBackgroundTakingOver,
+    isNativeKeepAliveServiceActive,
     loadPetConfig,
     takeRealPhoneScreenshot,
     toPetBubbleItem,
@@ -335,6 +338,12 @@ export async function requestBackgroundChatReply(sessionId: string): Promise<{ o
     }
 }
 
+/** 仅清理未发送的追问链及追问云兜底，不重置冷场重连计数（供 AI 主动消息合流时使用）。 */
+export function cancelFollowUpChainOnly(sessionId: string) {
+    clearFollowUpSchedule(sessionId);
+    cancelFollowUpBailout(sessionId);
+}
+
 /** Cancel any pending follow-up for a session (called when user sends a message). */
 export function cancelFollowUp(sessionId: string) {
     clearFollowUpSchedule(sessionId);
@@ -465,13 +474,20 @@ async function saveBackgroundCompletionRounds(
 
 export function pollSchedules() {
     try {
-        if (isReconcilingNativeWakes || hasNativePendingDeliveredWakes()) {
-            // 原生后台（如锁屏期间）已触发并待合流时，先等 reconcileNativeDeliveredWakes 完成入库与旧预约清理，避免 Web 轮询抢跑再发一次
-            void reconcileNativeDeliveredWakes();
+        if (isReconcilingNativeWakes || hasNativePendingDeliveredWakes() || isNativeBackgroundGenerating()) {
+            // 原生后台（如锁屏/桌宠期间）正在生成或已触发待合流时，必须等原生完成且合流清完旧预约后再恢复 Web 轮询，避免并发重发
+            if (hasNativePendingDeliveredWakes()) {
+                void reconcileNativeDeliveredWakes();
+            }
+            return;
+        }
+        const now = Date.now();
+        if (isNativeKeepAliveServiceActive() && ((typeof document !== "undefined" && document.hidden) || isNativeBackgroundTakingOver())) {
+            // APK 切后台或锁屏且原生保活运行时，追问/定时/日程/冷场统一交由原生接管，前端仅保留原生未接管的经期关心
+            pollMenstrualPeriodCare(now);
             return;
         }
         const schedules = loadAllFollowUpSchedules();
-        const now = Date.now();
         for (const sched of schedules) {
             if (isFollowUpDisabledForSession(sched.sessionId)) {
                 clearFollowUpSchedule(sched.sessionId);
@@ -482,6 +498,7 @@ export function pollSchedules() {
                 if (remainSec % 10 === 0) console.log(`[FollowUp] Waiting: session=${sched.sessionId}, ${remainSec}s remaining`);
                 continue;
             }
+            if (now < scheduledOutboxGraceUntil) continue;
             if (firingSet.has(sched.sessionId)) continue; // already in-flight
             console.log(`[FollowUp] Firing now for session=${sched.sessionId}, count=${sched.count}`);
             fireFollowUp(sched); // intentionally not awaited — fire & forget
@@ -612,6 +629,7 @@ export function reconcileNativeDeliveredWakes(): Promise<void> {
         const delivered = consumeNativeDeliveredWakes();
         if (delivered.length === 0) return;
 
+        extendScheduledOutboxGrace();
         isReconcilingNativeWakes = true;
         try {
             delivered.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
@@ -715,9 +733,9 @@ export function reconcileNativeDeliveredWakes(): Promise<void> {
                     continue;
                 }
 
-                if (kind === "timed_wake" || kind === "pet_proactive") {
-                    cancelFollowUp(item.sessionId);
-                    resetIdleReconnectForSession(item.sessionId);
+                if (kind === "timed_wake" || kind === "pet_proactive" || kind === "idle_reconnect" || kind === "schedule_reminder") {
+                    // AI 主动发言只清理待发的旧追问，绝不重置“用户未回复时长/冷场连发计数”
+                    cancelFollowUpChainOnly(item.sessionId);
                 }
                 if (kind === "indulgence" && item.screenshotDataUrl && item.screenshotDataUrl.startsWith("data:image/")) {
                     const b64 = item.screenshotDataUrl.split(";base64,")[1];
@@ -881,9 +899,14 @@ async function runSyncTimedWakesToNativeOnce(): Promise<void> {
             characterId: string;
             charName: string;
             fireAt: number;
+            bailoutTriggerKey?: string;
             requestSpec: Awaited<ReturnType<typeof buildNativeRequestSpec>>;
         };
         const tasks: NativeTaskEntry[] = [];
+        const idleRuleIdsBySession: Record<string, string> = {};
+        for (const r of loadIdleReconnectRules()) {
+            if (r.sessionId && r.id) idleRuleIdsBySession[r.sessionId] = r.id;
+        }
 
         // 1. TimedWake
         for (const s of loadTimedWakeSchedules()) {
@@ -906,6 +929,7 @@ async function runSyncTimedWakesToNativeOnce(): Promise<void> {
                     characterId: s.characterId,
                     charName: charNameOf(s.characterId),
                     fireAt: s.fireAt,
+                    bailoutTriggerKey: `timedwake:${s.id}`,
                     requestSpec: spec,
                 });
                 await yieldUiFrame();
@@ -935,6 +959,7 @@ async function runSyncTimedWakesToNativeOnce(): Promise<void> {
                     characterId: sess.contactId,
                     charName: charNameOf(sess.contactId),
                     fireAt: f.fireAt,
+                    bailoutTriggerKey: `followup:${f.sessionId}:${count}`,
                     requestSpec: spec,
                 });
                 await yieldUiFrame();
@@ -975,6 +1000,7 @@ async function runSyncTimedWakesToNativeOnce(): Promise<void> {
                     characterId: rule.characterId,
                     charName: charNameOf(rule.characterId),
                     fireAt: nextDueAt,
+                    bailoutTriggerKey: `idle:${rule.id}:${effectiveConsecutive}`,
                     requestSpec: spec,
                 });
                 await yieldUiFrame();
@@ -1007,6 +1033,7 @@ async function runSyncTimedWakesToNativeOnce(): Promise<void> {
                     characterId: note.characterId,
                     charName: charNameOf(note.characterId),
                     fireAt: atMs,
+                    bailoutTriggerKey: `snote:${note.id}`,
                     requestSpec: spec,
                 });
                 await yieldUiFrame();
@@ -1079,6 +1106,7 @@ async function runSyncTimedWakesToNativeOnce(): Promise<void> {
 
         const bundleSig = JSON.stringify({
             tasks,
+            idleRuleIdsBySession,
             ...(petProactive ? { petProactive } : {}),
             ...(petDirectChat ? { petDirectChat } : {}),
             ...(indulgenceSpec ? { indulgenceSpec } : {}),
@@ -1091,6 +1119,7 @@ async function runSyncTimedWakesToNativeOnce(): Promise<void> {
             window.FloatCompanion!.saveNativeBgBundleJson(JSON.stringify({
                 builtAt: bundleBuiltAt,
                 tasks,
+                idleRuleIdsBySession,
                 ...(petProactive ? { petProactive } : {}),
                 ...(petDirectChat ? { petDirectChat } : {}),
                 ...(indulgenceSpec ? { indulgenceSpec } : {}),

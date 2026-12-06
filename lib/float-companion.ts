@@ -62,6 +62,7 @@ export interface RealPhoneState {
   usageStatsGranted?: boolean;
   stepPermissionGranted?: boolean;
   todaySteps?: number;
+  todayStepsDelta?: number;
 }
 
 export interface AppUsageEntry {
@@ -139,6 +140,10 @@ interface NativeFloatCompanion {
   saveNativeBgBundleJson(json: string): void;
   saveLlmConfigJson(json: string): void;
   hasPendingDeliveredWakes?(): boolean;
+  isNativeBgGenerating?(): boolean;
+  isNativeKeepAliveActive?(): boolean;
+  isNativeBackgroundActive?(): boolean;
+  commitReportedSteps?(steps: number): void;
   consumeDeliveredWakesJson(): string;
   clearPendingNativeTurnsBefore?(cutoffMs: number): void;
   sendPetReplyBubblesJson(json: string): void;
@@ -305,6 +310,33 @@ export function hasNativePendingDeliveredWakes(): boolean {
   if (!isFloatCompanionNativeAvailable()) return false;
   try {
     return window.FloatCompanion?.hasPendingDeliveredWakes?.() === true;
+  } catch {
+    return false;
+  }
+}
+
+export function isNativeBackgroundGenerating(): boolean {
+  if (!isFloatCompanionNativeAvailable()) return false;
+  try {
+    return window.FloatCompanion?.isNativeBgGenerating?.() === true;
+  } catch {
+    return false;
+  }
+}
+
+export function isNativeKeepAliveServiceActive(): boolean {
+  if (!isFloatCompanionNativeAvailable()) return false;
+  try {
+    return window.FloatCompanion?.isNativeKeepAliveActive?.() === true;
+  } catch {
+    return false;
+  }
+}
+
+export function isNativeBackgroundTakingOver(): boolean {
+  if (!isFloatCompanionNativeAvailable()) return false;
+  try {
+    return window.FloatCompanion?.isNativeBackgroundActive?.() === true;
   } catch {
     return false;
   }
@@ -499,7 +531,10 @@ export function inspectRealApp(
  * 构建用于注入预设条目的 {{realPhoneContext}} 文本。
  * 仅在真正组装提示词时按需抓取一次屏幕文字，日常零扫屏开销。
  */
-export function buildRealPhoneContextForPrompt(userName?: string): string {
+export function buildRealPhoneContextForPrompt(
+  userName?: string,
+  options?: { commitStepBaseline?: boolean },
+): string {
   const st = getRealPhoneState(true);
   if (!st || !st.accessibilityReady) return "";
   const who = userName?.trim() || "{{user}}";
@@ -515,7 +550,15 @@ export function buildRealPhoneContextForPrompt(userName?: string): string {
     lines.push(`- 手机电量：${st.battery}%${st.charging ? "（充电中）" : ""}`);
   }
   if (typeof st.todaySteps === "number" && st.todaySteps >= 0 && st.stepPermissionGranted) {
-    lines.push(`- 今日步数：${st.todaySteps} 步`);
+    const delta = typeof st.todayStepsDelta === "number" && Number.isFinite(st.todayStepsDelta)
+      ? Math.max(0, Math.floor(st.todayStepsDelta))
+      : 0;
+    lines.push(`- 今日步数：${st.todaySteps} 步（+${delta} 步）`);
+    if (options?.commitStepBaseline) {
+      try {
+        window.FloatCompanion?.commitReportedSteps?.(st.todaySteps);
+      } catch { /* ignore */ }
+    }
   }
   if (st.inQuietPeriod) {
     lines.push(`- 免打扰状态：${who}当前处于【上课/静音免打扰时段】，请保持安静，不要发起全屏来电提醒，用柔和文字气泡交流即可。`);

@@ -33,10 +33,14 @@ object FloatCompanionStore {
     private const val KEY_LAST_PROACTIVE_AT = "last_native_proactive_at"
     private const val KEY_PENDING_NATIVE_TURNS_JSON = "pending_native_pet_turns_json"
     private const val KEY_NATIVE_TURN_SEQ = "native_turn_seq"
+    private const val KEY_COMPLETED_BG_TASK_IDS_JSON = "completed_native_bg_task_ids_json"
+    private const val KEY_LAST_NATIVE_USER_CHAT_MAP_JSON = "last_native_user_chat_map_json"
     private const val KEY_STEP_DAY = "step_counter_day"
     private const val KEY_STEP_BASELINE = "step_counter_baseline"
     private const val KEY_STEP_LAST_RAW = "step_counter_last_raw"
     private const val KEY_STEP_CARRY_OFFSET = "step_counter_carry_offset"
+    private const val KEY_LAST_REPORTED_STEP_DAY = "last_reported_step_day"
+    private const val KEY_LAST_REPORTED_STEPS = "last_reported_steps"
 
     private fun prefs(ctx: Context): SharedPreferences =
         ctx.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -311,6 +315,32 @@ object FloatCompanionStore {
         return carryOffset + (lastRaw - baseline).coerceAtLeast(0)
     }
 
+    @Synchronized
+    fun peekStepDelta(ctx: Context, currentSteps: Int): Int {
+        if (currentSteps < 0) return 0
+        val sp = prefs(ctx)
+        val today = todayDateKey()
+        val savedDay = sp.getString(KEY_LAST_REPORTED_STEP_DAY, "") ?: ""
+        val prevSteps = if (savedDay == today) sp.getInt(KEY_LAST_REPORTED_STEPS, 0) else 0
+        return (currentSteps - prevSteps).coerceAtLeast(0)
+    }
+
+    @Synchronized
+    fun commitReportedSteps(ctx: Context, currentSteps: Int) {
+        if (currentSteps < 0) return
+        prefs(ctx).edit()
+            .putString(KEY_LAST_REPORTED_STEP_DAY, todayDateKey())
+            .putInt(KEY_LAST_REPORTED_STEPS, currentSteps)
+            .apply()
+    }
+
+    @Synchronized
+    fun consumeStepDelta(ctx: Context, currentSteps: Int, commit: Boolean): Int {
+        val delta = peekStepDelta(ctx, currentSteps)
+        if (commit) commitReportedSteps(ctx, currentSteps)
+        return delta
+    }
+
     // ── 原生后台主动消息队列 & 桌宠状态 ──
 
     fun saveNativeTimedWakesJson(ctx: Context, json: String) {
@@ -494,6 +524,56 @@ object FloatCompanionStore {
 
     fun setLastNativeProactiveAt(ctx: Context, ts: Long) {
         prefs(ctx).edit().putLong(KEY_LAST_PROACTIVE_AT, ts).apply()
+    }
+
+    @Synchronized
+    fun hasCompletedBgTask(ctx: Context, taskId: String): Boolean {
+        if (taskId.isBlank()) return false
+        val raw = prefs(ctx).getString(KEY_COMPLETED_BG_TASK_IDS_JSON, "[]") ?: "[]"
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return false
+        for (i in 0 until arr.length()) {
+            if (arr.optString(i) == taskId) return true
+        }
+        return false
+    }
+
+    @Synchronized
+    fun markCompletedBgTask(ctx: Context, taskId: String) {
+        if (taskId.isBlank()) return
+        val raw = prefs(ctx).getString(KEY_COMPLETED_BG_TASK_IDS_JSON, "[]") ?: "[]"
+        val arr = runCatching { JSONArray(raw) }.getOrElse { JSONArray() }
+        val kept = mutableListOf<String>()
+        for (i in 0 until arr.length()) {
+            val item = arr.optString(i)
+            if (item.isNotBlank() && item != taskId) kept.add(item)
+        }
+        kept.add(taskId)
+        val trimmed = JSONArray()
+        val start = (kept.size - 200).coerceAtLeast(0)
+        for (i in start until kept.size) {
+            trimmed.put(kept[i])
+        }
+        prefs(ctx).edit().putString(KEY_COMPLETED_BG_TASK_IDS_JSON, trimmed.toString()).apply()
+    }
+
+    @Synchronized
+    fun recordNativeUserChatAt(ctx: Context, sessionId: String, ts: Long) {
+        if (sessionId.isBlank() || ts <= 0L) return
+        val raw = prefs(ctx).getString(KEY_LAST_NATIVE_USER_CHAT_MAP_JSON, "{}") ?: "{}"
+        val obj = runCatching { JSONObject(raw) }.getOrElse { JSONObject() }
+        val prev = obj.optLong(sessionId, 0L)
+        if (ts > prev) {
+            obj.put(sessionId, ts)
+            prefs(ctx).edit().putString(KEY_LAST_NATIVE_USER_CHAT_MAP_JSON, obj.toString()).apply()
+        }
+    }
+
+    @Synchronized
+    fun getLastNativeUserChatAt(ctx: Context, sessionId: String): Long {
+        if (sessionId.isBlank()) return 0L
+        val raw = prefs(ctx).getString(KEY_LAST_NATIVE_USER_CHAT_MAP_JSON, "{}") ?: "{}"
+        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return 0L
+        return obj.optLong(sessionId, 0L)
     }
 
     @Synchronized

@@ -54,6 +54,12 @@ class KeepAliveService : Service() {
         fun stop(c: Context) {
             c.stopService(Intent(c, KeepAliveService::class.java))
         }
+
+        fun hasActiveBgTask(): Boolean =
+            instance?.firingTimedWakeIds?.isNotEmpty() == true
+
+        fun isBackgroundTakingOver(): Boolean =
+            instance?.let { !it.isAppForeground } == true
     }
 
     private var player: MediaPlayer? = null
@@ -369,6 +375,10 @@ class KeepAliveService : Service() {
         val userTs = System.currentTimeMillis()
         val userSeq = FloatCompanionStore.nextTurnSeq(this)
         val userSchedId = "pet_user:${userTs}_$userSeq"
+        val idleRuleId = resolveIdleRuleIdForSession(bundle, sessionId)
+
+        FloatCompanionStore.recordNativeUserChatAt(this, sessionId, userTs)
+        cancelCloudIdleAndFollowUpForPetChatAsync(sessionId, idleRuleId)
 
         networkExecutor.execute {
             val imageDataUrl = if (includeScreen && allowVision) captureScreenForPetSync() else ""
@@ -389,7 +399,7 @@ class KeepAliveService : Service() {
                 )
             }
 
-            val realHint = buildLivePhoneHint()
+            val realHint = buildLivePhoneHint(commitStepBaseline = true)
             val url = spec.optString("url").trim()
             val providerKind = spec.optString("providerKind", "openai-compatible")
             val headersObj = spec.optJSONObject("headers")
@@ -805,6 +815,7 @@ class KeepAliveService : Service() {
         val tasks = bundle.optJSONArray("tasks")
         var hasImminentTask = false
 
+        val bundleBuiltAt = bundle.optLong("builtAt", 0L)
         if (tasks != null) {
             for (i in 0 until tasks.length()) {
                 val item = tasks.optJSONObject(i) ?: continue
@@ -813,22 +824,44 @@ class KeepAliveService : Service() {
                 if (id.isBlank() || fireAt <= 0L) continue
                 if (fireAt <= now + 60_000L) hasImminentTask = true
                 if (fireAt > now) continue
-                if (completedBgTaskIds.contains(id) || !firingTimedWakeIds.add(id)) continue
+                if (completedBgTaskIds.contains(id) || FloatCompanionStore.hasCompletedBgTask(this, id)) continue
 
                 val kind = item.optString("kind", "timed_wake")
                 val ruleId = item.optString("ruleId", "")
                 val sessionId = item.optString("sessionId")
                 val characterId = item.optString("characterId")
                 val charName = item.optString("charName").ifBlank { "Char" }
+                val bailoutKey = item.optString("bailoutTriggerKey", "")
+                if ((kind == "idle_reconnect" || kind == "follow_up") && sessionId.isNotBlank()) {
+                    val lastNativeUserAt = FloatCompanionStore.getLastNativeUserChatAt(this, sessionId)
+                    if (lastNativeUserAt > 0L && (bundleBuiltAt <= 0L || lastNativeUserAt > bundleBuiltAt)) {
+                        // 用户已经在桌宠小窗发言过，打包前的旧冷场/追问任务立即作废
+                        completedBgTaskIds.add(id)
+                        FloatCompanionStore.markCompletedBgTask(this, id)
+                        continue
+                    }
+                }
+                if (kind == "idle_reconnect") {
+                    val lastNativeAt = FloatCompanionStore.getLastNativeProactiveAt(this)
+                    if (lastNativeAt > 0L && now - lastNativeAt < 60_000L) {
+                        continue
+                    }
+                }
+                if (!firingTimedWakeIds.add(id)) continue
+
                 val spec = item.optJSONObject("requestSpec")
                 if (spec == null) {
                     firingTimedWakeIds.remove(id)
                     continue
                 }
 
+                if (bailoutKey.isNotBlank()) {
+                    extendCloudBailoutLeaseAsync(bailoutKey)
+                }
+
                 networkExecutor.execute {
                     try {
-                        val realHint = buildLivePhoneHint()
+                        val realHint = buildLivePhoneHint(commitStepBaseline = true)
                         val (ok, replyOrErr) = executeProviderRequestSpec(
                             spec = spec,
                             extraUserHint = realHint,
@@ -838,6 +871,7 @@ class KeepAliveService : Service() {
                         )
                         if (ok && replyOrErr.isNotBlank()) {
                             completedBgTaskIds.add(id)
+                            FloatCompanionStore.markCompletedBgTask(this, id)
                             cancelCloudBailoutForNativeTask(kind, id, ruleId, sessionId)
                             val nowTs = System.currentTimeMillis()
                             val prefs = parseThinkingPrefsFromSpec(spec)
@@ -867,6 +901,7 @@ class KeepAliveService : Service() {
                         } else if (!ok) {
                             // 记录真实错误而不是静默吞掉，方便回小手机查看原因
                             completedBgTaskIds.add(id)
+                            FloatCompanionStore.markCompletedBgTask(this, id)
                             FloatCompanionStore.appendDeliveredWake(
                                 this, id, sessionId, characterId, "",
                                 kind = kind, ruleId = ruleId, errorText = replyOrErr,
@@ -893,7 +928,7 @@ class KeepAliveService : Service() {
         if (anchor <= 0L || now - anchor < intervalMs) return
 
         val proId = "pet_proactive:${anchor / 60_000L}"
-        if (completedBgTaskIds.contains(proId) || !firingTimedWakeIds.add(proId)) return
+        if (completedBgTaskIds.contains(proId) || FloatCompanionStore.hasCompletedBgTask(this, proId) || !firingTimedWakeIds.add(proId)) return
 
         val sessionId = petPro.optString("sessionId")
         val characterId = petPro.optString("characterId")
@@ -907,7 +942,7 @@ class KeepAliveService : Service() {
         networkExecutor.execute {
             try {
                 val elapsedMin = ((now - anchor) / 60_000L).coerceAtLeast(intervalMin.toLong())
-                val realHint = buildLivePhoneHint()
+                val realHint = buildLivePhoneHint(commitStepBaseline = true)
                 val proHint = buildString {
                     append("<pet_proactive>\n${userName}退到后台已经大约 ")
                     append(elapsedMin)
@@ -924,6 +959,7 @@ class KeepAliveService : Service() {
                 )
                 if (ok && replyOrErr.isNotBlank()) {
                     completedBgTaskIds.add(proId)
+                    FloatCompanionStore.markCompletedBgTask(this, proId)
                     val nowTs = System.currentTimeMillis()
                     val prefs = parseThinkingPrefsFromSpec(spec)
                     FloatCompanionStore.appendDeliveredWake(
@@ -950,6 +986,7 @@ class KeepAliveService : Service() {
                         outputRegexRules = prefs.outputRegexRules,
                     )
                 } else if (!ok) {
+                    FloatCompanionStore.markCompletedBgTask(this, proId)
                     FloatCompanionStore.setLastNativeProactiveAt(this, System.currentTimeMillis())
                     FloatCompanionStore.appendDeliveredWake(
                         this, proId, sessionId, characterId, "",
@@ -962,7 +999,7 @@ class KeepAliveService : Service() {
         }
     }
 
-    private fun buildLivePhoneHint(): String {
+    private fun buildLivePhoneHint(commitStepBaseline: Boolean = false): String {
         val pausedReading = FloatCompanionStore.isPausedReading(this)
         val curPkg = FloatAccessibilityService.currentPackage
         val curApp = FloatAccessibilityService.currentAppLabel.ifBlank { "" }
@@ -972,7 +1009,10 @@ class KeepAliveService : Service() {
         val txt = FloatAccessibilityService.screenText.take(300)
         val stepsLine = if (PhoneStatsAlarmHelper.hasStepPermission(this)) {
             val steps = FloatCompanionStore.getTodayRecordedSteps(this)
-            if (steps > 0) "\n- 今日步数：$steps 步" else ""
+            if (steps > 0) {
+                val delta = FloatCompanionStore.consumeStepDelta(this, steps, commitStepBaseline)
+                "\n- 今日步数：$steps 步（+$delta 步）"
+            } else ""
         } else {
             ""
         }
@@ -1082,6 +1122,22 @@ class KeepAliveService : Service() {
         val suffixHasUser = hasUserMessageFrom(bodyObj, providerKind, insertIdx)
         val hasPending = pendingTurns != null && pendingTurns.length() > 0
 
+        var latestPendingTs = 0L
+        if (hasPending) {
+            for (i in 0 until pendingTurns!!.length()) {
+                val ts = pendingTurns.optJSONObject(i)?.optLong("createdAt", 0L) ?: 0L
+                if (ts > latestPendingTs) latestPendingTs = ts
+            }
+        }
+        val effectiveHint = if (latestPendingTs > 0L) {
+            val actualElapsedMin = maxOf(1L, (System.currentTimeMillis() - latestPendingTs) / 60_000L)
+            rewriteStaleSilenceMinutesInSuffix(bodyObj, providerKind, insertIdx, actualElapsedMin)
+            val syncNote = "<pet_chat_sync_note>\n你们约 $actualElapsedMin 分钟前刚刚在悬浮桌宠小窗里实时聊过天（已附在上方近期对话中），请自然衔接桌宠聊过的内容，不要忽略刚聊过的话题，也不要说好几个小时没联系。\n</pet_chat_sync_note>"
+            if (extraUserHint.isNotBlank()) "$extraUserHint\n\n$syncNote" else syncNote
+        } else {
+            extraUserHint
+        }
+
         if (hasPending) {
             if (insertIdx >= 0 && suffixHasUser) {
                 spliceBodyAtIndex(bodyObj, providerKind, insertIdx) { target ->
@@ -1093,8 +1149,8 @@ class KeepAliveService : Service() {
                         prefs = prefs,
                     )
                 }
-                if (imageDataUrl.isNotBlank() || extraUserHint.isNotBlank()) {
-                    injectUserHintIntoBody(bodyObj, providerKind, extraUserHint, imageDataUrl)
+                if (imageDataUrl.isNotBlank() || effectiveHint.isNotBlank()) {
+                    injectUserHintIntoBody(bodyObj, providerKind, effectiveHint, imageDataUrl)
                 }
             } else if (insertIdx >= 0) {
                 var hintHandledInSplice = false
@@ -1106,13 +1162,13 @@ class KeepAliveService : Service() {
                         skipImages = imageDataUrl.isNotBlank(),
                         prefs = prefs,
                     )
-                    if (imageDataUrl.isNotBlank() || (extraUserHint.isNotBlank() && isLastBodyMessageAssistant(target, providerKind))) {
-                        appendTurnToBody(target, providerKind, "user", extraUserHint, imageDataUrl)
+                    if (imageDataUrl.isNotBlank() || (effectiveHint.isNotBlank() && isLastBodyMessageAssistant(target, providerKind))) {
+                        appendTurnToBody(target, providerKind, "user", effectiveHint, imageDataUrl)
                         hintHandledInSplice = true
                     }
                 }
-                if (!hintHandledInSplice && extraUserHint.isNotBlank()) {
-                    injectUserHintIntoBody(bodyObj, providerKind, extraUserHint)
+                if (!hintHandledInSplice && effectiveHint.isNotBlank()) {
+                    injectUserHintIntoBody(bodyObj, providerKind, effectiveHint)
                 }
             } else {
                 appendPendingTurnsToBody(
@@ -1123,24 +1179,24 @@ class KeepAliveService : Service() {
                     prefs = prefs,
                 )
                 if (imageDataUrl.isNotBlank()) {
-                    appendTurnToBody(bodyObj, providerKind, "user", extraUserHint, imageDataUrl)
-                } else if (extraUserHint.isNotBlank()) {
+                    appendTurnToBody(bodyObj, providerKind, "user", effectiveHint, imageDataUrl)
+                } else if (effectiveHint.isNotBlank()) {
                     if (isLastBodyMessageAssistant(bodyObj, providerKind)) {
-                        appendTurnToBody(bodyObj, providerKind, "user", extraUserHint, "")
+                        appendTurnToBody(bodyObj, providerKind, "user", effectiveHint, "")
                     } else {
-                        injectUserHintIntoBody(bodyObj, providerKind, extraUserHint)
+                        injectUserHintIntoBody(bodyObj, providerKind, effectiveHint)
                     }
                 }
             }
         } else {
             if (imageDataUrl.isNotBlank()) {
                 if (suffixHasUser) {
-                    injectUserHintIntoBody(bodyObj, providerKind, extraUserHint, imageDataUrl)
+                    injectUserHintIntoBody(bodyObj, providerKind, effectiveHint, imageDataUrl)
                 } else {
-                    appendTurnToBody(bodyObj, providerKind, "user", extraUserHint, imageDataUrl)
+                    appendTurnToBody(bodyObj, providerKind, "user", effectiveHint, imageDataUrl)
                 }
-            } else if (extraUserHint.isNotBlank()) {
-                injectUserHintIntoBody(bodyObj, providerKind, extraUserHint)
+            } else if (effectiveHint.isNotBlank()) {
+                injectUserHintIntoBody(bodyObj, providerKind, effectiveHint)
             }
         }
 
@@ -2545,6 +2601,101 @@ class KeepAliveService : Service() {
         }
     }
 
+    private fun resolveIdleRuleIdForSession(bundle: JSONObject, sessionId: String): String {
+        if (sessionId.isBlank()) return ""
+        val bySession = bundle.optJSONObject("idleRuleIdsBySession")
+        val direct = bySession?.optString(sessionId, "")?.trim().orEmpty()
+        if (direct.isNotEmpty()) return direct
+        val tasks = bundle.optJSONArray("tasks") ?: return ""
+        for (i in 0 until tasks.length()) {
+            val t = tasks.optJSONObject(i) ?: continue
+            if (t.optString("kind") == "idle_reconnect" && t.optString("sessionId") == sessionId) {
+                val r = t.optString("ruleId").trim()
+                if (r.isNotEmpty()) return r
+            }
+        }
+        return ""
+    }
+
+    private fun rewriteStaleSilenceMinutesInSuffix(
+        bodyObj: JSONObject,
+        providerKind: String,
+        insertIdx: Int,
+        actualMinutes: Long,
+    ) {
+        val key = if (providerKind == "gemini") "contents" else "messages"
+        val arr = bodyObj.optJSONArray(key) ?: return
+        val start = if (insertIdx >= 0 && insertIdx < arr.length()) insertIdx else 0
+        val rx = Regex("""(距离你和[^。\n]*?上一次说话已经过了\s*)\d+(\s*分钟)""")
+        fun patchText(raw: String): String =
+            if (raw.contains("上一次说话已经过了")) rx.replace(raw) { m -> "${m.groupValues[1]}$actualMinutes${m.groupValues[2]}" } else raw
+
+        for (i in start until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val contentKey = if (providerKind == "gemini") "parts" else "content"
+            val c = item.opt(contentKey)
+            if (c is String) {
+                val updated = patchText(c)
+                if (updated != c) item.put(contentKey, updated)
+            } else if (c is JSONArray) {
+                for (j in 0 until c.length()) {
+                    val block = c.optJSONObject(j) ?: continue
+                    if (block.isNull("text")) continue
+                    val origText = block.opt("text") as? String ?: continue
+                    val updated = patchText(origText)
+                    if (updated != origText) block.put("text", updated)
+                }
+            }
+        }
+    }
+
+    private fun readPersonalCloudCredentials(): Pair<String, String>? {
+        val sp = getSharedPreferences("float_supabase", Context.MODE_PRIVATE)
+        val url = sp.getString("url", "")?.trim()?.trimEnd('/') ?: ""
+        val key = sp.getString("key", "")?.trim() ?: ""
+        if (url.isBlank() || key.isBlank()) return null
+        return Pair(url, key)
+    }
+
+    private fun sendPersonalCloudJobsRequest(method: String, payload: JSONObject) {
+        val (url, key) = readPersonalCloudCredentials() ?: return
+        val endpoint = "$url/functions/v1/ai-phone-push?action=jobs"
+        val reqBody = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+        val builder = Request.Builder()
+            .url(endpoint)
+            .header("x-ai-phone-service-key", key)
+            .header("Content-Type", "application/json")
+        when (method) {
+            "PATCH" -> builder.patch(reqBody)
+            "DELETE" -> builder.delete(reqBody)
+            else -> return
+        }
+        runCatching {
+            httpClient.newCall(builder.build()).enqueue(object : okhttp3.Callback {
+                override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {}
+                override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                    response.close()
+                }
+            })
+        }
+    }
+
+    /** 原生刚接手执行某条主动任务时，先给个人云同一预约续命推迟 90 秒，防止原生生成期间云端 15 秒抢跑撞车 */
+    private fun extendCloudBailoutLeaseAsync(triggerKey: String) {
+        if (triggerKey.isBlank()) return
+        sendPersonalCloudJobsRequest("PATCH", JSONObject().put("triggerKey", triggerKey))
+    }
+
+    /** 桌宠小窗由用户发消息时，同步撤销个人云上带着旧历史快照的冷场重连和追问兜底 */
+    private fun cancelCloudIdleAndFollowUpForPetChatAsync(sessionId: String, idleRuleId: String) {
+        if (sessionId.isNotBlank()) {
+            sendPersonalCloudJobsRequest("DELETE", JSONObject().put("triggerPrefix", "followup:$sessionId:"))
+        }
+        if (idleRuleId.isNotBlank()) {
+            sendPersonalCloudJobsRequest("DELETE", JSONObject().put("triggerPrefix", "idle:$idleRuleId:"))
+        }
+    }
+
     /** 原生后台先发出主动消息时，异步撤销个人云同一预约，避免十余秒后云端离线推送重复补发 */
     private fun cancelCloudBailoutForNativeTask(
         kind: String,
@@ -2552,11 +2703,6 @@ class KeepAliveService : Service() {
         ruleId: String,
         sessionId: String,
     ) {
-        val sp = getSharedPreferences("float_supabase", Context.MODE_PRIVATE)
-        val url = sp.getString("url", "")?.trim()?.trimEnd('/') ?: ""
-        val key = sp.getString("key", "")?.trim() ?: ""
-        if (url.isBlank() || key.isBlank()) return
-
         val payload = JSONObject()
         when (kind) {
             "timed_wake", "schedule_reminder" -> payload.put("triggerKey", taskId)
@@ -2564,23 +2710,7 @@ class KeepAliveService : Service() {
             "follow_up" -> if (sessionId.isNotBlank()) payload.put("triggerPrefix", "followup:$sessionId:") else return
             else -> return
         }
-
-        val endpoint = "$url/functions/v1/ai-phone-push?action=jobs"
-        val reqBody = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
-        val request = Request.Builder()
-            .url(endpoint)
-            .delete(reqBody)
-            .header("x-ai-phone-service-key", key)
-            .header("Content-Type", "application/json")
-            .build()
-        runCatching {
-            httpClient.newCall(request).enqueue(object : okhttp3.Callback {
-                override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {}
-                override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
-                    response.close()
-                }
-            })
-        }
+        sendPersonalCloudJobsRequest("DELETE", payload)
     }
 
     // ── 通知 ──

@@ -144,6 +144,7 @@ class FloatCompanionBridge(
         val usageGranted = PhoneStatsAlarmHelper.hasUsageStatsPermission(context)
         val stepGranted = PhoneStatsAlarmHelper.hasStepPermission(context)
         val todaySteps = if (stepGranted) FloatCompanionStore.getTodayRecordedSteps(context) else 0
+        val todayStepsDelta = if (stepGranted) FloatCompanionStore.peekStepDelta(context, todaySteps) else 0
 
         return JSONObject().apply {
             put("accessibilityReady", svc != null)
@@ -163,6 +164,7 @@ class FloatCompanionBridge(
             put("usageStatsGranted", usageGranted)
             put("stepPermissionGranted", stepGranted)
             put("todaySteps", todaySteps)
+            put("todayStepsDelta", todayStepsDelta)
         }.toString()
     }
 
@@ -373,6 +375,23 @@ class FloatCompanionBridge(
     @JavascriptInterface
     fun hasPendingDeliveredWakes(): Boolean =
         FloatCompanionStore.hasPendingDeliveredWakes(context)
+
+    @JavascriptInterface
+    fun isNativeBgGenerating(): Boolean =
+        KeepAliveService.hasActiveBgTask()
+
+    @JavascriptInterface
+    fun isNativeKeepAliveActive(): Boolean =
+        KeepAliveService.instance != null
+
+    @JavascriptInterface
+    fun isNativeBackgroundActive(): Boolean =
+        KeepAliveService.isBackgroundTakingOver()
+
+    @JavascriptInterface
+    fun commitReportedSteps(steps: Int) {
+        FloatCompanionStore.commitReportedSteps(context, steps)
+    }
 
     @JavascriptInterface
     fun consumeDeliveredWakesJson(): String =

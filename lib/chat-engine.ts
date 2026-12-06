@@ -450,6 +450,8 @@ export type ChatPromptBuildOptions = {
     skipRemoteVisionFetch?: boolean;
     /** 处于桌面悬浮宠（桌宠）对话/提醒模式下：向提示词说明当前身份形态与简短气泡风格 */
     floatPetMode?: boolean;
+    /** 仅真正发起对话生成时置 true：更新本地“上一轮已上报步数”基准；预览/后台同步置 false */
+    commitStepBaseline?: boolean;
 };
 
 function matchesPromptProfileRef(prompt: { identifier: string; name?: string }, refs: Set<string>): boolean {
@@ -2262,6 +2264,7 @@ export async function buildChatPromptMessages(
         nativeToolHistory: usesNativeActions,
         groupBackground: options?.groupBackground,
         floatPetMode: options?.floatPetMode,
+        commitStepBaseline: options?.commitStepBaseline,
     });
     if (promptProfile?.output === "plain_text") {
         llmMessages.push({
@@ -2339,6 +2342,7 @@ export async function generateOfflineChatCompletion(
         {
             appTags: ["chat", "offline"],
             excludeOfflineSessionId: session.id,
+            commitStepBaseline: true,
         },
     );
     const summaryTag = preset?.story_summary_tag?.trim() || "summary";
@@ -2732,7 +2736,11 @@ export async function generateChatCompletion(
     options?: ChatPromptBuildOptions & { signal?: AbortSignal },
     callbacks?: ChatCompletionCallbacks,
 ): Promise<ChatCompletionResult> {
-    const { llmMessages, character, config, preset, regexes, userIdentity, toolsEnabled } = await buildChatPromptMessages(session, history, options);
+    const { llmMessages, character, config, preset, regexes, userIdentity, toolsEnabled } = await buildChatPromptMessages(
+        session,
+        history,
+        { ...options, commitStepBaseline: options?.commitStepBaseline ?? true },
+    );
     const requestAppTags = mergeAppTags(options?.appTags, options?.promptProfile?.appTags, options?.appId ?? "chat");
 
     console.log(`[ComplexMemory:DIAG] 路径判断 toolsEnabled=${String(toolsEnabled)} nativeProtocol=${String(nativeToolProtocolForConfig(config))} enabledTools=${String(getEnabledTools(options?.appId ?? "chat").length)}`);
