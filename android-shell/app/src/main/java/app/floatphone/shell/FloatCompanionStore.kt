@@ -41,9 +41,17 @@ object FloatCompanionStore {
     private const val KEY_STEP_CARRY_OFFSET = "step_counter_carry_offset"
     private const val KEY_LAST_REPORTED_STEP_DAY = "last_reported_step_day"
     private const val KEY_LAST_REPORTED_STEPS = "last_reported_steps"
+    private const val KEY_NO_AUDIO_KEEP_ALIVE = "no_audio_keep_alive"
 
     private fun prefs(ctx: Context): SharedPreferences =
         ctx.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun isNoAudioKeepAlive(ctx: Context): Boolean =
+        prefs(ctx).getBoolean(KEY_NO_AUDIO_KEEP_ALIVE, false)
+
+    fun setNoAudioKeepAlive(ctx: Context, enabled: Boolean) {
+        prefs(ctx).edit().putBoolean(KEY_NO_AUDIO_KEEP_ALIVE, enabled).apply()
+    }
 
     fun isPausedReading(ctx: Context): Boolean =
         prefs(ctx).getBoolean(KEY_PAUSED_READING, false)
@@ -345,6 +353,7 @@ object FloatCompanionStore {
 
     fun saveNativeTimedWakesJson(ctx: Context, json: String) {
         prefs(ctx).edit().putString(KEY_TIMED_WAKES_JSON, json).apply()
+        NativeWakeAlarmScheduler.scheduleNext(ctx)
     }
 
     fun getNativeTimedWakes(ctx: Context): JSONArray {
@@ -512,6 +521,7 @@ object FloatCompanionStore {
     fun saveNativeBgBundleJson(ctx: Context, json: String) {
         // 不在此处按 builtAt 盲清 pendingNativeTurns；待合流队列只由 reconcileNativeDeliveredWakes 在吸收完 deliveredWakes 后按 maxDeliveredAt 精确清理
         prefs(ctx).edit().putString(KEY_BG_BUNDLE_JSON, json).apply()
+        NativeWakeAlarmScheduler.scheduleNext(ctx)
     }
 
     fun getNativeBgBundle(ctx: Context): JSONObject {

@@ -82,6 +82,41 @@ class FloatCompanionBridge(
     }
 
     @JavascriptInterface
+    fun canScheduleExactAlarms(): Boolean = NativeWakeAlarmScheduler.canScheduleExactAlarms(context)
+
+    @JavascriptInterface
+    fun openExactAlarmSettings() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val opened = runCatching {
+                val i = Intent(
+                    Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                    Uri.parse("package:${context.packageName}"),
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(i)
+            }.isSuccess
+            if (opened) return
+        }
+        runCatching {
+            val fallback = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:${context.packageName}"),
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(fallback)
+        }
+    }
+
+    @JavascriptInterface
+    fun isNoAudioKeepAlive(): Boolean = FloatCompanionStore.isNoAudioKeepAlive(context)
+
+    @JavascriptInterface
+    fun setNoAudioKeepAlive(enabled: Boolean) {
+        FloatCompanionStore.setNoAudioKeepAlive(context, enabled)
+        KeepAliveService.instance?.applyKeepAliveMode()
+        PushService.applyKeepAliveMode()
+        NativeWakeAlarmScheduler.scheduleNext(context)
+    }
+
+    @JavascriptInterface
     fun hasUsageStatsPermission(): Boolean = PhoneStatsAlarmHelper.hasUsageStatsPermission(context)
 
     @JavascriptInterface
@@ -161,6 +196,8 @@ class FloatCompanionBridge(
             put("screenOn", isInteractive)
             put("keepAliveRunning", KeepAliveService.instance != null)
             put("mediaSessionActive", KeepAliveService.isMediaSessionActive)
+            put("noAudioKeepAlive", FloatCompanionStore.isNoAudioKeepAlive(context))
+            put("exactAlarmGranted", NativeWakeAlarmScheduler.canScheduleExactAlarms(context))
             put("usageStatsGranted", usageGranted)
             put("stepPermissionGranted", stepGranted)
             put("todaySteps", todaySteps)

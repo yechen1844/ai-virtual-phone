@@ -528,6 +528,7 @@ export function createBuiltinPreset(): PresetConfig {
                     "<idle_wake_instruction>",
                     "{{timeContext}}",
                     "距离你和 {{user}} 上一次说话已经过了 {{silenceMinutes}} 分钟。现在是你自己想起来要主动联系 {{user}}——这不是被系统叫醒，而是你忽然想起了{{user}}；你可以主动发一条消息，也可以用工具选择先不发。",
+                    "若本轮附带了 [桌宠屏幕截图] 或 <real_phone_context>，可结合对方此刻的屏幕画面与正在使用的应用自然开启话题；若未附带截图，绝不要编造屏幕画面。",
                     "如果发送消息，内容必须自然，遵循chat_output_format的格式，不要机械复述旧话题，也不要说“系统提醒我”“我记了一下”之类的话。",
                     "{{statusRegionExampleLine}}",
                     "</idle_wake_instruction>",
@@ -603,8 +604,8 @@ export function createBuiltinPreset(): PresetConfig {
                 content: [
                     "<pet_proactive_instruction>",
                     "{{timeContext}}",
-                    "当前你在 {{user}} 的现实手机桌面以「桌宠」形态陪在对方身旁。结合 <real_phone_context> 里对方正在看的内容、最近对话或此刻时间，主动冒个泡和 {{user}} 说一两句自然简短的话。",
-                    "适合悬浮小气泡阅读，不要写长篇大论；不要说“系统提示我”“我在感知里看到”之类的出戏话；没看到的屏幕画面不要编造。",
+                    "当前你在 {{user}} 的现实手机桌面以「桌宠」形态陪在对方身旁。结合本轮附带的 [桌宠屏幕截图]、<real_phone_context> 里对方正在看的内容、最近对话或此刻时间，主动冒个泡和 {{user}} 说一两句自然简短的话。",
+                    "适合悬浮小气泡阅读，不要写长篇大论；不要说“系统提示我”“我在感知里看到”之类的出戏话；未附带截图或没看到的屏幕画面不要编造。",
                     "内容必须遵循chat_output_format。",
                     "{{statusRegionExampleLine}}",
                     "</pet_proactive_instruction>",

@@ -1210,7 +1210,39 @@ Deno.serve(async (req: Request) => {
           ? { ...idleRepeat, remaining: Number(idleRepeat.remaining) - 1 }
           : undefined,
       };
-      const nextPayload = { ...payload, merge: nextMerge };
+      const appendIdleRepeatContext = (
+        req: JobPayload["request"],
+        assistantReply: string,
+        waitMinutes: number,
+      ): JobPayload["request"] => {
+        const cleanedReply = assistantReply
+          .replace(/<\s*(?:think|thinking|thought)\b[^>]*>[\s\S]*?<\s*\/\s*(?:think|thinking|thought)\s*>/gi, "")
+          .trim();
+        if (!cleanedReply) return req;
+        const cloned = JSON.parse(JSON.stringify(req)) as JobPayload["request"];
+        const body = cloned.body;
+        const followText = `[对方仍未回复，距离你上一次主动发消息已经过去约 ${waitMinutes} 分钟。你刚才已经说过上面那些话，如果还要继续联系对方，请自然承接或换个角度，不要重复上一条的内容，也不要把更早的旧消息再回答一遍。]`;
+        if (cloned.providerKind === "gemini") {
+          const contents = Array.isArray(body.contents) ? [...(body.contents as Array<{ role?: string; parts?: Array<Record<string, unknown>> }>)] : [];
+          contents.push({ role: "model", parts: [{ text: cleanedReply }] });
+          contents.push({ role: "user", parts: [{ text: followText }] });
+          body.contents = contents;
+        } else if (cloned.providerKind === "anthropic") {
+          const msgs = Array.isArray(body.messages) ? [...(body.messages as Array<{ role?: string; content?: unknown }>)] : [];
+          msgs.push({ role: "assistant", content: [{ type: "text", text: cleanedReply }] });
+          msgs.push({ role: "user", content: [{ type: "text", text: followText }] });
+          body.messages = msgs;
+        } else {
+          const msgs = Array.isArray(body.messages) ? [...(body.messages as Array<{ role?: string; content?: unknown }>)] : [];
+          msgs.push({ role: "assistant", content: cleanedReply });
+          msgs.push({ role: "user", content: followText });
+          body.messages = msgs;
+        }
+        return cloned;
+      };
+      const waitMinutes = Math.max(1, Math.round(intervalMs / 60_000));
+      const nextRequest = appendIdleRepeatContext(payload.request, rawText, waitMinutes);
+      const nextPayload = { ...payload, request: nextRequest, merge: nextMerge };
       await rest("push_jobs", {
         method: "POST",
         body: JSON.stringify([{

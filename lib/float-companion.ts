@@ -59,6 +59,8 @@ export interface RealPhoneState {
   screenOn: boolean;
   keepAliveRunning: boolean;
   mediaSessionActive: boolean;
+  noAudioKeepAlive?: boolean;
+  exactAlarmGranted?: boolean;
   usageStatsGranted?: boolean;
   stepPermissionGranted?: boolean;
   todaySteps?: number;
@@ -111,6 +113,10 @@ interface NativeFloatCompanion {
   openOverlaySettings(): void;
   isIgnoringBatteryOptimizations(): boolean;
   requestIgnoreBatteryOptimization(): void;
+  canScheduleExactAlarms?(): boolean;
+  openExactAlarmSettings?(): void;
+  isNoAudioKeepAlive?(): boolean;
+  setNoAudioKeepAlive?(enabled: boolean): void;
   hasUsageStatsPermission?(): boolean;
   openUsageAccessSettings?(): void;
   getTodayAppUsageJson?(): string;

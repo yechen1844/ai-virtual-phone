@@ -697,7 +697,7 @@ function shouldUseServerProxy(baseUrl: string): boolean {
 
 function matchesSplitMarker(actualMarker: string | undefined, targetMarker: string | undefined): boolean {
     if (!actualMarker || !targetMarker) return false;
-    return actualMarker === targetMarker || actualMarker.startsWith(`${targetMarker} | `);
+    return actualMarker.split(" | ").includes(targetMarker);
 }
 
 function buildOpenAICompatibleRequest(

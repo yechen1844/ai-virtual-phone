@@ -629,6 +629,7 @@ export function reconcileNativeDeliveredWakes(): Promise<void> {
         const delivered = consumeNativeDeliveredWakes();
         if (delivered.length === 0) return;
 
+        let consumedAny = false;
         extendScheduledOutboxGrace();
         isReconcilingNativeWakes = true;
         try {
@@ -638,6 +639,7 @@ export function reconcileNativeDeliveredWakes(): Promise<void> {
             let maxDeliveredAt = 0;
 
             for (const item of delivered) {
+                consumedAny = true;
                 if (typeof item.createdAt === "number" && item.createdAt > maxDeliveredAt) {
                     maxDeliveredAt = item.createdAt;
                 }
@@ -737,16 +739,23 @@ export function reconcileNativeDeliveredWakes(): Promise<void> {
                     // AI 主动发言只清理待发的旧追问，绝不重置“用户未回复时长/冷场连发计数”
                     cancelFollowUpChainOnly(item.sessionId);
                 }
-                if (kind === "indulgence" && item.screenshotDataUrl && item.screenshotDataUrl.startsWith("data:image/")) {
+                if ((kind === "indulgence" || kind === "pet_proactive" || kind === "idle_reconnect")
+                    && item.screenshotDataUrl
+                    && item.screenshotDataUrl.startsWith("data:image/")) {
                     const b64 = item.screenshotDataUrl.split(";base64,")[1];
                     const mime = item.screenshotDataUrl.slice(5, item.screenshotDataUrl.indexOf(";"));
                     if (b64) {
                         try {
                             const stored = await storeMediaBase64(b64, mime || "image/jpeg");
+                            const shotCaption = kind === "indulgence"
+                                ? "（触发沉溺提醒，切回前瞥了一眼屏幕）"
+                                : kind === "idle_reconnect"
+                                    ? "（冷场主动联系前看了一眼屏幕）"
+                                    : "（桌宠主动冒泡前看了一眼屏幕）";
                             pushChatMessage({
                                 sessionId: item.sessionId,
                                 role: "user",
-                                content: "（触发沉溺提醒，切回前瞥了一眼屏幕）",
+                                content: shotCaption,
                                 mediaType: "image",
                                 mediaUrl: stored.ref,
                                 mediaData: { label: "桌宠屏幕截图", petScreenCapture: true, fromFloatPet: true },
@@ -759,7 +768,7 @@ export function reconcileNativeDeliveredWakes(): Promise<void> {
                 const { cleanedText, reasoningText } = extractAndStripSessionThinking(item.replyText, item.sessionId, {
                 runOutputRegex: true,
             });
-                const isFloatPetTurn = kind === "pet_assistant" || kind === "pet_proactive" || kind === "indulgence";
+                const isFloatPetTurn = kind === "pet_assistant" || kind === "pet_proactive" || kind === "indulgence" || kind === "idle_reconnect";
                 await parseAndSaveResponse(
                     cleanedText,
                     item.sessionId,
@@ -776,7 +785,18 @@ export function reconcileNativeDeliveredWakes(): Promise<void> {
                 );
                 if (kind !== "pet_assistant") {
                     const logType = kind === "indulgence" ? "timeout" : "pet_chat";
-                    appendCompanionLog(logType, `后台主动发送：「${item.replyText.slice(0, 24)}」`);
+                    const prefix = kind === "indulgence"
+                        ? "沉溺提醒"
+                        : kind === "idle_reconnect"
+                            ? "冷场主动"
+                            : kind === "pet_proactive"
+                                ? "桌宠主动"
+                                : kind === "follow_up"
+                                    ? "未回复追发"
+                                    : kind === "schedule_reminder"
+                                        ? "日程提醒"
+                                        : "定时主动";
+                    appendCompanionLog(logType, `${prefix}：「${item.replyText.slice(0, 24)}」`);
                 }
                 if (typeof window !== "undefined") {
                     window.dispatchEvent(new CustomEvent("chat-messages-updated", { detail: { sessionId: item.sessionId } }));
@@ -792,6 +812,11 @@ export function reconcileNativeDeliveredWakes(): Promise<void> {
             isReconcilingNativeWakes = false;
         }
         await syncPetHistoryToNative();
+        // 关键：原生合流并清掉 pendingNativeTurns 后，必须同步刷新 nativeBgBundle，
+        // 否则下一轮后台主动消息会拿着清缓存前的旧快照 + 空的 pendingTurns，导致完全看不到上一条主动回复。
+        if (consumedAny) {
+            await syncTimedWakesToNative();
+        }
     };
 
     reconcileNativeQueue = reconcileNativeQueue.then(run, run);
@@ -899,9 +924,11 @@ async function runSyncTimedWakesToNativeOnce(): Promise<void> {
             characterId: string;
             charName: string;
             fireAt: number;
+            allowVision?: boolean;
             bailoutTriggerKey?: string;
             requestSpec: Awaited<ReturnType<typeof buildNativeRequestSpec>>;
         };
+        const petCfg = loadPetConfig();
         const tasks: NativeTaskEntry[] = [];
         const idleRuleIdsBySession: Record<string, string> = {};
         for (const r of loadIdleReconnectRules()) {
@@ -990,6 +1017,7 @@ async function runSyncTimedWakesToNativeOnce(): Promise<void> {
             try {
                 const spec = await buildNativeRequestSpec(sess, msgs, {
                     appTags: ["chat", "text", "idle_wake"],
+                    floatPetMode: true,
                     timedWakeElapsedMinutes: Math.max(1, rule.intervalMinutes),
                 });
                 tasks.push({
@@ -1000,6 +1028,7 @@ async function runSyncTimedWakesToNativeOnce(): Promise<void> {
                     characterId: rule.characterId,
                     charName: charNameOf(rule.characterId),
                     fireAt: nextDueAt,
+                    allowVision: Boolean(petCfg.allowVision),
                     bailoutTriggerKey: `idle:${rule.id}:${effectiveConsecutive}`,
                     requestSpec: spec,
                 });
@@ -1043,7 +1072,6 @@ async function runSyncTimedWakesToNativeOnce(): Promise<void> {
         }
 
         // 4. 桌宠后台定时主动发起聊天 & 桌宠后台直聊模板 & 沉溺超时模板（分别匹配对应预设作用域）
-        const petCfg = loadPetConfig();
         const petSess = resolvePetTargetSession();
         let petProactive: Record<string, unknown> | undefined;
         let petDirectChat: Record<string, unknown> | undefined;
@@ -1080,6 +1108,7 @@ async function runSyncTimedWakesToNativeOnce(): Promise<void> {
                     characterId: petSess.contactId,
                     charName: cName,
                     userName: uName,
+                    allowVision: Boolean(petCfg.allowVision),
                     requestSpec: petProactiveSpec,
                 };
                 petDirectChat = {
