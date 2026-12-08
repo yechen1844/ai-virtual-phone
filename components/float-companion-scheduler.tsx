@@ -9,10 +9,13 @@ import {
   CHAT_MESSAGE_PUSHED_EVENT,
   CHAT_RESPONSE_BATCH_REPLACED_EVENT,
   hydrateChatStorage,
+  type ChatMessage,
 } from "@/lib/chat-storage";
+import { bgSetTimeout } from "@/lib/bg-timer";
 import {
   handleFloatIndulgenceTimeout,
   handleFloatPetDirectChat,
+  notifyNativeMainChatMessageSaved,
   pollSchedules,
   reconcileNativeDeliveredWakes,
   syncPetHistoryToNative,
@@ -29,35 +32,63 @@ import {
 export function FloatCompanionScheduler() {
   useEffect(() => {
     let active = true;
-    let historyTimer: ReturnType<typeof setTimeout> | null = null;
-    let wakeChangeTimer: ReturnType<typeof setTimeout> | null = null;
+    let cancelHistoryTimer: (() => void) | null = null;
+    let cancelWakeChangeTimer: (() => void) | null = null;
+    let cancelBgBundleTimer: (() => void) | null = null;
 
     const clearBgTimers = () => {
-      if (wakeChangeTimer) {
-        clearTimeout(wakeChangeTimer);
-        wakeChangeTimer = null;
+      if (cancelWakeChangeTimer) {
+        cancelWakeChangeTimer();
+        cancelWakeChangeTimer = null;
+      }
+      if (cancelBgBundleTimer) {
+        cancelBgBundleTimer();
+        cancelBgBundleTimer = null;
       }
     };
 
     const flushAllToNative = async () => {
-      if (historyTimer) {
-        clearTimeout(historyTimer);
-        historyTimer = null;
+      if (cancelHistoryTimer) {
+        cancelHistoryTimer();
+        cancelHistoryTimer = null;
       }
       clearBgTimers();
       await syncPetHistoryToNative();
       await syncTimedWakesToNative();
     };
 
-    // 前台聊天冒泡时仅轻量同步桌宠最近 16 条气泡；后台大包推迟到切出后台/配置变更时再刷，彻底避免发完消息卡顿
+    // 前台聊天冒泡时：立即轻量同步桌宠最近 16 条气泡，并在后台包上做 700ms Worker 防抖同步，
+    // 确保低焦虑回复或发完立即切后台时，nativeBgBundle 也不会缺漏刚落库的回复。
     const schedulePetHistorySync = () => {
-      if (historyTimer) clearTimeout(historyTimer);
-      historyTimer = setTimeout(() => {
-        historyTimer = null;
+      if (cancelHistoryTimer) cancelHistoryTimer();
+      cancelHistoryTimer = bgSetTimeout(() => {
+        cancelHistoryTimer = null;
         if (active) {
           void syncPetHistoryToNative();
         }
       }, 320);
+    };
+
+    const scheduleBgBundleSync = () => {
+      if (cancelBgBundleTimer) cancelBgBundleTimer();
+      cancelBgBundleTimer = bgSetTimeout(() => {
+        cancelBgBundleTimer = null;
+        if (active) {
+          void syncTimedWakesToNative({ skipReconcile: true });
+        }
+      }, 700);
+    };
+
+    const onChatMessagePushed = (e: Event) => {
+      const msg = (e as CustomEvent<{ message?: ChatMessage }>).detail?.message;
+      notifyNativeMainChatMessageSaved(msg);
+      schedulePetHistorySync();
+      scheduleBgBundleSync();
+    };
+
+    const onChatStoreMutated = () => {
+      schedulePetHistorySync();
+      scheduleBgBundleSync();
     };
 
     const syncAll = async () => {
@@ -78,9 +109,9 @@ export function FloatCompanionScheduler() {
     });
 
     const onTimedWakesChanged = () => {
-      if (wakeChangeTimer) clearTimeout(wakeChangeTimer);
-      wakeChangeTimer = setTimeout(() => {
-        wakeChangeTimer = null;
+      if (cancelWakeChangeTimer) cancelWakeChangeTimer();
+      cancelWakeChangeTimer = bgSetTimeout(() => {
+        cancelWakeChangeTimer = null;
         if (active) void syncTimedWakesToNative();
       }, 200);
     };
@@ -93,22 +124,22 @@ export function FloatCompanionScheduler() {
     };
 
     const onPetConfigChanged = () => {
-      if (historyTimer) {
-        clearTimeout(historyTimer);
-        historyTimer = null;
+      if (cancelHistoryTimer) {
+        cancelHistoryTimer();
+        cancelHistoryTimer = null;
       }
       void syncPetHistoryToNative();
       onTimedWakesChanged();
     };
     window.addEventListener("float-timed-wakes-changed", onTimedWakesChanged);
     window.addEventListener("float-schedule-notes-changed", onTimedWakesChanged);
-    window.addEventListener("followup-message-saved", schedulePetHistorySync);
+    window.addEventListener("followup-message-saved", onChatStoreMutated);
     window.addEventListener("followup-fired", onTimedWakesChanged);
     window.addEventListener("float-pet-config-changed", onPetConfigChanged);
-    window.addEventListener(CHAT_MESSAGE_PUSHED_EVENT, schedulePetHistorySync);
-    window.addEventListener(CHAT_MESSAGES_DELETED_EVENT, schedulePetHistorySync);
-    window.addEventListener(CHAT_RESPONSE_BATCH_REPLACED_EVENT, schedulePetHistorySync);
-    window.addEventListener("chat-messages-updated", schedulePetHistorySync);
+    window.addEventListener(CHAT_MESSAGE_PUSHED_EVENT, onChatMessagePushed);
+    window.addEventListener(CHAT_MESSAGES_DELETED_EVENT, onChatStoreMutated);
+    window.addEventListener(CHAT_RESPONSE_BATCH_REPLACED_EVENT, onChatStoreMutated);
+    window.addEventListener("chat-messages-updated", onChatStoreMutated);
     document.addEventListener("visibilitychange", onVisibilityChange);
 
     window.__onFloatPauseSync = () => {
@@ -137,17 +168,17 @@ export function FloatCompanionScheduler() {
 
     return () => {
       active = false;
-      if (historyTimer) clearTimeout(historyTimer);
+      if (cancelHistoryTimer) cancelHistoryTimer();
       clearBgTimers();
       window.removeEventListener("float-timed-wakes-changed", onTimedWakesChanged);
       window.removeEventListener("float-schedule-notes-changed", onTimedWakesChanged);
-      window.removeEventListener("followup-message-saved", schedulePetHistorySync);
+      window.removeEventListener("followup-message-saved", onChatStoreMutated);
       window.removeEventListener("followup-fired", onTimedWakesChanged);
       window.removeEventListener("float-pet-config-changed", onPetConfigChanged);
-      window.removeEventListener(CHAT_MESSAGE_PUSHED_EVENT, schedulePetHistorySync);
-      window.removeEventListener(CHAT_MESSAGES_DELETED_EVENT, schedulePetHistorySync);
-      window.removeEventListener(CHAT_RESPONSE_BATCH_REPLACED_EVENT, schedulePetHistorySync);
-      window.removeEventListener("chat-messages-updated", schedulePetHistorySync);
+      window.removeEventListener(CHAT_MESSAGE_PUSHED_EVENT, onChatMessagePushed);
+      window.removeEventListener(CHAT_MESSAGES_DELETED_EVENT, onChatStoreMutated);
+      window.removeEventListener(CHAT_RESPONSE_BATCH_REPLACED_EVENT, onChatStoreMutated);
+      window.removeEventListener("chat-messages-updated", onChatStoreMutated);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, []);

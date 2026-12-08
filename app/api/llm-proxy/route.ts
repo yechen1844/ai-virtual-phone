@@ -100,7 +100,7 @@ export async function POST(req: NextRequest) {
     const rawBody = typeof parsed.body === "string" ? parsed.body : JSON.stringify(parsed.body ?? {});
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 300_000);
+    const timeout = setTimeout(() => controller.abort(), 540_000);
     try {
         const upstream = await proxyFetch(url, {
             method,

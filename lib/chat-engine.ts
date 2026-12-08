@@ -1,6 +1,7 @@
 // lib/chat-engine.ts
 
 import { createSseJsonParser } from "./sse-json";
+import { bgSetTimeout } from "./bg-timer";
 import { loadCharacters } from "./character-storage";
 import { buildScreenEffectPromptHint } from "./chat-screen-effects";
 import { emitChatPluginEvent, runChatPluginTransform } from "./chat-plugin-hooks";
@@ -908,7 +909,13 @@ export async function sendLLMStreamRequest(
     const llmAbort = new AbortController();
     // 流式超时保护：默认 500 秒；传 <=0 表示不限时（剧情长文等，交给调用方的停止按钮）。
     const streamTimeoutMs = options?.streamTimeoutMs ?? 500_000;
-    const llmTimeout = streamTimeoutMs > 0 ? setTimeout(() => llmAbort.abort(), streamTimeoutMs) : null;
+    let timedOut = false;
+    const cancelLlmTimeout = streamTimeoutMs > 0
+        ? bgSetTimeout(() => {
+            timedOut = true;
+            llmAbort.abort();
+        }, streamTimeoutMs)
+        : null;
     const detachExternalAbort = attachExternalAbort(llmAbort, options?.signal);
 
     try {
@@ -962,13 +969,16 @@ export async function sendLLMStreamRequest(
     } catch (error: unknown) {
         if (error instanceof DOMException && (error as DOMException).name === "AbortError") {
             if (options?.signal?.aborted) throw error;
-            throw new ChatEngineError(`AI 流式回复超时（${Math.round(streamTimeoutMs / 1000)}秒），请重试。`);
+            if (timedOut) {
+                throw new ChatEngineError(`AI 流式回复超时（${Math.round(streamTimeoutMs / 1000)}秒），请重试。`);
+            }
+            throw new ChatEngineError("流式连接意外中断，请重试。");
         }
         if (error instanceof ChatEngineError) throw error;
         const detail = error instanceof Error ? error.message : String(error);
         throw new ChatEngineError(`Stream Network Error connecting to AI Provider: ${detail}`);
     } finally {
-        if (llmTimeout) clearTimeout(llmTimeout);
+        cancelLlmTimeout?.();
         detachExternalAbort();
     }
 }
@@ -1088,7 +1098,11 @@ export async function sendLLMRequest(
     console.log("[ChatEngine] Request:", requestDebugInfo);
 
     const llmAbort = new AbortController();
-    const llmTimeout = setTimeout(() => llmAbort.abort(), 500_000);
+    let timedOut = false;
+    const cancelLlmTimeout = bgSetTimeout(() => {
+        timedOut = true;
+        llmAbort.abort();
+    }, 500_000);
     const detachExternalAbort = attachExternalAbort(llmAbort, options?.signal);
 
     try {
@@ -1158,7 +1172,11 @@ export async function sendLLMRequest(
         return applyOutputRegex(rawOutput, regexes, { macroEngine, activeTags });
     } catch (error: unknown) {
         if (error instanceof DOMException && (error as DOMException).name === "AbortError") {
-            throw new ChatEngineError("AI 回复超时（500秒），请重试。");
+            if (options?.signal?.aborted) throw error;
+            if (timedOut) {
+                throw new ChatEngineError("AI 回复超时（500秒），请重试。");
+            }
+            throw new ChatEngineError("连接意外中断，请重试。");
         }
         if (error instanceof ChatEngineError) throw error;
         const detail = error instanceof Error ? error.message : String(error);
@@ -1166,7 +1184,7 @@ export async function sendLLMRequest(
             `Network Error connecting to AI Provider: ${detail}\n请求诊断：provider=${requestDebugInfo.provider}, model=${requestDebugInfo.model}, app=${requestDebugInfo.appId}, messages=${requestDebugInfo.messageCount}, bodySize=${requestDebugInfo.bodySize}, estimatedTokens=${requestDebugInfo.bodyTokenEstimate}, largestMessage=${requestDebugInfo.largestMessageSize}, largestRole=${requestDebugInfo.largestMessageRole}, largestIndex=${requestDebugInfo.largestMessageIndex}`,
         );
     } finally {
-        clearTimeout(llmTimeout);
+        cancelLlmTimeout();
         detachExternalAbort();
     }
 }
@@ -1258,7 +1276,11 @@ export async function sendLLMToolStreamRequest(
     const request = buildProviderRequest(config, effectivePreset, afterPlugins.messages, { tools, stream: true, maxTokens: options?.maxTokens });
     publishDebugPromptSnapshot({ request, config, preset: effectivePreset, meta, options, requestKind: "native-tools-stream", tools });
     const llmAbort = new AbortController();
-    const llmTimeout = setTimeout(() => llmAbort.abort(), 500_000);
+    let timedOut = false;
+    const cancelLlmTimeout = bgSetTimeout(() => {
+        timedOut = true;
+        llmAbort.abort();
+    }, 500_000);
     const detachExternalAbort = attachExternalAbort(llmAbort, options?.signal);
     let rawResponse = "";
     let content = "";
@@ -1378,13 +1400,16 @@ export async function sendLLMToolStreamRequest(
     } catch (error: unknown) {
         if (error instanceof DOMException && error.name === "AbortError") {
             if (options?.signal?.aborted) throw error;
-            throw new ChatEngineError("AI 原生动作流式回复超时（500秒），请重试。");
+            if (timedOut) {
+                throw new ChatEngineError("AI 原生动作流式回复超时（500秒），请重试。");
+            }
+            throw new ChatEngineError("原生动作流式连接意外中断，请重试。");
         }
         if (error instanceof ChatEngineError) throw error;
         const detail = error instanceof Error ? error.message : String(error);
         throw new ChatEngineError(`Tool Stream Network Error connecting to AI Provider: ${detail}`);
     } finally {
-        clearTimeout(llmTimeout);
+        cancelLlmTimeout();
         detachExternalAbort();
     }
 }
@@ -1412,7 +1437,11 @@ export async function sendLLMToolRequest(
     const request = buildProviderRequest(config, effectivePreset, afterPlugins.messages, { tools });
     publishDebugPromptSnapshot({ request, config, preset: effectivePreset, meta, options, requestKind: "native-tools", tools });
     const llmAbort = new AbortController();
-    const llmTimeout = setTimeout(() => llmAbort.abort(), 500_000);
+    let timedOut = false;
+    const cancelLlmTimeout = bgSetTimeout(() => {
+        timedOut = true;
+        llmAbort.abort();
+    }, 500_000);
     const detachExternalAbort = attachExternalAbort(llmAbort, options?.signal);
 
     try {
@@ -1485,13 +1514,16 @@ export async function sendLLMToolRequest(
     } catch (error: unknown) {
         if (error instanceof DOMException && error.name === "AbortError") {
             if (options?.signal?.aborted) throw error;
-            throw new ChatEngineError("AI 原生动作回复超时（500秒），请重试。");
+            if (timedOut) {
+                throw new ChatEngineError("AI 原生动作回复超时（500秒），请重试。");
+            }
+            throw new ChatEngineError("原生动作连接意外中断，请重试。");
         }
         if (error instanceof ChatEngineError) throw error;
         const detail = error instanceof Error ? error.message : String(error);
         throw new ChatEngineError(`Tool Network Error connecting to AI Provider: ${detail}`);
     } finally {
-        clearTimeout(llmTimeout);
+        cancelLlmTimeout();
         detachExternalAbort();
     }
 }

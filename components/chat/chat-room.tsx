@@ -87,6 +87,8 @@ import {
     rollChatDiceFace,
 } from "@/lib/chat-screen-effects";
 import { abortableDelay, throwIfAborted } from "@/lib/abort-utils";
+import { bgDelay, bgSetTimeout } from "@/lib/bg-timer";
+import { showNativeBackgroundChatNotification } from "@/lib/float-companion";
 import { GROUP_SELF_KEY, canGroupAdminAct, applyGroupAdminAction, buildGroupAdminNoticeText, getGroupMemberDisplayName, getGroupMuteRemainingMs, getGroupRole, isGroupMuted, formatMuteRemainingLabel, resolveGroupMemberKeyByName, type GroupAdminAction } from "@/lib/group-admin";
 
 function formatQuoteMessagePreview(msg: ChatMessage, maxLen: number): string {
@@ -137,8 +139,20 @@ function isCallSysMsg(msg: ChatMessage): boolean {
  */
 const waitForPaint = () =>
     new Promise<void>((resolve) => {
+        if (typeof document !== "undefined" && document.hidden) {
+            resolve();
+            return;
+        }
+        let settled = false;
+        const done = () => {
+            if (settled) return;
+            settled = true;
+            cancelFallback();
+            resolve();
+        };
+        const cancelFallback = bgSetTimeout(done, 100);
         requestAnimationFrame(() => {
-            requestAnimationFrame(() => resolve());
+            requestAnimationFrame(done);
         });
     });
 /** Returns the effective UI role: call messages render as "system" regardless of stored role */
@@ -3088,6 +3102,7 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
             });
         };
 
+        let sentNativeBgNotice = false;
         const publishVisibleMessage = (entry: { draft: AssistantMessageDraft; afterPublish?: (message: ChatMessage) => void }): ChatMessage => {
             throwIfGenerationStopped(options);
             const msg = pushChatMessage(entry.draft);
@@ -3096,6 +3111,10 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
             const body = getNoticeBody(msg);
             if (body) {
                 sendBrowserNotification(charN, { body: body.slice(0, 60), icon: character?.avatar || undefined });
+                if (!sentNativeBgNotice && typeof document !== "undefined" && document.hidden) {
+                    sentNativeBgNotice = true;
+                    showNativeBackgroundChatNotification(charN, body.slice(0, 80));
+                }
             }
             const afterPublishResult = entry.afterPublish?.(msg);
             if (afterPublishResult) imageReplacementTasks.push(Promise.resolve(afterPublishResult));
@@ -3702,7 +3721,9 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
         // 动画只能排在重活后面 —— 体感就是"点了按钮先卡一下，然后才看到收起动画"。
         // 让出约一个键盘收起动画时长（~250ms）再进入 loadChatMessages / 组装提示词，
         // 确保收起动画在重活之前完整跑完。仅推迟「何时开始算」，不改任何生成逻辑。
-        await new Promise<void>(resolve => { window.setTimeout(resolve, KEYBOARD_DISMISS_YIELD_MS); });
+        if (typeof document === "undefined" || !document.hidden) {
+            await bgDelay(KEYBOARD_DISMISS_YIELD_MS);
+        }
         try {
             // 主线程卡顿点修复：发送后无需对全量历史做 filter+sort，组装只用到最近一段窗口，
             // 用带 limit 的快速逆序取尾路径（loadChatMessages(session.id, n)），避免 2.8 万条级

@@ -1,3 +1,5 @@
+import { bgSetTimeout } from "./bg-timer";
+
 export function createAbortError(message = "Aborted"): DOMException {
   return new DOMException(message, "AbortError");
 }
@@ -28,12 +30,12 @@ export function attachAbortSignal(controller: AbortController, signal?: AbortSig
 export function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
   throwIfAborted(signal);
   return new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => {
+    const cancel = bgSetTimeout(() => {
       signal?.removeEventListener("abort", onAbort);
       resolve();
     }, ms);
     const onAbort = () => {
-      clearTimeout(timeout);
+      cancel();
       reject(createAbortError());
     };
     signal?.addEventListener("abort", onAbort, { once: true });

@@ -400,8 +400,8 @@ class KeepAliveService : Service() {
             val imageDataUrl = if (includeScreen && allowVision) captureScreenForPetSync() else ""
             val screenshotPath = if (imageDataUrl.isNotBlank()) FloatCompanionStore.savePetScreenshotFile(this, imageDataUrl) else ""
 
-            // 先抓切到后台后还没回端合流的增量对话历史，再把本条 user 消息（含截屏路径）压入增量栈
-            val priorPendingTurns = FloatCompanionStore.getPendingNativeTurns(this, sessionId)
+            // 先抓切到后台后还没回端合流的增量对话历史（含桌宠与主聊天增量），再把本条 user 消息压入增量栈
+            val priorPendingTurns = loadMergedPendingTurns(sessionId, bundle.optLong("builtAt", 0L))
             FloatCompanionStore.appendPendingNativeTurn(this, sessionId, "user", trimmed, userTs, screenshotPath)
             if (sessionId.isNotBlank()) {
                 FloatCompanionStore.appendDeliveredWake(
@@ -866,10 +866,13 @@ class KeepAliveService : Service() {
                 val characterId = item.optString("characterId")
                 val charName = item.optString("charName").ifBlank { "Char" }
                 val bailoutKey = item.optString("bailoutTriggerKey", "")
+                val mainAct = FloatCompanionStore.getMainChatActivity(this, sessionId)
                 if ((kind == "idle_reconnect" || kind == "follow_up") && sessionId.isNotBlank()) {
                     val lastNativeUserAt = FloatCompanionStore.getLastNativeUserChatAt(this, sessionId)
-                    if (lastNativeUserAt > 0L && (bundleBuiltAt <= 0L || lastNativeUserAt > bundleBuiltAt)) {
-                        // 用户已经在桌宠小窗发言过，打包前的旧冷场/追问任务立即作废
+                    if ((lastNativeUserAt > 0L && (bundleBuiltAt <= 0L || lastNativeUserAt > bundleBuiltAt))
+                        || (mainAct.lastUserAt > 0L && bundleBuiltAt > 0L && mainAct.lastUserAt > bundleBuiltAt)
+                    ) {
+                        // 用户已经在桌宠小窗或主聊天继续发言过，打包前的旧冷场/追问任务立即作废
                         completedBgTaskIds.add(id)
                         FloatCompanionStore.markCompletedBgTask(this, id)
                         continue
@@ -881,6 +884,15 @@ class KeepAliveService : Service() {
                     item.optLong("cooldownMs", 60_000L).coerceAtLeast(60_000L)
                 } else {
                     0L
+                }
+                val idleIntervalMs = if (kind == "idle_reconnect") {
+                    item.optLong("intervalMs", taskCooldownMs).coerceAtLeast(60_000L)
+                } else {
+                    0L
+                }
+                if (kind == "idle_reconnect" && mainAct.lastAt > bundleBuiltAt && now - mainAct.lastAt < idleIntervalMs) {
+                    // 主聊天刚生成/收到了新回复，冷场计时顺延到主聊天最后活跃之后
+                    continue
                 }
                 if (!FloatCompanionStore.tryClaimProactiveSlot(this, sessionId, slotSource, taskCooldownMs)) {
                     if (bailoutKey.isNotBlank()) {
@@ -982,7 +994,8 @@ class KeepAliveService : Service() {
         val sessionId = petPro.optString("sessionId")
         val intervalMin = petPro.optInt("intervalMinutes", 10).coerceAtLeast(1)
         val intervalMs = intervalMin * 60_000L
-        val lastChatAt = petPro.optLong("lastChatActivityAt", 0L)
+        val mainAct = FloatCompanionStore.getMainChatActivity(this, sessionId)
+        val lastChatAt = maxOf(petPro.optLong("lastChatActivityAt", 0L), mainAct.lastAt)
         val lastSharedAt = FloatCompanionStore.getLastSharedProactiveAt(this, sessionId)
         val lastNativeAt = FloatCompanionStore.getLastNativeProactiveAt(this)
         val anchor = maxOf(lastChatAt, lastSharedAt, lastNativeAt)
@@ -1171,6 +1184,22 @@ class KeepAliveService : Service() {
         }
     }
 
+    private fun loadMergedPendingTurns(sessionId: String, bundleBuiltAt: Long): JSONArray {
+        val nativeTurns = if (sessionId.isNotBlank()) FloatCompanionStore.getPendingNativeTurns(this, sessionId) else JSONArray()
+        val mainTurns = if (sessionId.isNotBlank() && bundleBuiltAt > 0L) {
+            FloatCompanionStore.getMainChatTailTurns(this, sessionId, bundleBuiltAt)
+        } else {
+            JSONArray()
+        }
+        if (mainTurns.length() == 0) return nativeTurns
+        if (nativeTurns.length() == 0) return mainTurns
+        val list = mutableListOf<JSONObject>()
+        for (i in 0 until nativeTurns.length()) nativeTurns.optJSONObject(i)?.let { list.add(it) }
+        for (i in 0 until mainTurns.length()) mainTurns.optJSONObject(i)?.let { list.add(it) }
+        list.sortBy { it.optLong("createdAt", 0L) }
+        return JSONArray().apply { list.forEach { put(it) } }
+    }
+
     /** 直接执行前端 buildProviderRequest 预编译好的真实协议请求（兼容 OpenAI / 反代 / 原生 Gemini / Anthropic 与多轮工具循环） */
     private fun executeProviderRequestSpec(
         spec: JSONObject,
@@ -1188,9 +1217,10 @@ class KeepAliveService : Service() {
         if (url.isBlank()) return Pair(false, "empty_request_url")
 
         val bodyObj = runCatching { JSONObject(rawBody.toString()) }.getOrElse { return Pair(false, "invalid_body") }
+        val bundleBuiltAt = FloatCompanionStore.getNativeBgBundle(this).optLong("builtAt", 0L)
         val pendingTurns = when {
             prefetchedPendingTurns != null -> prefetchedPendingTurns
-            sessionId.isNotBlank() -> FloatCompanionStore.getPendingNativeTurns(this, sessionId)
+            sessionId.isNotBlank() -> loadMergedPendingTurns(sessionId, bundleBuiltAt)
             else -> null
         }
         val prefs = parseThinkingPrefsFromSpec(spec)
@@ -1199,22 +1229,28 @@ class KeepAliveService : Service() {
         val hasPending = pendingTurns != null && pendingTurns.length() > 0
 
         var latestPendingTs = 0L
-        var hasPendingUserTurn = false
+        var hasPetUserTurn = false
+        var hasMainChatTurn = false
         if (hasPending) {
             for (i in 0 until pendingTurns!!.length()) {
                 val turnObj = pendingTurns.optJSONObject(i) ?: continue
                 val ts = turnObj.optLong("createdAt", 0L)
                 if (ts > latestPendingTs) latestPendingTs = ts
-                if (turnObj.optString("role") == "user") hasPendingUserTurn = true
+                val src = turnObj.optString("source")
+                if (src == "main_chat") {
+                    hasMainChatTurn = true
+                } else if (turnObj.optString("role") == "user") {
+                    hasPetUserTurn = true
+                }
             }
         }
         val effectiveHint = if (latestPendingTs > 0L) {
             val actualElapsedMin = maxOf(1L, (System.currentTimeMillis() - latestPendingTs) / 60_000L)
             rewriteStaleSilenceMinutesInSuffix(bodyObj, providerKind, insertIdx, actualElapsedMin)
-            val syncNote = if (hasPendingUserTurn) {
-                "<pet_chat_sync_note>\n你们约 $actualElapsedMin 分钟前刚刚在悬浮桌宠小窗里实时聊过天（已附在上方近期对话中），请自然衔接桌宠聊过的内容，不要忽略刚聊过的话题，也不要说好几个小时没联系。\n</pet_chat_sync_note>"
-            } else {
-                "<pet_chat_sync_note>\n你约 $actualElapsedMin 分钟前已经主动给对方发过消息（已附在上方近期对话末尾），对方尚未回复。若继续主动联系，请自然承接或换个轻量话题，绝不要忽略自己刚才发过的内容，也不要把更早的旧消息再重复回答一遍。\n</pet_chat_sync_note>"
+            val syncNote = when {
+                hasPetUserTurn -> "<pet_chat_sync_note>\n你们约 $actualElapsedMin 分钟前刚刚在悬浮桌宠小窗里实时聊过天（已附在上方近期对话中），请自然衔接桌宠聊过的内容，不要忽略刚聊过的话题，也不要说好几个小时没联系。\n</pet_chat_sync_note>"
+                hasMainChatTurn -> "<pet_chat_sync_note>\n你们约 $actualElapsedMin 分钟前刚刚在主聊天里有过最新对话（已附在上方近期对话中），请自然承接刚才已经说过的回复，绝不要忽略自己刚才回复过的内容把旧消息再重复回答一遍。\n</pet_chat_sync_note>"
+                else -> "<pet_chat_sync_note>\n你约 $actualElapsedMin 分钟前已经主动给对方发过消息（已附在上方近期对话末尾），对方尚未回复。若继续主动联系，请自然承接或换个轻量话题，绝不要忽略自己刚才发过的内容，也不要把更早的旧消息再重复回答一遍。\n</pet_chat_sync_note>"
             }
             if (extraUserHint.isNotBlank()) "$extraUserHint\n\n$syncNote" else syncNote
         } else {
@@ -2620,7 +2656,7 @@ class KeepAliveService : Service() {
         }.getOrElse { "" }
     }
 
-    private fun showWakeNotification(title: String, body: String) {
+    fun showWakeNotification(title: String, body: String) {
         runCatching {
             val nm = getSystemService(NotificationManager::class.java)
             val chId = "float_bg_notify"

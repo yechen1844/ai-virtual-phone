@@ -415,6 +415,42 @@ class FloatCompanionBridge(
         FloatCompanionStore.clearPendingNativeTurnsBefore(context, cutoffMs)
     }
 
+    @JavascriptInterface
+    fun recordMainChatTurn(sessionId: String, role: String, text: String, ts: Long) {
+        FloatCompanionStore.recordMainChatTurn(context, sessionId, role, text, ts)
+    }
+
+    @JavascriptInterface
+    fun clearMainChatTailTurnsBefore(cutoffMs: Long) {
+        FloatCompanionStore.clearMainChatTailTurnsBefore(context, cutoffMs)
+    }
+
+    @JavascriptInterface
+    fun startLlmHttp(
+        requestId: String,
+        method: String,
+        url: String,
+        headersJson: String,
+        body: String,
+        stream: Boolean,
+    ): Boolean = NativeLlmHttpBridge.start(requestId, method, url, headersJson, body, stream)
+
+    @JavascriptInterface
+    fun abortLlmHttp(requestId: String) {
+        NativeLlmHttpBridge.abort(requestId)
+    }
+
+    @JavascriptInterface
+    fun drainLlmHttpEventsJson(requestId: String): String =
+        NativeLlmHttpBridge.drainEventsJson(requestId)
+
+    @JavascriptInterface
+    fun showBackgroundChatNotification(title: String, body: String) {
+        if (title.isBlank() || body.isBlank()) return
+        if (FloatCompanionStore.isInQuietPeriod(context)) return
+        KeepAliveService.instance?.showWakeNotification(title, body)
+    }
+
     private fun dispatchInspectAppResult(
         callbackId: String,
         ok: Boolean,

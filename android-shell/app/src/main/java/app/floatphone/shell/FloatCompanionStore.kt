@@ -43,7 +43,15 @@ object FloatCompanionStore {
     private const val KEY_LAST_REPORTED_STEPS = "last_reported_steps"
     private const val KEY_PROACTIVE_IN_FLIGHT_MAP_JSON = "proactive_in_flight_map_json"
     private const val KEY_LAST_PROACTIVE_MAP_JSON = "last_proactive_map_json"
+    private const val KEY_MAIN_CHAT_ACTIVITY_MAP_JSON = "main_chat_activity_map_json"
+    private const val KEY_MAIN_CHAT_TAIL_TURNS_JSON = "main_chat_tail_turns_json"
     private const val PROACTIVE_IN_FLIGHT_TTL_MS = 180_000L
+
+    data class MainChatActivity(
+        val lastAt: Long = 0L,
+        val lastUserAt: Long = 0L,
+        val lastAssistantAt: Long = 0L,
+    )
 
     private fun prefs(ctx: Context): SharedPreferences =
         ctx.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -510,6 +518,91 @@ object FloatCompanionStore {
             }
         }
         prefs(ctx).edit().putString(KEY_PENDING_NATIVE_TURNS_JSON, kept.toString()).apply()
+    }
+
+    /** 主聊天落库时同步登记：即便切后台中断了大包重建，原生保活也立刻知道主聊天刚说过话，不再拿旧快照重答 */
+    @Synchronized
+    fun recordMainChatTurn(
+        ctx: Context,
+        sessionId: String,
+        role: String,
+        text: String,
+        createdAt: Long,
+    ) {
+        if (sessionId.isBlank() || createdAt <= 0L) return
+        val sp = prefs(ctx)
+        val actRaw = sp.getString(KEY_MAIN_CHAT_ACTIVITY_MAP_JSON, "{}") ?: "{}"
+        val actObj = runCatching { JSONObject(actRaw) }.getOrElse { JSONObject() }
+        val prev = actObj.optJSONObject(sessionId) ?: JSONObject()
+        val prevLastAt = prev.optLong("lastAt", 0L)
+        val prevUserAt = prev.optLong("lastUserAt", 0L)
+        val prevAssistantAt = prev.optLong("lastAssistantAt", 0L)
+        if (createdAt > prevLastAt) prev.put("lastAt", createdAt)
+        if (role == "user" && createdAt > prevUserAt) prev.put("lastUserAt", createdAt)
+        if (role == "assistant" && createdAt > prevAssistantAt) prev.put("lastAssistantAt", createdAt)
+        actObj.put(sessionId, prev)
+
+        val editor = sp.edit().putString(KEY_MAIN_CHAT_ACTIVITY_MAP_JSON, actObj.toString())
+        if (text.isNotBlank() && (role == "user" || role == "assistant")) {
+            val turnsRaw = sp.getString(KEY_MAIN_CHAT_TAIL_TURNS_JSON, "[]") ?: "[]"
+            val arr = runCatching { JSONArray(turnsRaw) }.getOrElse { JSONArray() }
+            arr.put(JSONObject().apply {
+                put("sessionId", sessionId)
+                put("role", role)
+                put("text", text)
+                put("source", "main_chat")
+                put("createdAt", createdAt)
+            })
+            val trimmed = JSONArray()
+            val start = (arr.length() - 120).coerceAtLeast(0)
+            for (i in start until arr.length()) {
+                arr.optJSONObject(i)?.let { trimmed.put(it) }
+            }
+            editor.putString(KEY_MAIN_CHAT_TAIL_TURNS_JSON, trimmed.toString())
+        }
+        editor.apply()
+    }
+
+    @Synchronized
+    fun getMainChatActivity(ctx: Context, sessionId: String): MainChatActivity {
+        if (sessionId.isBlank()) return MainChatActivity()
+        val raw = prefs(ctx).getString(KEY_MAIN_CHAT_ACTIVITY_MAP_JSON, "{}") ?: "{}"
+        val obj = runCatching { JSONObject(raw) }.getOrNull()?.optJSONObject(sessionId) ?: return MainChatActivity()
+        return MainChatActivity(
+            lastAt = obj.optLong("lastAt", 0L),
+            lastUserAt = obj.optLong("lastUserAt", 0L),
+            lastAssistantAt = obj.optLong("lastAssistantAt", 0L),
+        )
+    }
+
+    @Synchronized
+    fun getMainChatTailTurns(ctx: Context, sessionId: String, afterMs: Long): JSONArray {
+        val raw = prefs(ctx).getString(KEY_MAIN_CHAT_TAIL_TURNS_JSON, "[]") ?: "[]"
+        val arr = runCatching { JSONArray(raw) }.getOrElse { JSONArray() }
+        val out = JSONArray()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            if (sessionId.isNotBlank() && item.optString("sessionId") != sessionId) continue
+            if (item.optLong("createdAt", 0L) > afterMs) {
+                out.put(item)
+            }
+        }
+        return out
+    }
+
+    @Synchronized
+    fun clearMainChatTailTurnsBefore(ctx: Context, cutoffMs: Long) {
+        if (cutoffMs <= 0L) return
+        val raw = prefs(ctx).getString(KEY_MAIN_CHAT_TAIL_TURNS_JSON, "[]") ?: "[]"
+        val arr = runCatching { JSONArray(raw) }.getOrElse { JSONArray() }
+        val kept = JSONArray()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            if (item.optLong("createdAt", 0L) > cutoffMs) {
+                kept.put(item)
+            }
+        }
+        prefs(ctx).edit().putString(KEY_MAIN_CHAT_TAIL_TURNS_JSON, kept.toString()).apply()
     }
 
     fun saveNativeBgBundleJson(ctx: Context, json: String) {

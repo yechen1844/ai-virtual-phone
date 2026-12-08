@@ -56,6 +56,7 @@ import { kvGet, kvSet } from "./kv-db";
 import { loadCharacters } from "./character-storage";
 import {
     appendCompanionLog,
+    clearNativeMainChatTailTurnsBefore,
     clearNativePendingTurnsBefore,
     consumeNativeDeliveredWakes,
     getLastSharedProactiveAt,
@@ -65,7 +66,9 @@ import {
     isNativeBackgroundTakingOver,
     isNativeKeepAliveServiceActive,
     loadPetConfig,
+    recordNativeMainChatTurn,
     releaseNativeProactiveSlot,
+    showNativeBackgroundChatNotification,
     takeRealPhoneScreenshot,
     toPetBubbleItem,
     tryClaimNativeProactiveSlot,
@@ -1029,7 +1032,39 @@ async function buildNativeRequestSpec(
     };
 }
 
-const yieldUiFrame = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+const yieldUiFrame = (): Promise<void> => new Promise((resolve) => {
+    if (typeof document !== "undefined" && document.hidden) {
+        resolve();
+        return;
+    }
+    bgSetTimeout(resolve, 0);
+});
+
+/** 主聊天刚落库用户或 AI 消息时，立即向原生同步时间锚点与增量文本，防止切后台截断或低焦虑未重刷时拿旧快照重复答 */
+export function notifyNativeMainChatMessageSaved(message?: ChatMessage | null): void {
+    if (!isFloatCompanionNativeAvailable() || isReconcilingNativeWakes || !message?.sessionId) return;
+    if (message.role !== "user" && message.role !== "assistant") return;
+    if (
+        message.mediaType === "tool_call"
+        || message.mediaType === "tool_notice"
+        || message.mediaType === "tool_result"
+        || message.mediaType === "reading_discuss"
+        || message.mediaType === "movie_discuss"
+        || message.mediaType === "reading_note"
+    ) {
+        return;
+    }
+    const clean = (message.content || "").trim()
+        || (message.mediaType === "sticker" ? `[表情包:${message.mediaData?.label || "表情"}]` : "")
+        || (message.mediaType === "image" ? `[图片:${message.mediaData?.label || "图片"}]` : "");
+    const ts = message.createdAt ? Date.parse(message.createdAt) : NaN;
+    recordNativeMainChatTurn(
+        message.sessionId,
+        message.role,
+        clean,
+        Number.isFinite(ts) ? ts : Date.now(),
+    );
+}
 
 let syncTimedWakesInFlight: Promise<void> | null = null;
 let syncTimedWakesNeedsRerun = false;
@@ -1067,6 +1102,8 @@ async function runSyncTimedWakesToNativeOnce(options?: { skipReconcile?: boolean
         if (!options?.skipReconcile && !isReconcilingNativeWakes) {
             await reconcileNativeDeliveredWakes();
         }
+        // 在读取任何会话历史之前先定格 bundleBuiltAt，确保编译期间新增的增量消息不会误清
+        const bundleBuiltAt = Date.now();
         const chars = loadCharacters();
         const sessions = loadChatSessions();
         const charNameOf = (characterId: string) =>
@@ -1082,6 +1119,7 @@ async function runSyncTimedWakesToNativeOnce(options?: { skipReconcile?: boolean
             fireAt: number;
             allowVision?: boolean;
             cooldownMs?: number;
+            intervalMs?: number;
             bailoutTriggerKey?: string;
             requestSpec: Awaited<ReturnType<typeof buildNativeRequestSpec>>;
         };
@@ -1162,12 +1200,15 @@ async function runSyncTimedWakesToNativeOnce(options?: { skipReconcile?: boolean
             const lastUser = [...msgs].reverse().find(m => m.role === "user");
             if (!lastUser) continue;
             const lastUserAt = new Date(lastUser.createdAt).getTime();
+            const lastMsg = msgs[msgs.length - 1];
+            const lastActivityAt = lastMsg?.createdAt ? new Date(lastMsg.createdAt).getTime() : lastUserAt;
+            const idleAnchorAt = Number.isFinite(lastActivityAt) ? Math.max(lastUserAt, lastActivityAt) : lastUserAt;
             const effectiveConsecutive = rule.lastFiredAt && rule.lastFiredAt > lastUserAt ? rule.consecutiveCount : 0;
             if (effectiveConsecutive >= IDLE_RECONNECT_MAX_CONSECUTIVE) continue;
 
             const intervalMs = Math.max(1, rule.intervalMinutes) * 60_000;
             const nextDueAt = Math.max(
-                lastUserAt + intervalMs,
+                idleAnchorAt + intervalMs,
                 rule.lastFiredAt ? rule.lastFiredAt + intervalMs : 0,
                 rule.suppressedUntil ?? 0,
             );
@@ -1187,6 +1228,7 @@ async function runSyncTimedWakesToNativeOnce(options?: { skipReconcile?: boolean
                     fireAt: nextDueAt,
                     allowVision: Boolean(petCfg.allowVision),
                     cooldownMs: resolveIdleSharedCooldownMs(intervalMs),
+                    intervalMs,
                     bailoutTriggerKey: `idle:${rule.id}:${effectiveConsecutive}`,
                     requestSpec: spec,
                 });
@@ -1235,7 +1277,6 @@ async function runSyncTimedWakesToNativeOnce(options?: { skipReconcile?: boolean
         let petDirectChat: Record<string, unknown> | undefined;
         let indulgenceSpec: Record<string, unknown> | undefined;
         let petStickers: Record<string, { imageUrl?: string; emoji?: string }> | undefined;
-        const bundleBuiltAt = Date.now();
         if (petSess) {
             try {
                 const petMsgs = loadChatMessages(petSess.id, 200);
@@ -1312,6 +1353,7 @@ async function runSyncTimedWakesToNativeOnce(options?: { skipReconcile?: boolean
                 ...(indulgenceSpec ? { indulgenceSpec } : {}),
                 ...(petStickers ? { petStickers } : {}),
             }));
+            clearNativeMainChatTailTurnsBefore(bundleBuiltAt);
         }
 
         // 保留旧 LLM 配置同步（兜底用）
@@ -1642,6 +1684,9 @@ function pollIdleReconnect(now: number) {
         const lastUser = [...messages].reverse().find(m => m.role === "user");
         if (!lastUser) continue;
         const lastUserAt = new Date(lastUser.createdAt).getTime();
+        const lastMsg = messages[messages.length - 1];
+        const lastActivityAt = lastMsg?.createdAt ? new Date(lastMsg.createdAt).getTime() : lastUserAt;
+        const idleAnchorAt = Number.isFinite(lastActivityAt) ? Math.max(lastUserAt, lastActivityAt) : lastUserAt;
 
         const effectiveConsecutive = rule.lastFiredAt && rule.lastFiredAt > lastUserAt ? rule.consecutiveCount : 0;
         if (effectiveConsecutive >= IDLE_RECONNECT_MAX_CONSECUTIVE) continue;
@@ -1650,7 +1695,7 @@ function pollIdleReconnect(now: number) {
         const sharedCooldownMs = resolveIdleSharedCooldownMs(intervalMs);
         const lastSharedAt = getLastSharedProactiveAt(rule.sessionId);
         const nextDueAt = Math.max(
-            lastUserAt + intervalMs,
+            idleAnchorAt + intervalMs,
             rule.lastFiredAt ? rule.lastFiredAt + intervalMs : 0,
             lastSharedAt > 0 ? lastSharedAt + sharedCooldownMs : 0,
             rule.suppressedUntil ?? 0,
@@ -2220,6 +2265,9 @@ export async function parseAndSaveResponse(
     if (markerPartIdx >= filteredParts.length) saveShortcutMarkerPair();
 
     await dispatchBackgroundMessagesOneByOne(sessionId, savedMessages, options?.silent === true);
+    if (savedMessages.length > 0 && typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("chat-messages-updated", { detail: { sessionId } }));
+    }
     if (imageReplacementTasks.length > 0) {
         await Promise.allSettled(imageReplacementTasks);
     }
@@ -2237,6 +2285,9 @@ export async function parseAndSaveResponse(
         const bodyPrefix = isGroup && options?.senderName ? `${options.senderName}: ` : "";
         const partBody = (part: ParsedMessagePart) => bodyPrefix + ((part.content || "").trim()
             || (part.mediaType === "image" && part.mediaData?.label ? `发了一张照片: ${part.mediaData.label}` : "发来一条消息"));
+        if (typeof document !== "undefined" && document.hidden) {
+            showNativeBackgroundChatNotification(charName, partBody(filteredParts[0]).slice(0, 80));
+        }
         const { sendBrowserNotification } = await import("./browser-notification");
         filteredParts.forEach((part, index) => {
             bgSetTimeout(() => {

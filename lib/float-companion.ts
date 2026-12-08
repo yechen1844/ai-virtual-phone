@@ -149,6 +149,12 @@ interface NativeFloatCompanion {
   commitReportedSteps?(steps: number): void;
   consumeDeliveredWakesJson(): string;
   clearPendingNativeTurnsBefore?(cutoffMs: number): void;
+  recordMainChatTurn?(sessionId: string, role: string, text: string, ts: number): void;
+  clearMainChatTailTurnsBefore?(cutoffMs: number): void;
+  startLlmHttp?(requestId: string, method: string, url: string, headersJson: string, body: string, stream: boolean): boolean;
+  abortLlmHttp?(requestId: string): void;
+  drainLlmHttpEventsJson?(requestId: string): string;
+  showBackgroundChatNotification?(title: string, body: string): void;
   sendPetReplyBubblesJson(json: string): void;
   syncPetHistoryJson(json: string): void;
 }
@@ -170,6 +176,7 @@ declare global {
     __onFloatIndulgenceTimeout?: (appLabel: string, stayMinutes: number) => void;
     __onFloatResumeSync?: () => void;
     __onFloatPauseSync?: () => void;
+    __onNativeHttpEvent?: (requestId: string) => void;
   }
 }
 
@@ -388,6 +395,27 @@ export function clearNativePendingTurnsBefore(cutoffMs: number): void {
   if (!isFloatCompanionNativeAvailable() || cutoffMs <= 0) return;
   try {
     window.FloatCompanion?.clearPendingNativeTurnsBefore?.(cutoffMs);
+  } catch { /* ignore */ }
+}
+
+export function recordNativeMainChatTurn(sessionId: string, role: string, text: string, ts: number): void {
+  if (!isFloatCompanionNativeAvailable() || !sessionId || ts <= 0) return;
+  try {
+    window.FloatCompanion?.recordMainChatTurn?.(sessionId, role, text, ts);
+  } catch { /* ignore */ }
+}
+
+export function clearNativeMainChatTailTurnsBefore(cutoffMs: number): void {
+  if (!isFloatCompanionNativeAvailable() || cutoffMs <= 0) return;
+  try {
+    window.FloatCompanion?.clearMainChatTailTurnsBefore?.(cutoffMs);
+  } catch { /* ignore */ }
+}
+
+export function showNativeBackgroundChatNotification(title: string, body: string): void {
+  if (!isFloatCompanionNativeAvailable() || !title.trim() || !body.trim()) return;
+  try {
+    window.FloatCompanion?.showBackgroundChatNotification?.(title.trim(), body.trim());
   } catch { /* ignore */ }
 }
 
