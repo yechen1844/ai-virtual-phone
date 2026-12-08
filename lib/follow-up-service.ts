@@ -58,14 +58,17 @@ import {
     appendCompanionLog,
     clearNativePendingTurnsBefore,
     consumeNativeDeliveredWakes,
+    getLastSharedProactiveAt,
     hasNativePendingDeliveredWakes,
     isFloatCompanionNativeAvailable,
     isNativeBackgroundGenerating,
     isNativeBackgroundTakingOver,
     isNativeKeepAliveServiceActive,
     loadPetConfig,
+    releaseNativeProactiveSlot,
     takeRealPhoneScreenshot,
     toPetBubbleItem,
+    tryClaimNativeProactiveSlot,
     type PetBubbleItem,
 } from "./float-companion";
 import { createAbortError, isAbortError } from "./abort-utils";
@@ -380,12 +383,44 @@ async function dispatchBackgroundMessagesOneByOne(sessionId: string, messages: C
     }
 }
 
-type BackgroundCompletionRound = {
-    text: string;
-    responseBatchId?: string;
-    rawResponseText?: string;
-    reasoningText?: string;
-};
+type BackgroundCompletionRound =
+    | {
+        kind?: "text";
+        text: string;
+        responseBatchId?: string;
+        rawResponseText?: string;
+        reasoningText?: string;
+    }
+    | {
+        kind: "tool_notice";
+        text: string;
+    }
+    | {
+        kind: "tool_call";
+        text: string;
+        responseBatchId?: string;
+        responseRoundId?: string;
+        senderCharacterId?: string;
+        senderName?: string;
+    }
+    | {
+        kind: "tool_result";
+        text: string;
+        toolExecutionId?: string;
+    }
+    | {
+        kind: "native_tool_assistant";
+        rawResponseText?: string;
+        reasoningText?: string;
+        nativeToolCalls: NonNullable<ChatMessage["nativeToolCalls"]>;
+        nativeToolOpenRouterReasoningDetails?: ChatMessage["nativeToolOpenRouterReasoningDetails"];
+    }
+    | {
+        kind: "native_tool_result";
+        content: string;
+        toolExecutionId?: string;
+        nativeToolResult: NonNullable<ChatMessage["nativeToolResult"]>;
+    };
 
 async function generateBackgroundCompletionRounds(
     session: Parameters<typeof generateChatCompletion>[0],
@@ -416,17 +451,72 @@ async function generateBackgroundCompletionRounds(
                     const reasoningText = pendingReasoning;
                     pendingReasoning = undefined;
                     rounds.push({
+                        kind: "text",
                         text,
                         responseBatchId: meta?.responseBatchId,
                         rawResponseText: meta?.rawResponseText ?? text,
                         reasoningText,
                     });
                 },
+                onToolNotice: (notice) => {
+                    if (!notice.trim()) return;
+                    rounds.push({ kind: "tool_notice", text: notice });
+                },
+                onToolAssistantTurn: (content, turnOpts) => {
+                    if (!content.trim()) return;
+                    rounds.push({
+                        kind: "tool_call",
+                        text: content,
+                        responseBatchId: turnOpts?.responseBatchId,
+                        responseRoundId: turnOpts?.responseRoundId,
+                        senderCharacterId: turnOpts?.senderCharacterId,
+                        senderName: turnOpts?.senderName,
+                    });
+                },
+                onToolResult: (content, resOpts) => {
+                    if (!content.trim()) return;
+                    rounds.push({
+                        kind: "tool_result",
+                        text: content,
+                        toolExecutionId: resOpts?.toolExecutionId,
+                    });
+                },
+                onNativeToolAssistantTurn: (payload) => {
+                    const reasoningText = payload.reasoning ?? pendingReasoning;
+                    pendingReasoning = undefined;
+                    if (payload.content.trim()) {
+                        rounds.push({
+                            kind: "text",
+                            text: payload.content,
+                            rawResponseText: payload.rawContent,
+                            reasoningText,
+                        });
+                    }
+                    rounds.push({
+                        kind: "native_tool_assistant",
+                        rawResponseText: payload.rawContent,
+                        reasoningText,
+                        nativeToolCalls: payload.toolCalls,
+                        nativeToolOpenRouterReasoningDetails: payload.openRouterReasoningDetails,
+                    });
+                },
+                onNativeToolResult: (payload) => {
+                    rounds.push({
+                        kind: "native_tool_result",
+                        content: payload.content,
+                        toolExecutionId: payload.toolExecutionId,
+                        nativeToolResult: {
+                            toolCallId: payload.toolCallId,
+                            name: payload.name,
+                            content: payload.content,
+                        },
+                    });
+                },
             },
         );
         if (rounds.length === 0) {
             const fallback = flattenCompletionResult(result);
-            if (fallback.trim()) rounds.push({ text: fallback, rawResponseText: fallback, reasoningText: pendingReasoning });
+            if (fallback.trim()) rounds.push({ kind: "text", text: fallback, rawResponseText: fallback, reasoningText: pendingReasoning });
         }
         return rounds;
     } finally {
@@ -446,6 +536,64 @@ async function saveBackgroundCompletionRounds(
     let newCount = currentCount;
     let stateValues: StateValue[] = [];
     for (const round of rounds) {
+        if (round.kind === "tool_notice") {
+            const msg = pushChatMessage({
+                sessionId,
+                role: "system",
+                content: round.text,
+                mediaType: "tool_notice",
+            });
+            if (!options?.silent) {
+                await dispatchBackgroundMessagesOneByOne(sessionId, [msg], Boolean(options?.fromFloatPet));
+            }
+            continue;
+        }
+        if (round.kind === "tool_call") {
+            pushChatMessage({
+                sessionId,
+                role: "assistant",
+                content: round.text,
+                mediaType: "tool_call",
+                responseBatchId: round.responseBatchId,
+                responseRoundId: round.responseRoundId,
+                senderCharacterId: options?.senderCharacterId ?? round.senderCharacterId,
+                senderName: options?.senderName ?? round.senderName,
+            });
+            continue;
+        }
+        if (round.kind === "tool_result") {
+            pushChatMessage({
+                sessionId,
+                role: "tool",
+                content: round.text,
+                mediaType: "tool_result",
+                toolExecutionId: round.toolExecutionId,
+            });
+            continue;
+        }
+        if (round.kind === "native_tool_assistant") {
+            pushChatMessage({
+                sessionId,
+                role: "assistant",
+                content: "",
+                rawResponseText: round.rawResponseText,
+                nativeToolCalls: round.nativeToolCalls,
+                nativeToolReasoning: round.reasoningText,
+                nativeToolOpenRouterReasoningDetails: round.nativeToolOpenRouterReasoningDetails,
+            });
+            continue;
+        }
+        if (round.kind === "native_tool_result") {
+            pushChatMessage({
+                sessionId,
+                role: "tool",
+                content: round.content,
+                mediaType: "tool_result",
+                toolExecutionId: round.toolExecutionId,
+                nativeToolResult: round.nativeToolResult,
+            });
+            continue;
+        }
         const result = await parseAndSaveResponse(
             round.text,
             sessionId,
@@ -625,9 +773,9 @@ let isReconcilingNativeWakes = false;
 
 /** 认领并合并原生后台已发送的主动联系/日程提醒/沉溺提醒/桌宠直聊消息，按时间戳顺序幂等落库 */
 export function reconcileNativeDeliveredWakes(): Promise<void> {
-    const run = async () => {
+    const run = async (): Promise<boolean> => {
         const delivered = consumeNativeDeliveredWakes();
-        if (delivered.length === 0) return;
+        if (delivered.length === 0) return false;
 
         let consumedAny = false;
         extendScheduledOutboxGrace();
@@ -812,15 +960,18 @@ export function reconcileNativeDeliveredWakes(): Promise<void> {
             isReconcilingNativeWakes = false;
         }
         await syncPetHistoryToNative();
-        // 关键：原生合流并清掉 pendingNativeTurns 后，必须同步刷新 nativeBgBundle，
-        // 否则下一轮后台主动消息会拿着清缓存前的旧快照 + 空的 pendingTurns，导致完全看不到上一条主动回复。
-        if (consumedAny) {
-            await syncTimedWakesToNative();
-        }
+        return consumedAny;
     };
 
-    reconcileNativeQueue = reconcileNativeQueue.then(run, run);
-    return reconcileNativeQueue;
+    const chained = reconcileNativeQueue.then(run, run);
+    reconcileNativeQueue = chained.then(() => undefined, () => undefined);
+    // 关键：原生合流并清掉 pendingNativeTurns 后，在队列外触发 refresh（skipReconcile），
+    // 彻底避免 reconcileNativeQueue 与 syncTimedWakesToNative 彼此互等死锁。
+    return chained.then((consumed) => {
+        if (consumed) {
+            return syncTimedWakesToNative({ skipReconcile: true });
+        }
+    });
 }
 
 async function buildNativeRequestSpec(
@@ -882,20 +1033,25 @@ const yieldUiFrame = (): Promise<void> => new Promise((resolve) => setTimeout(re
 
 let syncTimedWakesInFlight: Promise<void> | null = null;
 let syncTimedWakesNeedsRerun = false;
+let syncTimedWakesPendingSkipReconcile = false;
 let lastSyncedBgBundleSig = "";
 
 /** 将前端待触发的 TimedWake / FollowUp / IdleReconnect / 日程提醒 / 桌宠主动搭话 / 沉溺提醒模板同步给安卓原生后台（带互斥排队与让帧） */
-export async function syncTimedWakesToNative(): Promise<void> {
+export async function syncTimedWakesToNative(options?: { skipReconcile?: boolean }): Promise<void> {
     if (!isFloatCompanionNativeAvailable()) return;
     if (syncTimedWakesInFlight) {
         syncTimedWakesNeedsRerun = true;
+        if (!options?.skipReconcile) syncTimedWakesPendingSkipReconcile = false;
         return syncTimedWakesInFlight;
     }
 
+    syncTimedWakesPendingSkipReconcile = Boolean(options?.skipReconcile);
     syncTimedWakesInFlight = (async () => {
         do {
             syncTimedWakesNeedsRerun = false;
-            await runSyncTimedWakesToNativeOnce();
+            const skipReconcile = syncTimedWakesPendingSkipReconcile;
+            syncTimedWakesPendingSkipReconcile = false;
+            await runSyncTimedWakesToNativeOnce({ skipReconcile });
         } while (syncTimedWakesNeedsRerun);
     })().finally(() => {
         syncTimedWakesInFlight = null;
@@ -904,11 +1060,11 @@ export async function syncTimedWakesToNative(): Promise<void> {
     return syncTimedWakesInFlight;
 }
 
-async function runSyncTimedWakesToNativeOnce(): Promise<void> {
+async function runSyncTimedWakesToNativeOnce(options?: { skipReconcile?: boolean }): Promise<void> {
     if (!isFloatCompanionNativeAvailable()) return;
     try {
         // 先吸收原生后台尚未合流的对话与提醒，避免用未合流的旧历史重编译模板快照
-        if (!isReconcilingNativeWakes) {
+        if (!options?.skipReconcile && !isReconcilingNativeWakes) {
             await reconcileNativeDeliveredWakes();
         }
         const chars = loadCharacters();
@@ -925,6 +1081,7 @@ async function runSyncTimedWakesToNativeOnce(): Promise<void> {
             charName: string;
             fireAt: number;
             allowVision?: boolean;
+            cooldownMs?: number;
             bailoutTriggerKey?: string;
             requestSpec: Awaited<ReturnType<typeof buildNativeRequestSpec>>;
         };
@@ -1029,6 +1186,7 @@ async function runSyncTimedWakesToNativeOnce(): Promise<void> {
                     charName: charNameOf(rule.characterId),
                     fireAt: nextDueAt,
                     allowVision: Boolean(petCfg.allowVision),
+                    cooldownMs: resolveIdleSharedCooldownMs(intervalMs),
                     bailoutTriggerKey: `idle:${rule.id}:${effectiveConsecutive}`,
                     requestSpec: spec,
                 });
@@ -1231,7 +1389,16 @@ function pollScheduleNotes(now: number) {
 async function fireScheduleReminder(note: ScheduleNote, sessionId: string) {
     scheduleReminderFiringSet.add(note.id);
     cancelBailoutKey(`snote:${note.id}`);
+    let claimed = false;
+    let succeeded = false;
     try {
+        for (let attempt = 0; attempt < 15; attempt++) {
+            if (tryClaimNativeProactiveSlot(sessionId, "webview_schedule_reminder", 0)) {
+                claimed = true;
+                break;
+            }
+            await delay(2000);
+        }
         const session = loadChatSessions().find(s => s.id === sessionId);
         if (!session) return;
 
@@ -1256,6 +1423,7 @@ async function fireScheduleReminder(note: ScheduleNote, sessionId: string) {
             undefined,
             latestMessages,
         );
+        succeeded = true;
 
         if (hasVisible) scheduleFollowUp(session.id, 0, stateValues);
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: session.id } }));
@@ -1273,6 +1441,7 @@ async function fireScheduleReminder(note: ScheduleNote, sessionId: string) {
         });
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId } }));
     } finally {
+        if (claimed) releaseNativeProactiveSlot(sessionId, "webview_schedule_reminder", succeeded);
         backgroundGeneratingSessions.delete(sessionId);
         cancelledBackgroundSessions.delete(sessionId);
         scheduleReminderFiringSet.delete(note.id);
@@ -1328,8 +1497,10 @@ async function fireFollowUp(sched: { sessionId: string; count: number; delaySec?
         return;
     }
 
+    if (!tryClaimNativeProactiveSlot(sched.sessionId, "webview_follow_up", 0)) return;
     firingSet.add(sched.sessionId);
     clearFollowUpSchedule(sched.sessionId); // clear before firing
+    let succeeded = false;
 
     try {
         const sessions = loadChatSessions();
@@ -1405,6 +1576,7 @@ async function fireFollowUp(sched: { sessionId: string; count: number; delaySec?
         }
 
         const { hasVisible, newCount, stateValues } = await saveBackgroundCompletionRounds(rounds, session.id, sched.count, count, latestMessages);
+        succeeded = true;
         console.log(`[FollowUp] Result: hasVisible=${hasVisible}, newCount=${newCount}`);
 
         // 本地已完成这一轮，撤销服务端对应的兜底预约（只撤本轮的精确键，
@@ -1432,6 +1604,7 @@ async function fireFollowUp(sched: { sessionId: string; count: number; delaySec?
         });
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: sched.sessionId } }));
     } finally {
+        releaseNativeProactiveSlot(sched.sessionId, "webview_follow_up", succeeded);
         backgroundGeneratingSessions.delete(sched.sessionId);
         cancelledBackgroundSessions.delete(sched.sessionId);
         firingSet.delete(sched.sessionId);
@@ -1443,7 +1616,17 @@ async function fireFollowUp(sched: { sessionId: string; count: number; delaySec?
 
 const idleReconnectFiringSet = new Set<string>();
 let lastIdleReconnectPollAt = 0;
-const IDLE_RECONNECT_POLL_INTERVAL_MS = 60_000;
+const IDLE_RECONNECT_POLL_INTERVAL_MS = 15_000;
+
+/** 与原生桌宠主动搭话共用冷却窗口：至少 60 秒，不超过冷场间隔本身或桌宠间隔的一半（防止长间隔规则永远饿死） */
+function resolveIdleSharedCooldownMs(intervalMs: number): number {
+    const petCfg = loadPetConfig();
+    const petIntervalMs = petCfg.enabled && petCfg.proactiveEnabled !== false
+        ? Math.max(60_000, (petCfg.proactiveIntervalMinutes || 10) * 60_000)
+        : 10 * 60_000;
+    const sharedWindow = Math.max(60_000, Math.floor(petIntervalMs * 0.5));
+    return Math.min(intervalMs, sharedWindow);
+}
 
 function pollIdleReconnect(now: number) {
     if (now - lastIdleReconnectPollAt < IDLE_RECONNECT_POLL_INTERVAL_MS) return;
@@ -1464,9 +1647,12 @@ function pollIdleReconnect(now: number) {
         if (effectiveConsecutive >= IDLE_RECONNECT_MAX_CONSECUTIVE) continue;
 
         const intervalMs = Math.max(1, rule.intervalMinutes) * 60_000;
+        const sharedCooldownMs = resolveIdleSharedCooldownMs(intervalMs);
+        const lastSharedAt = getLastSharedProactiveAt(rule.sessionId);
         const nextDueAt = Math.max(
             lastUserAt + intervalMs,
             rule.lastFiredAt ? rule.lastFiredAt + intervalMs : 0,
+            lastSharedAt > 0 ? lastSharedAt + sharedCooldownMs : 0,
             rule.suppressedUntil ?? 0,
         );
         if (now < nextDueAt) continue;
@@ -1479,7 +1665,12 @@ function pollIdleReconnect(now: number) {
 }
 
 async function fireIdleReconnect(rule: IdleReconnectRule, lastUserAt: number) {
+    const intervalMs = Math.max(1, rule.intervalMinutes) * 60_000;
+    const sharedCooldownMs = resolveIdleSharedCooldownMs(intervalMs);
+    if (!tryClaimNativeProactiveSlot(rule.sessionId, "webview_idle_reconnect", sharedCooldownMs)) return;
+
     idleReconnectFiringSet.add(rule.id);
+    let succeeded = false;
     try {
         const session = loadChatSessions().find(s => s.id === rule.sessionId);
         if (!session || session.isGroup || session.contactId !== rule.characterId) return;
@@ -1503,7 +1694,6 @@ async function fireIdleReconnect(rule: IdleReconnectRule, lastUserAt: number) {
         );
 
         if (isBackgroundGenerationCancelled(session.id)) {
-            const intervalMs = Math.max(1, rule.intervalMinutes) * 60_000;
             const suppressed = suppressIdleReconnectUntil(rule.id, Date.now() + intervalMs);
             if (suppressed) void armIdleReconnectBailout(suppressed);
             window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: session.id } }));
@@ -1517,6 +1707,7 @@ async function fireIdleReconnect(rule: IdleReconnectRule, lastUserAt: number) {
             undefined,
             latestMessages,
         );
+        succeeded = true;
         markIdleReconnectFired(rule.id, Date.now());
         if (hasVisible) scheduleFollowUp(session.id, 0, stateValues);
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: session.id } }));
@@ -1526,7 +1717,6 @@ async function fireIdleReconnect(rule: IdleReconnectRule, lastUserAt: number) {
         if (refreshed) void armIdleReconnectBailout(refreshed);
     } catch (error: unknown) {
         if (isAbortError(error) || isBackgroundGenerationCancelled(rule.sessionId)) {
-            const intervalMs = Math.max(1, rule.intervalMinutes) * 60_000;
             const suppressed = suppressIdleReconnectUntil(rule.id, Date.now() + intervalMs);
             if (suppressed) void armIdleReconnectBailout(suppressed);
             window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: rule.sessionId } }));
@@ -1535,6 +1725,7 @@ async function fireIdleReconnect(rule: IdleReconnectRule, lastUserAt: number) {
         console.error("[IdleReconnect] Error:", error);
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: rule.sessionId } }));
     } finally {
+        releaseNativeProactiveSlot(rule.sessionId, "webview_idle_reconnect", succeeded);
         backgroundGeneratingSessions.delete(rule.sessionId);
         cancelledBackgroundSessions.delete(rule.sessionId);
         idleReconnectFiringSet.delete(rule.id);
@@ -1542,10 +1733,12 @@ async function fireIdleReconnect(rule: IdleReconnectRule, lastUserAt: number) {
 }
 
 async function fireTimedWake(sched: TimedWakeSchedule) {
+    if (!tryClaimNativeProactiveSlot(sched.sessionId, "webview_timed_wake", 0)) return;
     timedWakeFiringSet.add(sched.id);
     removeTimedWakeSchedule(sched.id);
     // 本地接手触发：撤销服务端兜底预约（生成中被杀由发送保险单接管）
     cancelBailoutKey(`timedwake:${sched.id}`);
+    let succeeded = false;
 
     try {
         const sessions = loadChatSessions();
@@ -1583,6 +1776,7 @@ async function fireTimedWake(sched: TimedWakeSchedule) {
             undefined,
             latestMessages,
         );
+        succeeded = true;
         console.log(`[TimedWake] Result: hasVisible=${hasVisible}`);
 
         if (hasVisible) {
@@ -1605,6 +1799,7 @@ async function fireTimedWake(sched: TimedWakeSchedule) {
         });
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: sched.sessionId } }));
     } finally {
+        releaseNativeProactiveSlot(sched.sessionId, "webview_timed_wake", succeeded);
         backgroundGeneratingSessions.delete(sched.sessionId);
         cancelledBackgroundSessions.delete(sched.sessionId);
         timedWakeFiringSet.delete(sched.id);

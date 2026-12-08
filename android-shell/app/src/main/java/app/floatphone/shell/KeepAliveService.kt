@@ -6,10 +6,8 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -49,8 +47,6 @@ class KeepAliveService : Service() {
         private const val NOTIF_ID = 81
         @Volatile var instance: KeepAliveService? = null
         @Volatile var isMediaSessionActive: Boolean = false
-        private val wakeLockLock = Any()
-        private var wakeLock: PowerManager.WakeLock? = null
 
         fun start(c: Context) {
             val i = Intent(c, KeepAliveService::class.java)
@@ -58,40 +54,7 @@ class KeepAliveService : Service() {
         }
 
         fun stop(c: Context) {
-            NativeWakeAlarmScheduler.cancel(c)
             c.stopService(Intent(c, KeepAliveService::class.java))
-        }
-
-        fun acquireWakeHandoff(c: Context, timeoutMs: Long = 45_000L) {
-            acquireWakeLockInternal(c, timeoutMs)
-        }
-
-        fun acquireTaskWakeLock(c: Context, timeoutMs: Long = 210_000L) {
-            acquireWakeLockInternal(c, timeoutMs)
-        }
-
-        private fun acquireWakeLockInternal(c: Context, timeoutMs: Long) {
-            synchronized(wakeLockLock) {
-                val pm = c.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
-                val wl = wakeLock ?: pm.newWakeLock(
-                    PowerManager.PARTIAL_WAKE_LOCK,
-                    "floatphone:NativeBgWake",
-                ).apply {
-                    setReferenceCounted(false)
-                    wakeLock = this
-                }
-                runCatching { wl.acquire(timeoutMs) }
-            }
-        }
-
-        fun releaseWakeLockIfIdle() {
-            synchronized(wakeLockLock) {
-                if (instance?.firingTimedWakeIds?.isNotEmpty() == true) return
-                runCatching {
-                    if (wakeLock?.isHeld == true) wakeLock?.release()
-                }
-                wakeLock = null
-            }
         }
 
         fun hasActiveBgTask(): Boolean =
@@ -107,12 +70,12 @@ class KeepAliveService : Service() {
     private var player: MediaPlayer? = null
     private var mediaSession: MediaSession? = null
     private var petOverlay: FloatPetOverlay? = null
-    private var screenWakeReceiver: BroadcastReceiver? = null
     private val heartbeatHandler = Handler(Looper.getMainLooper())
     private val lastIndulgenceNotifyAt = mutableMapOf<String, Long>()
     private val indulgenceAccumMs = mutableMapOf<String, Long>()
     private val indulgenceLastSeenAt = mutableMapOf<String, Long>()
     private var lastHeartbeatAt = 0L
+    private var lastCloudLeasePulseAt = 0L
     private var stepSensorRegistered = false
     private val stepSensorListener = object : SensorEventListener {
         override fun onSensorChanged(event: SensorEvent?) {
@@ -145,8 +108,17 @@ class KeepAliveService : Service() {
         super.onCreate()
         instance = this
         createChannel()
-        applyKeepAliveModeInternal()
-        registerScreenWakeReceiver()
+        initMediaSession()
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(
+                NOTIF_ID,
+                buildNotif("Float 身旁陪伴中"),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+            )
+        } else {
+            startForeground(NOTIF_ID, buildNotif("Float 身旁陪伴中"))
+        }
+        startSilenceLoop()
         ensureStepSensorRegistered()
 
         petOverlay = FloatPetOverlay(this) { userText, includeScreen ->
@@ -168,22 +140,6 @@ class KeepAliveService : Service() {
         heartbeatHandler.postDelayed(heartbeatTask, 15_000L)
     }
 
-    private fun startForegroundForMode(noAudio: Boolean) {
-        val text = if (noAudio) "Float 后台陪伴中（无音频省电）" else "Float 身旁陪伴中"
-        val fgType = when {
-            Build.VERSION.SDK_INT >= 34 -> {
-                if (noAudio) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-                else ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-            }
-            Build.VERSION.SDK_INT >= 29 -> {
-                if (noAudio) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                else ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-            }
-            else -> 0
-        }
-        startForeground(NOTIF_ID, buildNotif(text), fgType)
-    }
-
     private fun stopSilenceAudioAndMediaSession() {
         runCatching { player?.stop() }
         runCatching { player?.release() }
@@ -197,66 +153,8 @@ class KeepAliveService : Service() {
         isMediaSessionActive = false
     }
 
-    fun applyKeepAliveMode() {
-        heartbeatHandler.post { applyKeepAliveModeInternal() }
-    }
-
-    private fun applyKeepAliveModeInternal() {
-        val noAudio = FloatCompanionStore.isNoAudioKeepAlive(this)
-        if (noAudio) {
-            stopSilenceAudioAndMediaSession()
-            startForegroundForMode(noAudio = true)
-            NativeWakeAlarmScheduler.scheduleNext(this)
-        } else {
-            if (mediaSession == null) initMediaSession()
-            startForegroundForMode(noAudio = false)
-            if (player == null) startSilenceLoop()
-            NativeWakeAlarmScheduler.cancel(this)
-        }
-    }
-
-    private fun registerScreenWakeReceiver() {
-        if (screenWakeReceiver != null) return
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(context: Context?, intent: Intent?) {
-                val action = intent?.action ?: return
-                if (action == Intent.ACTION_SCREEN_ON || action == Intent.ACTION_USER_PRESENT) {
-                    heartbeatHandler.post {
-                        runCatching { checkCompanionHeartbeat() }
-                    }
-                }
-            }
-        }
-        val filter = IntentFilter().apply {
-            addAction(Intent.ACTION_SCREEN_ON)
-            addAction(Intent.ACTION_USER_PRESENT)
-        }
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
-            } else {
-                registerReceiver(receiver, filter)
-            }
-            screenWakeReceiver = receiver
-        }
-    }
-
-    fun onWakeAlarmFired() {
-        heartbeatHandler.post {
-            runCatching { checkCompanionHeartbeat() }
-            if (FloatCompanionStore.isNoAudioKeepAlive(this)) {
-                NativeWakeAlarmScheduler.scheduleNext(this)
-            }
-            heartbeatHandler.postDelayed({ releaseWakeLockIfIdle() }, 600L)
-        }
-    }
-
     private fun finishBgTask(taskId: String) {
         firingTimedWakeIds.remove(taskId)
-        if (FloatCompanionStore.isNoAudioKeepAlive(this)) {
-            NativeWakeAlarmScheduler.scheduleNext(this)
-        }
-        releaseWakeLockIfIdle()
     }
 
     fun ensureStepSensorRegistered() {
@@ -269,16 +167,10 @@ class KeepAliveService : Service() {
         }.getOrDefault(false)
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == NativeWakeAlarmScheduler.ACTION_ALARM_WAKEUP) {
-            onWakeAlarmFired()
-        }
-        return START_NOT_STICKY
-    }
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_NOT_STICKY
 
     /** 用户从系统“最近任务”划掉 Float 后台时，干脆清理悬浮窗并停止保活服务，不留幽灵球 */
     override fun onTaskRemoved(rootIntent: Intent?) {
-        NativeWakeAlarmScheduler.cancel(this)
         petOverlay?.hideAllPetUi()
         petOverlay?.hideAppGateOverlay()
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -287,10 +179,7 @@ class KeepAliveService : Service() {
     }
 
     override fun onDestroy() {
-        NativeWakeAlarmScheduler.cancel(this)
         heartbeatHandler.removeCallbacksAndMessages(null)
-        screenWakeReceiver?.let { runCatching { unregisterReceiver(it) } }
-        screenWakeReceiver = null
         if (stepSensorRegistered) {
             runCatching {
                 (getSystemService(Context.SENSOR_SERVICE) as? SensorManager)?.unregisterListener(stepSensorListener)
@@ -305,7 +194,6 @@ class KeepAliveService : Service() {
 
         stopSilenceAudioAndMediaSession()
         instance = null
-        releaseWakeLockIfIdle()
         super.onDestroy()
     }
 
@@ -704,6 +592,7 @@ class KeepAliveService : Service() {
                 )
             }
         }
+        pulsePendingCloudBailoutLeases(now)
         if (isAppForeground) {
             // 回到 Float 前台后清空所有沉溺累计计时
             indulgenceAccumMs.clear()
@@ -986,22 +875,22 @@ class KeepAliveService : Service() {
                         continue
                     }
                 }
-                if (kind == "idle_reconnect") {
-                    val lastNativeAt = FloatCompanionStore.getLastNativeProactiveAt(this)
-                    if (lastNativeAt > 0L && now - lastNativeAt < 60_000L) {
-                        continue
-                    }
+                val spec = item.optJSONObject("requestSpec") ?: continue
+                val slotSource = "native_$kind"
+                val taskCooldownMs = if (kind == "idle_reconnect") {
+                    item.optLong("cooldownMs", 60_000L).coerceAtLeast(60_000L)
+                } else {
+                    0L
                 }
-                if (!firingTimedWakeIds.add(id)) continue
-
-                val spec = item.optJSONObject("requestSpec")
-                if (spec == null) {
-                    finishBgTask(id)
+                if (!FloatCompanionStore.tryClaimProactiveSlot(this, sessionId, slotSource, taskCooldownMs)) {
+                    if (bailoutKey.isNotBlank()) {
+                        extendCloudBailoutLeaseAsync(bailoutKey)
+                    }
                     continue
                 }
-
-                if (FloatCompanionStore.isNoAudioKeepAlive(this)) {
-                    acquireTaskWakeLock(this)
+                if (!firingTimedWakeIds.add(id)) {
+                    FloatCompanionStore.releaseProactiveSlot(this, sessionId, slotSource, false)
+                    continue
                 }
 
                 if (bailoutKey.isNotBlank()) {
@@ -1014,6 +903,7 @@ class KeepAliveService : Service() {
                 val taskAllowVision = item.optBoolean("allowVision", fallbackAllowVision)
 
                 networkExecutor.execute {
+                    var succeeded = false
                     try {
                         val (shotDataUrl, shotPath) = if (kind == "idle_reconnect") {
                             captureScreenForProactiveIfAllowed(taskAllowVision)
@@ -1037,6 +927,7 @@ class KeepAliveService : Service() {
                             charName = charName,
                         )
                         if (ok && replyOrErr.isNotBlank()) {
+                            succeeded = true
                             completedBgTaskIds.add(id)
                             FloatCompanionStore.markCompletedBgTask(this, id)
                             cancelCloudBailoutForNativeTask(kind, id, ruleId, sessionId)
@@ -1075,39 +966,40 @@ class KeepAliveService : Service() {
                             )
                         }
                     } finally {
+                        FloatCompanionStore.releaseProactiveSlot(this, sessionId, slotSource, succeeded)
                         finishBgTask(id)
                     }
                 }
             }
         }
 
-        // 桌宠后台定时主动发起聊天（受开关、间隔与安静时段控制）
+        // 桌宠后台定时主动发起聊天（受开关、间隔与安静时段控制；与冷场重连共用冷却锚点）
         val petPro = bundle.optJSONObject("petProactive") ?: return
         if (!petPro.optBoolean("enabled", false)) return
         if (FloatCompanionStore.isInQuietPeriod(this)) return
         if (hasImminentTask) return
 
+        val sessionId = petPro.optString("sessionId")
         val intervalMin = petPro.optInt("intervalMinutes", 10).coerceAtLeast(1)
         val intervalMs = intervalMin * 60_000L
         val lastChatAt = petPro.optLong("lastChatActivityAt", 0L)
+        val lastSharedAt = FloatCompanionStore.getLastSharedProactiveAt(this, sessionId)
         val lastNativeAt = FloatCompanionStore.getLastNativeProactiveAt(this)
-        val anchor = maxOf(lastChatAt, lastNativeAt)
+        val anchor = maxOf(lastChatAt, lastSharedAt, lastNativeAt)
         if (anchor <= 0L || now - anchor < intervalMs) return
 
         val proId = "pet_proactive:${anchor / 60_000L}"
-        if (completedBgTaskIds.contains(proId) || FloatCompanionStore.hasCompletedBgTask(this, proId) || !firingTimedWakeIds.add(proId)) return
+        if (completedBgTaskIds.contains(proId) || FloatCompanionStore.hasCompletedBgTask(this, proId)) return
 
-        val sessionId = petPro.optString("sessionId")
         val characterId = petPro.optString("characterId")
         val charName = petPro.optString("charName").ifBlank { "Char" }
         val userName = petPro.optString("userName").ifBlank { "你" }
-        val spec = petPro.optJSONObject("requestSpec") ?: run {
-            finishBgTask(proId)
+        val spec = petPro.optJSONObject("requestSpec") ?: return
+        val proSlotSource = "native_pet_proactive"
+        if (!FloatCompanionStore.tryClaimProactiveSlot(this, sessionId, proSlotSource, intervalMs)) return
+        if (!firingTimedWakeIds.add(proId)) {
+            FloatCompanionStore.releaseProactiveSlot(this, sessionId, proSlotSource, false)
             return
-        }
-
-        if (FloatCompanionStore.isNoAudioKeepAlive(this)) {
-            acquireTaskWakeLock(this)
         }
 
         val fallbackPetVision = runCatching {
@@ -1116,6 +1008,7 @@ class KeepAliveService : Service() {
         val petAllowVision = petPro.optBoolean("allowVision", fallbackPetVision)
 
         networkExecutor.execute {
+            var succeeded = false
             try {
                 val elapsedMin = ((now - anchor) / 60_000L).coerceAtLeast(intervalMin.toLong())
                 val (shotDataUrl, shotPath) = captureScreenForProactiveIfAllowed(petAllowVision)
@@ -1139,6 +1032,7 @@ class KeepAliveService : Service() {
                     charName = charName,
                 )
                 if (ok && replyOrErr.isNotBlank()) {
+                    succeeded = true
                     completedBgTaskIds.add(proId)
                     FloatCompanionStore.markCompletedBgTask(this, proId)
                     val nowTs = System.currentTimeMillis()
@@ -1175,6 +1069,7 @@ class KeepAliveService : Service() {
                     )
                 }
             } finally {
+                FloatCompanionStore.releaseProactiveSlot(this, sessionId, proSlotSource, succeeded)
                 finishBgTask(proId)
             }
         }
@@ -2554,10 +2449,15 @@ class KeepAliveService : Service() {
             val id = item.optString("id")
             val fireAt = item.optLong("fireAt", 0L)
             if (id.isBlank() || fireAt <= 0L || fireAt > now) continue
-            if (!firingTimedWakeIds.add(id)) continue
+            val sessionId = item.optString("sessionId")
+            val legacySlotSource = "native_legacy_timed_wake"
+            if (!FloatCompanionStore.tryClaimProactiveSlot(this, sessionId, legacySlotSource, 0L)) continue
+            if (!firingTimedWakeIds.add(id)) {
+                FloatCompanionStore.releaseProactiveSlot(this, sessionId, legacySlotSource, false)
+                continue
+            }
 
             FloatCompanionStore.removeNativeTimedWake(this, id)
-            val sessionId = item.optString("sessionId")
             val characterId = item.optString("characterId")
             val charName = item.optString("charName").ifBlank { "Char" }
             val messagesJson = item.optString("messagesJson", "[]")
@@ -2565,14 +2465,12 @@ class KeepAliveService : Service() {
             val apiKey = item.optString("apiKey").trim()
             val model = item.optString("model").trim()
 
-            if (FloatCompanionStore.isNoAudioKeepAlive(this)) {
-                acquireTaskWakeLock(this)
-            }
-
             networkExecutor.execute {
+                var succeeded = false
                 try {
                     val reply = requestLlmWithPresetSnapshot(messagesJson, apiUrl, apiKey, model, sessionId)
                     if (reply.isNotBlank()) {
+                        succeeded = true
                         val bundle = FloatCompanionStore.getNativeBgBundle(this)
                         val stickersMap = bundle.optJSONObject("petStickers")
                         val prefs = resolveSessionReplyPrefs(bundle, sessionId)
@@ -2597,6 +2495,7 @@ class KeepAliveService : Service() {
                         )
                     }
                 } finally {
+                    FloatCompanionStore.releaseProactiveSlot(this, sessionId, legacySlotSource, succeeded)
                     finishBgTask(id)
                 }
             }
@@ -2869,6 +2768,27 @@ class KeepAliveService : Service() {
                     response.close()
                 }
             })
+        }
+    }
+
+    /** 只要 APK 进程仍存活（含前台 WebView 运行时），每 45 秒为即将到期的待办云端兜底任务续租，避免云端在本地仍在线时抢跑 */
+    private fun pulsePendingCloudBailoutLeases(now: Long) {
+        if (now - lastCloudLeasePulseAt < 45_000L) return
+        lastCloudLeasePulseAt = now
+        val bundle = FloatCompanionStore.getNativeBgBundle(this)
+        val tasks = bundle.optJSONArray("tasks") ?: return
+        val seenKeys = mutableSetOf<String>()
+        for (i in 0 until tasks.length()) {
+            val item = tasks.optJSONObject(i) ?: continue
+            val id = item.optString("id")
+            val fireAt = item.optLong("fireAt", 0L)
+            val bailoutKey = item.optString("bailoutTriggerKey", "")
+            if (id.isBlank() || bailoutKey.isBlank() || fireAt <= 0L) continue
+            if (fireAt > now + 180_000L) continue
+            if (completedBgTaskIds.contains(id) || FloatCompanionStore.hasCompletedBgTask(this, id)) continue
+            if (seenKeys.add(bailoutKey)) {
+                extendCloudBailoutLeaseAsync(bailoutKey)
+            }
         }
     }
 

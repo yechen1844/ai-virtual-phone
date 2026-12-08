@@ -41,17 +41,12 @@ object FloatCompanionStore {
     private const val KEY_STEP_CARRY_OFFSET = "step_counter_carry_offset"
     private const val KEY_LAST_REPORTED_STEP_DAY = "last_reported_step_day"
     private const val KEY_LAST_REPORTED_STEPS = "last_reported_steps"
-    private const val KEY_NO_AUDIO_KEEP_ALIVE = "no_audio_keep_alive"
+    private const val KEY_PROACTIVE_IN_FLIGHT_MAP_JSON = "proactive_in_flight_map_json"
+    private const val KEY_LAST_PROACTIVE_MAP_JSON = "last_proactive_map_json"
+    private const val PROACTIVE_IN_FLIGHT_TTL_MS = 180_000L
 
     private fun prefs(ctx: Context): SharedPreferences =
         ctx.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-
-    fun isNoAudioKeepAlive(ctx: Context): Boolean =
-        prefs(ctx).getBoolean(KEY_NO_AUDIO_KEEP_ALIVE, false)
-
-    fun setNoAudioKeepAlive(ctx: Context, enabled: Boolean) {
-        prefs(ctx).edit().putBoolean(KEY_NO_AUDIO_KEEP_ALIVE, enabled).apply()
-    }
 
     fun isPausedReading(ctx: Context): Boolean =
         prefs(ctx).getBoolean(KEY_PAUSED_READING, false)
@@ -353,7 +348,6 @@ object FloatCompanionStore {
 
     fun saveNativeTimedWakesJson(ctx: Context, json: String) {
         prefs(ctx).edit().putString(KEY_TIMED_WAKES_JSON, json).apply()
-        NativeWakeAlarmScheduler.scheduleNext(ctx)
     }
 
     fun getNativeTimedWakes(ctx: Context): JSONArray {
@@ -521,7 +515,6 @@ object FloatCompanionStore {
     fun saveNativeBgBundleJson(ctx: Context, json: String) {
         // 不在此处按 builtAt 盲清 pendingNativeTurns；待合流队列只由 reconcileNativeDeliveredWakes 在吸收完 deliveredWakes 后按 maxDeliveredAt 精确清理
         prefs(ctx).edit().putString(KEY_BG_BUNDLE_JSON, json).apply()
-        NativeWakeAlarmScheduler.scheduleNext(ctx)
     }
 
     fun getNativeBgBundle(ctx: Context): JSONObject {
@@ -534,6 +527,118 @@ object FloatCompanionStore {
 
     fun setLastNativeProactiveAt(ctx: Context, ts: Long) {
         prefs(ctx).edit().putLong(KEY_LAST_PROACTIVE_AT, ts).apply()
+    }
+
+    /** 跨网页端与原生端的发前原子占位锁：谁先发起请求，谁就立即锁定当前会话与共用冷却时间 */
+    @Synchronized
+    fun tryClaimProactiveSlot(ctx: Context, sessionId: String, source: String, cooldownMs: Long): Boolean {
+        val key = sessionId.ifBlank { "__global__" }
+        val now = System.currentTimeMillis()
+        val sp = prefs(ctx)
+
+        val inFlightObj = runCatching {
+            JSONObject(sp.getString(KEY_PROACTIVE_IN_FLIGHT_MAP_JSON, "{}") ?: "{}")
+        }.getOrElse { JSONObject() }
+
+        // 先清掉超过安全阈值的陈旧占用，防止极端情况下死锁
+        val expiredKeys = mutableListOf<String>()
+        val keysIt = inFlightObj.keys()
+        while (keysIt.hasNext()) {
+            val k = keysIt.next()
+            val entry = inFlightObj.optJSONObject(k)
+            val startedAt = entry?.optLong("startedAt", 0L) ?: 0L
+            if (startedAt <= 0L || now - startedAt >= PROACTIVE_IN_FLIGHT_TTL_MS) {
+                expiredKeys.add(k)
+            }
+        }
+        for (ek in expiredKeys) inFlightObj.remove(ek)
+
+        if (inFlightObj.has(key)) {
+            if (expiredKeys.isNotEmpty()) {
+                sp.edit().putString(KEY_PROACTIVE_IN_FLIGHT_MAP_JSON, inFlightObj.toString()).apply()
+            }
+            return false
+        }
+
+        val lastMap = runCatching {
+            JSONObject(sp.getString(KEY_LAST_PROACTIVE_MAP_JSON, "{}") ?: "{}")
+        }.getOrElse { JSONObject() }
+        val latest = maxOf(sp.getLong(KEY_LAST_PROACTIVE_AT, 0L), lastMap.optLong(key, 0L))
+        if (cooldownMs > 0L && latest > 0L && now - latest < cooldownMs) {
+            if (expiredKeys.isNotEmpty()) {
+                sp.edit().putString(KEY_PROACTIVE_IN_FLIGHT_MAP_JSON, inFlightObj.toString()).apply()
+            }
+            return false
+        }
+
+        inFlightObj.put(
+            key,
+            JSONObject().apply {
+                put("source", source)
+                put("startedAt", now)
+            },
+        )
+        lastMap.put(key, now)
+        sp.edit()
+            .putString(KEY_PROACTIVE_IN_FLIGHT_MAP_JSON, inFlightObj.toString())
+            .putString(KEY_LAST_PROACTIVE_MAP_JSON, lastMap.toString())
+            .putLong(KEY_LAST_PROACTIVE_AT, now)
+            .apply()
+        return true
+    }
+
+    @Synchronized
+    fun releaseProactiveSlot(ctx: Context, sessionId: String, source: String, succeeded: Boolean) {
+        val key = sessionId.ifBlank { "__global__" }
+        val sp = prefs(ctx)
+        val inFlightObj = runCatching {
+            JSONObject(sp.getString(KEY_PROACTIVE_IN_FLIGHT_MAP_JSON, "{}") ?: "{}")
+        }.getOrElse { JSONObject() }
+        val cur = inFlightObj.optJSONObject(key)
+        if (cur != null && (source.isBlank() || cur.optString("source") == source)) {
+            inFlightObj.remove(key)
+        }
+        val editor = sp.edit().putString(KEY_PROACTIVE_IN_FLIGHT_MAP_JSON, inFlightObj.toString())
+        if (succeeded) {
+            val now = System.currentTimeMillis()
+            val lastMap = runCatching {
+                JSONObject(sp.getString(KEY_LAST_PROACTIVE_MAP_JSON, "{}") ?: "{}")
+            }.getOrElse { JSONObject() }
+            lastMap.put(key, now)
+            editor.putString(KEY_LAST_PROACTIVE_MAP_JSON, lastMap.toString())
+            editor.putLong(KEY_LAST_PROACTIVE_AT, now)
+        }
+        editor.apply()
+    }
+
+    @Synchronized
+    fun getLastSharedProactiveAt(ctx: Context, sessionId: String): Long {
+        val key = sessionId.ifBlank { "__global__" }
+        val sp = prefs(ctx)
+        val lastMap = runCatching {
+            JSONObject(sp.getString(KEY_LAST_PROACTIVE_MAP_JSON, "{}") ?: "{}")
+        }.getOrNull()
+        return maxOf(sp.getLong(KEY_LAST_PROACTIVE_AT, 0L), lastMap?.optLong(key, 0L) ?: 0L)
+    }
+
+    @Synchronized
+    fun isProactiveInFlight(ctx: Context, sessionId: String = ""): Boolean {
+        val now = System.currentTimeMillis()
+        val sp = prefs(ctx)
+        val inFlightObj = runCatching {
+            JSONObject(sp.getString(KEY_PROACTIVE_IN_FLIGHT_MAP_JSON, "{}") ?: "{}")
+        }.getOrNull() ?: return false
+        if (sessionId.isNotBlank()) {
+            val startedAt = inFlightObj.optJSONObject(sessionId)?.optLong("startedAt", 0L) ?: 0L
+            return startedAt > 0L && now - startedAt < PROACTIVE_IN_FLIGHT_TTL_MS
+        }
+        val keysIt = inFlightObj.keys()
+        while (keysIt.hasNext()) {
+            val k = keysIt.next()
+            val startedAt = inFlightObj.optJSONObject(k)?.optLong("startedAt", 0L) ?: 0L
+            if (startedAt > 0L && now - startedAt < PROACTIVE_IN_FLIGHT_TTL_MS) return true
+        }
+        return false
     }
 
     @Synchronized

@@ -76,7 +76,6 @@ export function FloatCompanionApp({
   const [batteryIgnored, setBatteryIgnored] = useState(false);
   const [usageGranted, setUsageGranted] = useState(false);
   const [stepGranted, setStepGranted] = useState(false);
-  const [exactAlarmGranted, setExactAlarmGranted] = useState(false);
 
   const [rules, setRules] = useState<FloatCompanionRules>(loadCompanionRules);
   const [petCfg, setPetCfg] = useState<FloatPetConfig>(loadPetConfig);
@@ -109,7 +108,6 @@ export function FloatCompanionApp({
       setBatteryIgnored(window.FloatCompanion.isIgnoringBatteryOptimizations());
       setUsageGranted(Boolean(st?.usageStatsGranted ?? window.FloatCompanion.hasUsageStatsPermission?.()));
       setStepGranted(Boolean(st?.stepPermissionGranted ?? window.FloatCompanion.hasStepPermission?.()));
-      setExactAlarmGranted(Boolean(st?.exactAlarmGranted ?? window.FloatCompanion.canScheduleExactAlarms?.()));
       setLocks(getActiveAppLocks());
     }
   };
@@ -441,8 +439,8 @@ export function FloatCompanionApp({
                   />
                   <PermTile
                     icon={Activity}
-                    title={phoneState?.noAudioKeepAlive ? "无音频保活" : "媒体保活会话"}
-                    ok={phoneState?.noAudioKeepAlive ? Boolean(phoneState?.keepAliveRunning) : Boolean(phoneState?.mediaSessionActive)}
+                    title="媒体保活会话"
+                    ok={Boolean(phoneState?.mediaSessionActive)}
                     onClick={() => {
                       window.FloatKeepAlive?.start();
                       setTimeout(() => refreshNativeStatus(false), 400);
@@ -453,12 +451,6 @@ export function FloatCompanionApp({
                     title="后台白名单"
                     ok={batteryIgnored}
                     onClick={() => window.FloatCompanion?.requestIgnoreBatteryOptimization()}
-                  />
-                  <PermTile
-                    icon={Clock}
-                    title="定时准点唤醒"
-                    ok={exactAlarmGranted}
-                    onClick={() => window.FloatCompanion?.openExactAlarmSettings?.()}
                   />
                   <PermTile
                     icon={BarChart3}
@@ -506,22 +498,6 @@ export function FloatCompanionApp({
                   desc="退到桌面或刷其他 App 时，Char 浮在屏幕边陪你"
                   checked={petCfg.enabled}
                   onChange={(v) => updatePetCfg({ ...petCfg, enabled: v })}
-                />
-                <MenuToggleRow
-                  label="无音频保活（省电实验）"
-                  desc="不播静音音频、不挂锁屏媒体卡；息屏改用系统无声准点唤醒，随时可关掉切回静音保活"
-                  checked={Boolean(phoneState?.noAudioKeepAlive)}
-                  onChange={(v) => {
-                    if (!window.FloatCompanion?.setNoAudioKeepAlive) {
-                      onNotice?.("当前安装包还不支持此开关，请安装新编译的 Float 壳 APK 后再切换");
-                      return;
-                    }
-                    window.FloatCompanion.setNoAudioKeepAlive(v);
-                    if (v && !exactAlarmGranted) {
-                      onNotice?.("已切到无音频保活，建议再点上方「定时准点唤醒」开启无声准点权限");
-                    }
-                    setTimeout(() => refreshNativeStatus(false), 150);
-                  }}
                 />
               </div>
             </div>

@@ -46,18 +46,12 @@ class PushService : Service() {
         /** 订阅 join 的 ref（用于识别 join 回执） */
         private const val JOIN_REF = "1"
         private var running = false
-        @Volatile private var instance: PushService? = null
 
         fun start(context: Context) {
             if (running) return
             val intent = Intent(context, PushService::class.java)
             if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
             else context.startService(intent)
-        }
-
-        /** 切换无音频省电模式时，实时同步撤销或恢复 PushService 的媒体会话 */
-        fun applyKeepAliveMode() {
-            instance?.syncMediaSessionForMode()
         }
     }
 
@@ -84,46 +78,17 @@ class PushService : Service() {
     override fun onCreate() {
         super.onCreate()
         running = true
-        instance = this
         createChannels()
-        val noAudio = FloatCompanionStore.isNoAudioKeepAlive(this)
-        if (!noAudio) {
-            mediaSession = MediaSession(this, "float").apply { setActive(true) }
-        }
-        startForegroundForMode(noAudio)
-        thread(name = "shell-push-loop") { connectionLoop() }
-    }
-
-    private fun startForegroundForMode(noAudio: Boolean) {
-        val text = currentNotifText ?: "等待连接…"
+        mediaSession = MediaSession(this, "float").apply { setActive(true) }
         startForeground(
             NOTIF_FG_ID,
-            buildKeepAliveNotification(text),
-            if (Build.VERSION.SDK_INT >= 29) {
-                if (noAudio) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                } else {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                }
-            } else 0,
+            buildKeepAliveNotification("等待连接…"),
+            if (Build.VERSION.SDK_INT >= 29)
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            else 0,
         )
-    }
-
-    private fun syncMediaSessionForMode() {
-        val noAudio = FloatCompanionStore.isNoAudioKeepAlive(this)
-        if (noAudio) {
-            runCatching {
-                mediaSession?.isActive = false
-                mediaSession?.release()
-            }
-            mediaSession = null
-        } else if (mediaSession == null) {
-            runCatching {
-                mediaSession = MediaSession(this, "float").apply { setActive(true) }
-            }
-        }
-        runCatching { startForegroundForMode(noAudio) }
+        thread(name = "shell-push-loop") { connectionLoop() }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
@@ -131,12 +96,8 @@ class PushService : Service() {
     override fun onDestroy() {
         stopped = true
         running = false
-        instance = null
         socket?.cancel()
-        runCatching {
-            mediaSession?.isActive = false
-            mediaSession?.release()
-        }
+        mediaSession?.release()
         mediaSession = null
         super.onDestroy()
     }

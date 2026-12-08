@@ -59,8 +59,6 @@ export interface RealPhoneState {
   screenOn: boolean;
   keepAliveRunning: boolean;
   mediaSessionActive: boolean;
-  noAudioKeepAlive?: boolean;
-  exactAlarmGranted?: boolean;
   usageStatsGranted?: boolean;
   stepPermissionGranted?: boolean;
   todaySteps?: number;
@@ -113,10 +111,6 @@ interface NativeFloatCompanion {
   openOverlaySettings(): void;
   isIgnoringBatteryOptimizations(): boolean;
   requestIgnoreBatteryOptimization(): void;
-  canScheduleExactAlarms?(): boolean;
-  openExactAlarmSettings?(): void;
-  isNoAudioKeepAlive?(): boolean;
-  setNoAudioKeepAlive?(enabled: boolean): void;
   hasUsageStatsPermission?(): boolean;
   openUsageAccessSettings?(): void;
   getTodayAppUsageJson?(): string;
@@ -147,6 +141,9 @@ interface NativeFloatCompanion {
   saveLlmConfigJson(json: string): void;
   hasPendingDeliveredWakes?(): boolean;
   isNativeBgGenerating?(): boolean;
+  tryClaimProactiveSlot?(sessionId: string, source: string, cooldownMs: number): boolean;
+  releaseProactiveSlot?(sessionId: string, source: string, succeeded: boolean): void;
+  getLastSharedProactiveAt?(sessionId: string): number;
   isNativeKeepAliveActive?(): boolean;
   isNativeBackgroundActive?(): boolean;
   commitReportedSteps?(steps: number): void;
@@ -327,6 +324,34 @@ export function isNativeBackgroundGenerating(): boolean {
     return window.FloatCompanion?.isNativeBgGenerating?.() === true;
   } catch {
     return false;
+  }
+}
+
+export function tryClaimNativeProactiveSlot(sessionId: string, source: string, cooldownMs: number): boolean {
+  if (!isFloatCompanionNativeAvailable()) return true;
+  try {
+    const fn = window.FloatCompanion?.tryClaimProactiveSlot;
+    if (typeof fn !== "function") return true;
+    return fn.call(window.FloatCompanion, sessionId, source, cooldownMs) === true;
+  } catch {
+    return true;
+  }
+}
+
+export function releaseNativeProactiveSlot(sessionId: string, source: string, succeeded: boolean): void {
+  if (!isFloatCompanionNativeAvailable()) return;
+  try {
+    window.FloatCompanion?.releaseProactiveSlot?.(sessionId, source, succeeded);
+  } catch { /* ignore */ }
+}
+
+export function getLastSharedProactiveAt(sessionId: string): number {
+  if (!isFloatCompanionNativeAvailable()) return 0;
+  try {
+    const val = window.FloatCompanion?.getLastSharedProactiveAt?.(sessionId);
+    return typeof val === "number" && Number.isFinite(val) ? val : 0;
+  } catch {
+    return 0;
   }
 }
 

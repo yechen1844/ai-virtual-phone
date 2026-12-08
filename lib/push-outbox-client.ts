@@ -2,7 +2,7 @@
 // 用客户端同一条解析管线（输出正则 → parseAndSaveResponse）落进聊天记录。
 
 import { parseAndSaveResponse, reconcileNativeDeliveredWakes, scheduleFollowUp } from "./follow-up-service";
-import { isFloatCompanionNativeAvailable } from "./float-companion";
+import { isFloatCompanionNativeAvailable, releaseNativeProactiveSlot } from "./float-companion";
 import { applyOutputRegex } from "./llm-prompt-assembler";
 import type { RegexConfig } from "./settings-types";
 import { stripHallucinatedTimestamps } from "./llm-provider-adapter";
@@ -313,6 +313,7 @@ export async function consumeServerOutbox(options?: { silent?: boolean; force?: 
                         { silent: options?.silent !== false, ...(shortcutMarker ? { shortcutMarker } : {}) },
                     );
                     if (hasVisible && newCount < 10) scheduleFollowUp(sessionId, newCount, stateValues);
+                    releaseNativeProactiveSlot(sessionId, "cloud_outbox", true);
                     clearTimedWakeIfHandled(entry.trigger_key);
                     clearScheduleNoteIfHandled(entry.trigger_key);
                     consumedIds.push(entry.id);
