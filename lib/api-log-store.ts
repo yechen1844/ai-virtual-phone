@@ -21,6 +21,8 @@ export type DebugInfo = {
     source?: "chat" | "background" | "qa";
     /** 归属通道：qa 进工坊专用环，其余进底层调用日志环。分流只认这个显式字段，不看角色名 */
     channel?: "chat" | "qa";
+    /** 该条已被压缩过（messages/rawResponse 有截断），避免下次写入时重复压缩 */
+    logTruncated?: boolean;
 };
 
 // 底层调用日志环容量。原为 50：聊天请求与 18 处 simpleLLMCall 后台调用（记忆总结、
@@ -41,8 +43,10 @@ const MAX_LOG_MESSAGE_CHARS = 4000;
 const MAX_LOG_MESSAGES_TOTAL_CHARS = 96_000;
 const MAX_LOG_RESPONSE_CHARS = 8000;
 const MAX_LOG_METADATA_CHARS = 200;
-// 最新 N 条调用日志保留完整消息（不省略中间），更早的才做「省略中间」以控制存储体积。
-const LATEST_FULL_LOGS = 6;
+// 最新 N 条调用日志保留**完全未截断**的原文（messages 逐条不截断、不省略中间，
+// rawResponse / reasoning 也不截断）。手机端看不到 console 也没法完整复制长文本，
+// 排查问题只能靠导出文件，所以最近几条必须是全量原文。
+const LATEST_FULL_LOGS = 3;
 
 const API_LOGS_KEY = "ai_phone_api_logs_v1";
 // 工坊（QA 助手）专用调用记录：与聊天/记忆等底层调用日志彻底隔离，
@@ -112,30 +116,23 @@ function truncateEntryForLog(entry: Omit<DebugInfo, "id" | "timestamp">): Omit<D
     };
 }
 
-/** 保留完整消息（只做单条 4000 字上限，不做「省略中间」）——给最新 N 条日志用。 */
-function fullEntryForLog(entry: Omit<DebugInfo, "id" | "timestamp">): Omit<DebugInfo, "id" | "timestamp"> {
+/** 最新几条用：完全不做任何截断，原样保留（只深拷贝 messages 避免共享引用）。 */
+function rawEntryForLog(entry: Omit<DebugInfo, "id" | "timestamp">): Omit<DebugInfo, "id" | "timestamp"> {
     return {
         ...entry,
-        characterName: entry.characterName !== undefined
-            ? truncateForLog(entry.characterName, MAX_LOG_METADATA_CHARS)
-            : undefined,
-        model: entry.model !== undefined ? truncateForLog(entry.model, MAX_LOG_METADATA_CHARS) : undefined,
-        messages: entry.messages.map(message => ({
-            ...message,
-            content: truncateForLog(message.content, MAX_LOG_MESSAGE_CHARS),
-        })),
-        rawResponse: truncateForLog(entry.rawResponse, MAX_LOG_RESPONSE_CHARS),
-        reasoning: entry.reasoning !== undefined ? truncateForLog(entry.reasoning, MAX_LOG_RESPONSE_CHARS) : undefined,
+        messages: entry.messages.map(message => ({ ...message })),
     };
 }
 
-/** 只让最新 latestFull 条日志保留完整消息，更早的做「省略中间」，控制存储体积。
- *  入参按 timestamp 升序（最旧→最新），最新在数组末尾。 */
+/** 只让最新 latestFull 条日志保留完整原文，更早的压缩（messages 省略中间 + 单条/正文截断）。
+ *  入参按 timestamp 升序（最旧→最新），最新在数组末尾。已压缩过的直接跳过，避免重复加截断标记。 */
 function enforceLogFullWindow(logs: DebugInfo[], latestFull: number): DebugInfo[] {
     const fullStart = Math.max(0, logs.length - latestFull);
-    return logs.map((log, index) => (index >= fullStart
-        ? log
-        : { ...log, messages: truncateMessagesForLog(log.messages) }));
+    return logs.map((log, index) => {
+        if (index >= fullStart) return log;
+        if (log.logTruncated) return log;
+        return { ...log, ...truncateEntryForLog(log), logTruncated: true };
+    });
 }
 
 function trimLogsForStorage(logs: DebugInfo[], maxCount: number, maxSerializedChars: number): DebugInfo[] {
@@ -147,7 +144,8 @@ function trimLogsForStorage(logs: DebugInfo[], maxCount: number, maxSerializedCh
     for (let index = candidates.length - 1; index >= 0; index -= 1) {
         const entryChars = JSON.stringify(candidates[index]).length;
         const separatorChars = newestFirst.length > 0 ? 1 : 0;
-        if (serializedChars + separatorChars + entryChars > maxSerializedChars) break;
+        // 至少保留最新一条：最新记录本身超预算时也留下，否则用户会看到空日志
+        if (serializedChars + separatorChars + entryChars > maxSerializedChars && newestFirst.length > 0) break;
         newestFirst.push(candidates[index]);
         serializedChars += separatorChars + entryChars;
     }
@@ -173,7 +171,7 @@ export function pushApiLog(entry: Omit<DebugInfo, "id" | "timestamp">): void {
     try {
         const logs = _loadLogs(key);
         logs.push({
-            ...fullEntryForLog(entry),
+            ...rawEntryForLog(entry),
             id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
             timestamp: new Date().toISOString(),
         });

@@ -11,6 +11,7 @@ import {
 import { loadChatAppSettings, saveChatAppSettings } from "@/lib/chat-storage";
 import type { UserIdentity } from "@/components/settings/user-identity";
 import { getApiLogs, clearApiLogs, type DebugInfo } from "@/lib/chat-engine";
+import { downloadFile } from "@/lib/download-utils";
 import type { FollowUpConfig } from "@/lib/settings-storage";
 import { PageShell } from "@/components/ui/page-shell";
 import { CHAT_APP_CSS_EXAMPLE } from "@/lib/css-examples";
@@ -61,6 +62,7 @@ import {
     Sticker,
     ThumbsUp,
     Trash2,
+    Download,
     User,
     type LucideIcon,
 } from "lucide-react";
@@ -679,6 +681,43 @@ function ApiLogViewer({ onBack }: { onBack: () => void }) {
         setLogs([]);
     };
 
+    // 导出为 Markdown：手机端没法完整复制长文本，只能落成文件查看/发出去
+    const handleExport = async () => {
+        const list = [...visibleLogs].reverse(); // 按时间正序（旧→新）导出，便于顺着读
+        const lines: string[] = [];
+        lines.push("# 底层调用大模型日志", "");
+        lines.push(`记录数：${list.length}`, "");
+        list.forEach((log, idx) => {
+            lines.push("---", "");
+            lines.push(`## ${idx + 1}. ${formatTime(log.timestamp)}${log.characterName ? ` · ${log.characterName}` : ""}`, "");
+            if (log.model) lines.push(`- 模型：${log.model}`);
+            if (log.durationMs !== undefined) lines.push(`- 耗时：${(log.durationMs / 1000).toFixed(1)}s`);
+            if (log.usage) {
+                lines.push(`- Tokens：${log.usage.prompt_tokens ?? "—"} / ${log.usage.completion_tokens ?? "—"} / ${log.usage.total_tokens ?? "—"}`);
+            }
+            lines.push(`- 消息数：${log.messages.length}`, "");
+            lines.push(`### Prompt（${log.messages.length} 条消息）`, "");
+            log.messages.forEach((m, i) => {
+                lines.push(`#### [${i}] ${m.role}${m.marker ? ` · ${m.marker}` : ""}`, "");
+                // 四个反引号包裹，避免正文里出现三个反引号时破坏 Markdown
+                lines.push("````text", m.content, "````", "");
+            });
+            if (log.reasoning) {
+                lines.push("### 思维链（Reasoning）", "", "````text", log.reasoning, "````", "");
+            }
+            lines.push("### AI 原始回复", "", "````text", log.rawResponse || "（空）", "````", "");
+        });
+
+        const now = new Date();
+        const pad = (n: number) => String(n).padStart(2, "0");
+        const filename = `float-api-logs-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}.md`;
+        try {
+            await downloadFile(new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" }), filename);
+        } catch (err) {
+            console.warn("[ApiLog] export failed:", err);
+        }
+    };
+
     const formatTime = (ts: string) => {
         const d = new Date(ts);
         return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
@@ -832,8 +871,15 @@ function ApiLogViewer({ onBack }: { onBack: () => void }) {
                         </div>
                         )}
 
-                        {/* Clear button */}
+                        {/* Export / Clear */}
                         <div className="menu-group mt-4">
+                            <button className="menu-item" onClick={() => { void handleExport(); }}>
+                                <div className="menu-icon"><Download size={18} color="var(--c-icon)" /></div>
+                                <div className="menu-label-group">
+                                    <span className="menu-label">导出为 Markdown</span>
+                                    <span className="menu-desc">保存成 .md 文件，含完整 Prompt / 思维链 / 原始回复</span>
+                                </div>
+                            </button>
                             <button className="menu-item" onClick={handleClear}>
                                 <div className="menu-icon"><Trash2 size={18} color="var(--c-icon)" /></div>
                                 <div className="menu-label-group"><span className="menu-label menu-label-danger">清空记录</span></div>
