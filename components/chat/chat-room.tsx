@@ -3051,7 +3051,10 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
             } else if (parts.length === 0) {
                 // 诊断：接口成功但解析不出任何内容（空回复/只返回了思考），
                 // 以前这种消息会被 isHiddenChatFlowMessage 静默藏掉，表现为“回复成功却什么都没有”
-                pushDiagnosticNotice("本轮没有解析到可见回复内容（模型可能返回了空回复或只输出了思考），已忽略");
+                const rawHead = aiResponseText.replace(/\s+/g, " ").trim().slice(0, 60);
+                pushDiagnosticNotice(
+                    `本轮没有解析到可见回复内容（原始 ${aiResponseText.length} 字：${rawHead || "空白"}），已忽略`,
+                );
             }
             return { hasVisible: false, stateValues, triggerCall, hasDecline };
         }
@@ -3091,6 +3094,24 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                     ? (message) => scheduleGeneratedImageReplacement(message, session.contactId, options)
                     : afterPublishEffects[idx],
             });
+        }
+
+        // 诊断：所有气泡清洗后都不可见（只输出了 [音乐:xx] 之类会被清空的内容、只剩零宽字符，
+        // 或被预设 strip / 线上思维链标签整段剥离）。渲染层会把它们整条隐藏，
+        // 用户看到的就是「生成结束了，但回复没有出现」。这里把原始输出片段留在聊天里，便于定位。
+        const hasVisibleDraft = messageDrafts.some(({ draft }) => {
+            const cleaned = normalizeTextBubbleContent(draft.content || "");
+            return Boolean(cleaned)
+                || Boolean(draft.mediaType)
+                || Boolean(draft.statusPanel)
+                || Boolean(draft.innerMonologue)
+                || Boolean(draft.reasoningText);
+        });
+        if (!hasVisibleDraft) {
+            const rawHead = aiResponseText.replace(/\s+/g, " ").trim().slice(0, 60);
+            pushDiagnosticNotice(
+                `本轮回复清洗后没有可显示内容（原始 ${aiResponseText.length} 字：${rawHead || "空白"}）`,
+            );
         }
 
         const mediaLabels: Record<string, string> = {
@@ -3494,7 +3515,15 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                 shouldRunDeclineReply = Boolean(result.hasDecline);
             }
         } catch (error: any) {
-            if (!isCurrentGeneration() || isAbortLikeError(error)) return;
+            if (isAbortLikeError(error)) {
+                // 被同一会话的新生成轮顶替时，本轮结果会被直接丢弃（用户只看到“生成结束但没有回复”），
+                // 这种必须留痕；用户主动点停止时 run 已被移除，静默即可。
+                const replacedByNewRun = activeGenerationRuns.has(session.id)
+                    && !isGenerationRunActive(session.id, generationRunId);
+                if (replacedByNewRun) pushDiagnosticNotice("上一轮回复被新的请求接管，结果未保存");
+                return;
+            }
+            if (!isCurrentGeneration()) return;
             const errorMsg = pushChatMessage({
                 sessionId: session.id,
                 role: "system",
@@ -4060,7 +4089,13 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                 }
             }
         } catch (error: any) {
-            if (!isCurrentGeneration() || isAbortLikeError(error)) return;
+            if (isAbortLikeError(error)) {
+                const replacedByNewRun = activeGenerationRuns.has(session.id)
+                    && !isGenerationRunActive(session.id, generationRunId);
+                if (replacedByNewRun) pushDiagnosticNotice("上一轮回复被新的请求接管，结果未保存");
+                return;
+            }
+            if (!isCurrentGeneration()) return;
             const errorMsg = pushChatMessage({
                 sessionId: session.id,
                 role: "system",
