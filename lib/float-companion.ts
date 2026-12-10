@@ -151,9 +151,6 @@ interface NativeFloatCompanion {
   clearPendingNativeTurnsBefore?(cutoffMs: number): void;
   recordMainChatTurn?(sessionId: string, role: string, text: string, ts: number): void;
   clearMainChatTailTurnsBefore?(cutoffMs: number): void;
-  startLlmHttp?(requestId: string, method: string, url: string, headersJson: string, body: string, stream: boolean): boolean;
-  abortLlmHttp?(requestId: string): void;
-  drainLlmHttpEventsJson?(requestId: string): string;
   showBackgroundChatNotification?(title: string, body: string): void;
   sendPetReplyBubblesJson(json: string): void;
   syncPetHistoryJson(json: string): void;
@@ -176,7 +173,6 @@ declare global {
     __onFloatIndulgenceTimeout?: (appLabel: string, stayMinutes: number) => void;
     __onFloatResumeSync?: () => void;
     __onFloatPauseSync?: () => void;
-    __onNativeHttpEvent?: (requestId: string) => void;
   }
 }
 

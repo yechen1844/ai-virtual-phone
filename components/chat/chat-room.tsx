@@ -3069,8 +3069,8 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                     freshStateValues,
                 });
                 setMessages(prev => [...prev, aiMsg]);
-            } else if (parts.length === 0) {
-                // 诊断：接口成功但解析不出任何内容（空回复/只返回了思考），
+            } else if (!triggerCall) {
+                // 诊断：接口成功但解析不出任何可见内容（空回复/动作全被过滤/只返回了未闭合思考），
                 // 以前这种消息会被 isHiddenChatFlowMessage 静默藏掉，表现为“回复成功却什么都没有”
                 const rawHead = aiResponseText.replace(/\s+/g, " ").trim().slice(0, 60);
                 pushDiagnosticNotice(
@@ -4007,6 +4007,7 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                 let lastSendResult: Awaited<ReturnType<typeof splitAndSaveAIMessages>> | undefined;
                 // 每轮 LLM 调用的思维链，onReasoning 先于该轮 onTextPart 触发
                 let pendingReasoning: string | undefined;
+                let handledTextPart = false;
 
                 const result = await generateChatCompletion(session, latestMessages, {
                     appTags: theaterMode ? ["chat"] : ["chat", "text"],
@@ -4025,7 +4026,12 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                         });
                     },
                     onTextPart: async (text, _senderInfo, options) => {
-                        if (!isCurrentGeneration()) return;
+                        if (!isCurrentGeneration()) {
+                            const replacedByNewRun = activeGenerationRuns.has(session.id)
+                                && !isGenerationRunActive(session.id, generationRunId);
+                            if (replacedByNewRun) pushDiagnosticNotice("上一轮回复被新的请求接管，结果未保存");
+                            return;
+                        }
                         // 本轮流式已结束且内容经 splitAndSaveAIMessages 落库：清掉预览、重置累积，
                         // 供下一轮（工具轮）重新累积预览
                         if (streamParseFrameRef.current) {
@@ -4034,10 +4040,13 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                         }
                         streamAccumRef.current = "";
                         setStreamPreview(null);
-                        if (text.trim()) {
-                            const reasoningText = pendingReasoning;
-                            pendingReasoning = undefined;
+                        handledTextPart = true;
+                        const reasoningText = pendingReasoning;
+                        pendingReasoning = undefined;
+                        if (text.trim() || reasoningText) {
                             lastSendResult = await splitAndSaveAIMessages(text, { ...options, ...generationGuard, reasoningText });
+                        } else {
+                            pushDiagnosticNotice("本轮回复解析后正文为空（可能思维链标签未闭合或被正则全段清空），已忽略");
                         }
                     },
                     onToolNotice: (notice) => {
@@ -4094,7 +4103,22 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                         handleToolExecution(results, generationGuard, options?.toolExecutionId);
                     },
                 });
-                if (!isCurrentGeneration()) return;
+                if (!isCurrentGeneration()) {
+                    const replacedByNewRun = activeGenerationRuns.has(session.id)
+                        && !isGenerationRunActive(session.id, generationRunId);
+                    if (replacedByNewRun) pushDiagnosticNotice("上一轮回复被新的请求接管，结果未保存");
+                    return;
+                }
+
+                if (!lastSendResult && !handledTextPart) {
+                    if (pendingReasoning) {
+                        const reasoningText = pendingReasoning;
+                        pendingReasoning = undefined;
+                        lastSendResult = await splitAndSaveAIMessages("", { ...generationGuard, reasoningText });
+                    } else if (!result.parts.some(p => p.text?.trim() || p.toolNotice)) {
+                        pushDiagnosticNotice("本轮生成结束但未收到可显示的回复内容");
+                    }
+                }
 
                 if (lastSendResult) {
                     scheduleFollowUp(session.id, 0, lastSendResult.stateValues);

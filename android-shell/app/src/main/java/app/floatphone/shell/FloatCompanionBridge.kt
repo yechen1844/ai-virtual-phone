@@ -426,25 +426,6 @@ class FloatCompanionBridge(
     }
 
     @JavascriptInterface
-    fun startLlmHttp(
-        requestId: String,
-        method: String,
-        url: String,
-        headersJson: String,
-        body: String,
-        stream: Boolean,
-    ): Boolean = NativeLlmHttpBridge.start(requestId, method, url, headersJson, body, stream)
-
-    @JavascriptInterface
-    fun abortLlmHttp(requestId: String) {
-        NativeLlmHttpBridge.abort(requestId)
-    }
-
-    @JavascriptInterface
-    fun drainLlmHttpEventsJson(requestId: String): String =
-        NativeLlmHttpBridge.drainEventsJson(requestId)
-
-    @JavascriptInterface
     fun showBackgroundChatNotification(title: String, body: String) {
         if (title.isBlank() || body.isBlank()) return
         if (FloatCompanionStore.isInQuietPeriod(context)) return

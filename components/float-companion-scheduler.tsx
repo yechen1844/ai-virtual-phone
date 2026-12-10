@@ -15,6 +15,7 @@ import { bgSetTimeout } from "@/lib/bg-timer";
 import {
   handleFloatIndulgenceTimeout,
   handleFloatPetDirectChat,
+  isReconcilingNativeWakesActive,
   notifyNativeMainChatMessageSaved,
   pollSchedules,
   reconcileNativeDeliveredWakes,
@@ -57,8 +58,8 @@ export function FloatCompanionScheduler() {
       await syncTimedWakesToNative();
     };
 
-    // 前台聊天冒泡时：立即轻量同步桌宠最近 16 条气泡，并在后台包上做 700ms Worker 防抖同步，
-    // 确保低焦虑回复或发完立即切后台时，nativeBgBundle 也不会缺漏刚落库的回复。
+    // 前台聊天冒泡时：轻量化同步桌宠最近 16 条气泡；后台包改用 2500ms 合并防抖（多条 800ms 连发气泡只重编译一次，
+    // 切后台会由 flushAllToNative 立即刷出），并跳过原生合流期间的事件，避免在 user/assistant 之间抢跑重编译。
     const schedulePetHistorySync = () => {
       if (cancelHistoryTimer) cancelHistoryTimer();
       cancelHistoryTimer = bgSetTimeout(() => {
@@ -70,13 +71,14 @@ export function FloatCompanionScheduler() {
     };
 
     const scheduleBgBundleSync = () => {
+      if (isReconcilingNativeWakesActive()) return;
       if (cancelBgBundleTimer) cancelBgBundleTimer();
       cancelBgBundleTimer = bgSetTimeout(() => {
         cancelBgBundleTimer = null;
-        if (active) {
+        if (active && !isReconcilingNativeWakesActive()) {
           void syncTimedWakesToNative({ skipReconcile: true });
         }
-      }, 700);
+      }, 2500);
     };
 
     const onChatMessagePushed = (e: Event) => {

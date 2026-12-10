@@ -779,6 +779,10 @@ function pushBackgroundErrorNotice(sessionId: string, label: string, detail: str
 
 let isReconcilingNativeWakes = false;
 
+export function isReconcilingNativeWakesActive(): boolean {
+    return isReconcilingNativeWakes;
+}
+
 // 供「运行状态诊断」页读取/复位：合流状态卡住为 true 时，Web 端所有轮询都会停摆
 if (typeof window !== "undefined") {
     window.__floatRuntimeProbeReconcile = () => isReconcilingNativeWakes;
@@ -1379,7 +1383,7 @@ async function runSyncTimedWakesToNativeOnce(options?: { skipReconcile?: boolean
             clearNativeMainChatTailTurnsBefore(bundleBuiltAt);
             // 新包已落盘，此时清掉已被主聊天吸收的原生增量才安全；
             // 上限取 bundleBuiltAt：重编期间新产生的增量（createdAt >= bundleBuiltAt）必须留到下一轮。
-            if (pendingNativeTurnsClearCutoff > 0) {
+            if (pendingNativeTurnsClearCutoff > 0 && !isReconcilingNativeWakes) {
                 clearNativePendingTurnsBefore(Math.min(bundleBuiltAt, pendingNativeTurnsClearCutoff));
                 pendingNativeTurnsClearCutoff = 0;
             }
