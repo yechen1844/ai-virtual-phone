@@ -1670,6 +1670,27 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
         };
     }, [session.id, syncMessagesFromStorage]);
 
+    // 运行状态自检钩子：让「运行状态诊断」页能读到内存里的生成记录，并能强制复位，
+    // 避免出现「一直显示正在回复 / 回复不显示」时只能靠重启 App 解决。
+    useEffect(() => {
+        window.__floatRuntimeProbe = () => ({ activeRunSessions: [...activeGenerationRuns.keys()] });
+        window.__floatResetGenerations = () => {
+            const count = activeGenerationRuns.size;
+            for (const run of activeGenerationRuns.values()) {
+                try { run.controller.abort(); } catch { /* ignore */ }
+            }
+            activeGenerationRuns.clear();
+            isGeneratingRef.current = false;
+            setIsGenerating(false);
+            clearGenerationLock(session.id);
+            return count;
+        };
+        return () => {
+            delete window.__floatRuntimeProbe;
+            delete window.__floatResetGenerations;
+        };
+    }, [session.id]);
+
     // --- Background generation: reload messages when a bg API call completes ---
     useEffect(() => {
         const handler = (e: Event) => {

@@ -12,6 +12,7 @@ import { loadChatAppSettings, saveChatAppSettings } from "@/lib/chat-storage";
 import type { UserIdentity } from "@/components/settings/user-identity";
 import { getApiLogs, clearApiLogs, type DebugInfo } from "@/lib/chat-engine";
 import { downloadFile } from "@/lib/download-utils";
+import { collectRuntimeDiagnostics, resetRuntimeState, type RuntimeDiagnostics } from "@/lib/runtime-diagnostics";
 import type { FollowUpConfig } from "@/lib/settings-storage";
 import { PageShell } from "@/components/ui/page-shell";
 import { CHAT_APP_CSS_EXAMPLE } from "@/lib/css-examples";
@@ -63,6 +64,7 @@ import {
     ThumbsUp,
     Trash2,
     Download,
+    Activity,
     User,
     type LucideIcon,
 } from "lucide-react";
@@ -154,6 +156,7 @@ function isBrowserNotificationGranted(): boolean {
 export function UserProfilePanel({ onClose, className }: UserProfilePanelProps) {
     const [showFollowUpEditor, setShowFollowUpEditor] = useState(false);
     const [showApiLog, setShowApiLog] = useState(false);
+    const [showRuntimeDiagnostics, setShowRuntimeDiagnostics] = useState(false);
     const [showStickerManager, setShowStickerManager] = useState(false);
     const [showPluginManager, setShowPluginManager] = useState(false);
     const [showCSSEditor, setShowCSSEditor] = useState(false);
@@ -269,6 +272,9 @@ export function UserProfilePanel({ onClose, className }: UserProfilePanelProps) 
     }
     if (showApiLog) {
         return <ApiLogViewer onBack={() => { window.dispatchEvent(new CustomEvent("chat-hide-tabbar", { detail: false })); setShowApiLog(false); }} />;
+    }
+    if (showRuntimeDiagnostics) {
+        return <RuntimeDiagnosticsView onBack={() => { window.dispatchEvent(new CustomEvent("chat-hide-tabbar", { detail: false })); setShowRuntimeDiagnostics(false); }} />;
     }
     if (showCSSEditor) {
         return <ChatCSSEditor onBack={() => { setShowCSSEditor(false); }} />;
@@ -490,6 +496,15 @@ export function UserProfilePanel({ onClose, className }: UserProfilePanelProps) 
                             </div>
                             <ChevronRight size={16} className="text-[var(--c-icon)] opacity-50" />
                         </button>
+
+                        <button className="flex items-center gap-3 py-3.5 w-full border-t border-[color-mix(in_srgb,var(--c-card-border)_20%,transparent)]" onClick={() => { window.dispatchEvent(new CustomEvent("chat-hide-tabbar", { detail: true })); setShowRuntimeDiagnostics(true); }}>
+                            <Activity size={18} className="text-[var(--c-icon)] opacity-70" strokeWidth={1.25}/>
+                            <div className="flex flex-col flex-1 text-left gap-0.5">
+                                <span className="ts-14 font-semibold text-[var(--c-text-title)]">运行状态诊断</span>
+                                <span className="ts-11 text-[var(--c-text)] opacity-70">回复不显示 / 一直显示正在回复时，查看是哪处状态卡住</span>
+                            </div>
+                            <ChevronRight size={16} className="text-[var(--c-icon)] opacity-50" />
+                        </button>
                     </div>
                 </div>
             </PageShell>
@@ -629,6 +644,143 @@ function FollowUpSettingsEditor({ onBack }: { onBack: () => void }) {
                     </button>
                 </div>
 
+            </div>
+        </PageShell>
+    );
+}
+
+/* ══════════════════════════════════════════
+   Runtime Diagnostics (sub-page)
+   ══════════════════════════════════════════ */
+function RuntimeDiagnosticsView({ onBack }: { onBack: () => void }) {
+    const [diag, setDiag] = useState<RuntimeDiagnostics | null>(null);
+    const [resetHint, setResetHint] = useState<string | null>(null);
+
+    const refresh = () => {
+        try { setDiag(collectRuntimeDiagnostics()); } catch { /* ignore */ }
+    };
+
+    useEffect(() => {
+        refresh();
+        const timer = window.setInterval(refresh, 2000);
+        return () => window.clearInterval(timer);
+    }, []);
+
+    const handleReset = () => {
+        const result = resetRuntimeState();
+        setResetHint(`已清理 ${result.clearedLocks} 个生成锁、${result.clearedRuns} 个内存生成记录`);
+        refresh();
+    };
+
+    const rows: Array<{ label: string; ok: boolean; detail: string }> = diag ? [
+        {
+            label: "聊天存储已载入",
+            ok: diag.chatHydrated,
+            detail: diag.chatHydrated ? `已载入 ${diag.sessionCount} 个会话` : "尚未载入，此时读消息会是空的",
+        },
+        {
+            label: "本地键值库已载入",
+            ok: diag.kvHydrated,
+            detail: diag.kvError ? `载入报错：${diag.kvError}` : diag.kvHydrated ? "正常" : "尚未载入",
+        },
+        {
+            label: "数据库连接",
+            ok: diag.dbOpen || diag.chatHydrated,
+            detail: diag.dbOpen
+                ? "已打开"
+                : diag.chatHydrated
+                    ? "当前空闲未打开，写入时会自动连接"
+                    : "未打开且聊天数据尚未载入",
+        },
+        ...(() => {
+            const active = diag.generationLocks.filter(lock => !lock.expired);
+            return [{
+                label: "「正在生成」锁",
+                ok: active.length === 0,
+                detail: active.length === 0
+                    ? diag.generationLocks.length > 0 ? `无有效锁（${diag.generationLocks.length} 个已过期）` : "无"
+                    : active.map(lock => `${lock.sessionId.slice(0, 10)}… 已 ${Math.floor(lock.ageMs / 1000)} 秒`).join("；"),
+            }];
+        })(),
+        {
+            label: "内存生成记录",
+            ok: diag.memoryRuns.length === 0,
+            detail: diag.memoryRuns.length === 0 ? "无" : diag.memoryRuns.map(id => `${id.slice(0, 10)}…`).join("；"),
+        },
+        {
+            label: "原生消息合流中",
+            ok: !diag.reconcilingNative,
+            detail: diag.reconcilingNative ? "卡在合流状态，Web 端轮询会整体停摆" : "正常",
+        },
+        {
+            label: "原生后台生成中",
+            ok: !diag.nativeGenerating,
+            detail: diag.nativeAvailable ? (diag.nativeGenerating ? "原生认为仍在生成" : "否") : "当前不在壳内",
+        },
+        {
+            label: "待合流的原生消息",
+            ok: !diag.nativePendingWakes,
+            detail: diag.nativePendingWakes ? "有未处理的原生消息" : "无",
+        },
+        {
+            label: "页面可见性",
+            ok: !diag.pageHidden,
+            detail: diag.pageHidden ? "页面被判定为后台（可能被系统冻结）" : "前台",
+        },
+        {
+            label: "原生接管后台",
+            ok: !diag.nativeTakingOver,
+            detail: diag.nativeTakingOver ? "已交给原生接管，Web 端轮询让位" : "否",
+        },
+    ] : [];
+
+    return (
+        <PageShell
+            title="运行状态诊断"
+            onBack={onBack}
+            className="absolute inset-0 z-[100]"
+        >
+            <div className="page-menu">
+                <div className="ts-12 text-[var(--c-text)] opacity-70 px-4 py-3">
+                    每 2 秒自动刷新。红色表示该项异常，可能造成「回复不显示」或「一直显示正在回复」。
+                    点下方「强制复位」可直接清掉卡住的状态，不必重启 App。
+                    「内存生成记录」需要在聊天页内查看（离开聊天页后该项为空是正常的）。
+                </div>
+                <div className="menu-group">
+                    {rows.map(row => (
+                        <div key={row.label} className="menu-item" style={{ cursor: "default" }}>
+                            <div
+                                className="menu-icon"
+                                style={{
+                                    width: 10,
+                                    height: 10,
+                                    borderRadius: 999,
+                                    background: row.ok ? "var(--c-success, #3ba55d)" : "var(--c-danger, #e05252)",
+                                    marginLeft: 4,
+                                    marginRight: 10,
+                                }}
+                            />
+                            <div className="menu-label-group flex-1">
+                                <span className="menu-label">{row.label}</span>
+                                <span className="menu-desc break-all">{row.detail}</span>
+                            </div>
+                        </div>
+                    ))}
+                </div>
+
+                {resetHint && (
+                    <div className="ts-12 text-[var(--c-text)] opacity-80 px-4 py-2">{resetHint}</div>
+                )}
+
+                <div className="menu-group mt-4">
+                    <button className="menu-item" onClick={handleReset}>
+                        <div className="menu-icon"><RotateCcw size={18} color="var(--c-icon)" /></div>
+                        <div className="menu-label-group">
+                            <span className="menu-label">强制复位</span>
+                            <span className="menu-desc">清除卡住的生成锁与内存生成记录</span>
+                        </div>
+                    </button>
+                </div>
             </div>
         </PageShell>
     );

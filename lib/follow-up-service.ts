@@ -779,6 +779,12 @@ function pushBackgroundErrorNotice(sessionId: string, label: string, detail: str
 
 let isReconcilingNativeWakes = false;
 
+// 供「运行状态诊断」页读取/复位：合流状态卡住为 true 时，Web 端所有轮询都会停摆
+if (typeof window !== "undefined") {
+    window.__floatRuntimeProbeReconcile = () => isReconcilingNativeWakes;
+    window.__floatResetReconcile = () => { isReconcilingNativeWakes = false; };
+}
+
 /** 认领并合并原生后台已发送的主动联系/日程提醒/沉溺提醒/桌宠直聊消息，按时间戳顺序幂等落库 */
 export function reconcileNativeDeliveredWakes(): Promise<void> {
     const run = async (): Promise<boolean> => {
