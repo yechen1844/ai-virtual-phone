@@ -48,6 +48,13 @@ class KeepAliveService : Service() {
         @Volatile var instance: KeepAliveService? = null
         @Volatile var isMediaSessionActive: Boolean = false
 
+        /**
+         * 正在执行的桌宠原生直聊数量。直聊期间必须让 Web 端认为“原生仍在生成”，
+         * 否则 pollSchedules 会在回复还没落账时抢先合流并重编 nativeBgBundle，
+         * 导致下一轮桌宠对话读到缺少上一轮 Char 回复的旧包。
+         */
+        private val activePetChatCount = java.util.concurrent.atomic.AtomicInteger(0)
+
         fun start(c: Context) {
             val i = Intent(c, KeepAliveService::class.java)
             if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i) else c.startService(i)
@@ -58,7 +65,7 @@ class KeepAliveService : Service() {
         }
 
         fun hasActiveBgTask(): Boolean =
-            instance?.firingTimedWakeIds?.isNotEmpty() == true
+            activePetChatCount.get() > 0 || instance?.firingTimedWakeIds?.isNotEmpty() == true
 
         fun isTaskFiring(id: String): Boolean =
             instance?.firingTimedWakeIds?.contains(id) == true
@@ -396,143 +403,159 @@ class KeepAliveService : Service() {
         FloatCompanionStore.recordNativeUserChatAt(this, sessionId, userTs)
         cancelCloudIdleAndFollowUpForPetChatAsync(sessionId, idleRuleId)
 
+        // 计入「桌宠直聊生成中」：本轮回复落账之前，Web 端不得抢跑合流/重编 nativeBgBundle
+        activePetChatCount.incrementAndGet()
         networkExecutor.execute {
-            val imageDataUrl = if (includeScreen && allowVision) captureScreenForPetSync() else ""
-            val screenshotPath = if (imageDataUrl.isNotBlank()) FloatCompanionStore.savePetScreenshotFile(this, imageDataUrl) else ""
-
-            // 先抓切到后台后还没回端合流的增量对话历史（含桌宠与主聊天增量），再把本条 user 消息压入增量栈
-            val priorPendingTurns = loadMergedPendingTurns(sessionId, bundle.optLong("builtAt", 0L))
-            FloatCompanionStore.appendPendingNativeTurn(this, sessionId, "user", trimmed, userTs, screenshotPath)
-            if (sessionId.isNotBlank()) {
-                FloatCompanionStore.appendDeliveredWake(
-                    this,
-                    userSchedId,
-                    sessionId,
-                    characterId,
-                    trimmed,
-                    kind = "pet_user",
-                    screenshotPath = screenshotPath,
-                )
-            }
-
-            val realHint = buildLivePhoneHint(commitStepBaseline = true)
-            val url = spec.optString("url").trim()
-            val providerKind = spec.optString("providerKind", "openai-compatible")
-            val headersObj = spec.optJSONObject("headers")
-            val rawBody = spec.optJSONObject("body")
-            val bodyObj = rawBody?.let { runCatching { JSONObject(it.toString()) }.getOrNull() }
-            if (url.isBlank() || bodyObj == null) {
-                val errTip = "API 请求模板尚未就绪，请先回小手机聊天室检查配置"
-                if (sessionId.isNotBlank()) {
+            try {
+                val imageDataUrl = if (includeScreen && allowVision) captureScreenForPetSync() else ""
+                val screenshotPath = if (imageDataUrl.isNotBlank()) FloatCompanionStore.savePetScreenshotFile(this, imageDataUrl) else ""
+                var petUserWakeDelivered = false
+                // 本条 user 消息只在「本轮真正结束」时投递给 Web 端，并与 assistant 回复保持先后顺序；
+                // 提前投递会被 Web 端在生成中途消费，拼出一个不含本轮回复的旧原生包。
+                fun deliverPetUserWakeOnce() {
+                    if (petUserWakeDelivered) return
+                    petUserWakeDelivered = true
+                    if (sessionId.isBlank()) return
                     FloatCompanionStore.appendDeliveredWake(
-                        this,
-                        "pet_err:${System.currentTimeMillis()}_${FloatCompanionStore.nextTurnSeq(this)}",
+                        this@KeepAliveService,
+                        userSchedId,
                         sessionId,
                         characterId,
-                        "",
-                        kind = "pet_error",
-                        errorText = errTip,
+                        trimmed,
+                        kind = "pet_user",
+                        screenshotPath = screenshotPath,
                     )
                 }
-                petOverlay?.onChatReplyArrived("$errTip~")
-                return@execute
-            }
 
-            val streamEnabled = spec.optBoolean("streamEnabled", false)
-            val toolNameMap = spec.optJSONObject("toolNameMap")
-            val prefs = parseThinkingPrefsFromSpec(spec)
-            val insertIdx = spec.optInt("pendingTurnsInsertIndex", -1)
-            val userTurnText = buildString {
-                if (imageDataUrl.isNotBlank()) {
-                    append("[桌宠屏幕截图]\n")
-                }
-                append(trimmed)
-                if (realHint.isNotBlank()) {
-                    append("\n\n").append(realHint)
-                }
-            }
-            spliceBodyAtIndex(bodyObj, providerKind, insertIdx) { target ->
-                appendPendingTurnsToBody(target, providerKind, priorPendingTurns, skipImages = imageDataUrl.isNotBlank(), prefs = prefs)
-                appendTurnToBody(target, providerKind, "user", userTurnText, imageDataUrl)
-            }
+                // 先抓切到后台后还没回端合流的增量对话历史（含桌宠与主聊天增量），再把本条 user 消息压入增量栈
+                val priorPendingTurns = loadMergedPendingTurns(sessionId, bundle.optLong("builtAt", 0L))
+                FloatCompanionStore.appendPendingNativeTurn(this, sessionId, "user", trimmed, userTs, screenshotPath)
 
-            val (ok, replyOrErr) = executePetChatWithToolLoop(
-                baseUrl = url,
-                providerKind = providerKind,
-                headersObj = headersObj,
-                bodyObj = bodyObj,
-                streamEnabled = streamEnabled,
-                toolNameMap = toolNameMap,
-                sessionId = sessionId,
-                characterId = characterId,
-                charName = charName,
-                prefs = prefs,
-            )
-            if (ok && replyOrErr.isNotBlank()) {
-                val aiTs = System.currentTimeMillis()
-                val aiSeq = FloatCompanionStore.nextTurnSeq(this)
-                val aiSchedId = "pet_ai:${aiTs}_$aiSeq"
-                val cleanedTurn = PetReplyParser.cleanNativeTurnForPrompt(
-                    replyOrErr,
-                    prefs.thinkingTag,
-                    prefs.stripTexts,
-                    prefs.outputRegexRules,
+                val realHint = buildLivePhoneHint(commitStepBaseline = true)
+                val url = spec.optString("url").trim()
+                val providerKind = spec.optString("providerKind", "openai-compatible")
+                val headersObj = spec.optJSONObject("headers")
+                val rawBody = spec.optJSONObject("body")
+                val bodyObj = rawBody?.let { runCatching { JSONObject(it.toString()) }.getOrNull() }
+                if (url.isBlank() || bodyObj == null) {
+                    val errTip = "API 请求模板尚未就绪，请先回小手机聊天室检查配置"
+                    deliverPetUserWakeOnce()
+                    if (sessionId.isNotBlank()) {
+                        FloatCompanionStore.appendDeliveredWake(
+                            this,
+                            "pet_err:${System.currentTimeMillis()}_${FloatCompanionStore.nextTurnSeq(this)}",
+                            sessionId,
+                            characterId,
+                            "",
+                            kind = "pet_error",
+                            errorText = errTip,
+                        )
+                    }
+                    petOverlay?.onChatReplyArrived("$errTip~")
+                    return@execute
+                }
+
+                val streamEnabled = spec.optBoolean("streamEnabled", false)
+                val toolNameMap = spec.optJSONObject("toolNameMap")
+                val prefs = parseThinkingPrefsFromSpec(spec)
+                val insertIdx = spec.optInt("pendingTurnsInsertIndex", -1)
+                val userTurnText = buildString {
+                    if (imageDataUrl.isNotBlank()) {
+                        append("[桌宠屏幕截图]\n")
+                    }
+                    append(trimmed)
+                    if (realHint.isNotBlank()) {
+                        append("\n\n").append(realHint)
+                    }
+                }
+                spliceBodyAtIndex(bodyObj, providerKind, insertIdx) { target ->
+                    appendPendingTurnsToBody(target, providerKind, priorPendingTurns, skipImages = imageDataUrl.isNotBlank(), prefs = prefs)
+                    appendTurnToBody(target, providerKind, "user", userTurnText, imageDataUrl)
+                }
+
+                val (ok, replyOrErr) = executePetChatWithToolLoop(
+                    baseUrl = url,
+                    providerKind = providerKind,
+                    headersObj = headersObj,
+                    bodyObj = bodyObj,
+                    streamEnabled = streamEnabled,
+                    toolNameMap = toolNameMap,
+                    sessionId = sessionId,
+                    characterId = characterId,
+                    charName = charName,
+                    prefs = prefs,
                 )
-                if (cleanedTurn.isNotBlank()) {
-                    FloatCompanionStore.appendPendingNativeTurn(this, sessionId, "assistant", cleanedTurn, aiTs)
-                }
-                if (sessionId.isNotBlank()) {
-                    FloatCompanionStore.appendDeliveredWake(
-                        this,
-                        aiSchedId,
-                        sessionId,
-                        characterId,
+                if (ok && replyOrErr.isNotBlank()) {
+                    val aiTs = System.currentTimeMillis()
+                    val aiSeq = FloatCompanionStore.nextTurnSeq(this)
+                    val aiSchedId = "pet_ai:${aiTs}_$aiSeq"
+                    val cleanedTurn = PetReplyParser.cleanNativeTurnForPrompt(
                         replyOrErr,
-                        kind = "pet_assistant",
+                        prefs.thinkingTag,
+                        prefs.stripTexts,
+                        prefs.outputRegexRules,
                     )
-                }
-                FloatCompanionStore.setLastNativeProactiveAt(this, aiTs)
+                    if (cleanedTurn.isNotBlank()) {
+                        FloatCompanionStore.appendPendingNativeTurn(this, sessionId, "assistant", cleanedTurn, aiTs)
+                    }
+                    // user 与 assistant 一起投递，顺序即 createdAt 顺序，避免 user 先被单独消费
+                    deliverPetUserWakeOnce()
+                    if (sessionId.isNotBlank()) {
+                        FloatCompanionStore.appendDeliveredWake(
+                            this,
+                            aiSchedId,
+                            sessionId,
+                            characterId,
+                            replyOrErr,
+                            kind = "pet_assistant",
+                        )
+                    }
+                    FloatCompanionStore.setLastNativeProactiveAt(this, aiTs)
 
-                val bubbles = PetReplyParser.parseToBubbles(
-                    replyOrErr,
-                    stickersMap,
-                    isUser = false,
-                    prefs.thinkingTag,
-                    prefs.stripTexts,
-                    prefs.outputRegexRules,
-                )
-                if (bubbles.length() > 0) {
-                    petOverlay?.onChatReplyBubblesArrived(bubbles.toString())
+                    val bubbles = PetReplyParser.parseToBubbles(
+                        replyOrErr,
+                        stickersMap,
+                        isUser = false,
+                        prefs.thinkingTag,
+                        prefs.stripTexts,
+                        prefs.outputRegexRules,
+                    )
+                    if (bubbles.length() > 0) {
+                        petOverlay?.onChatReplyBubblesArrived(bubbles.toString())
+                    } else {
+                        petOverlay?.onChatReplyArrived("（已收到，暂时没有话要回~）")
+                    }
+
+                    val activeWv = MainActivity.webViewRef
+                    if (isAppForeground && activeWv != null) {
+                        activeWv.post {
+                            activeWv.evaluateJavascript("window.__onFloatResumeSync && window.__onFloatResumeSync();", null)
+                        }
+                    }
                 } else {
-                    petOverlay?.onChatReplyArrived("（已收到，暂时没有话要回~）")
-                }
-
-                val activeWv = MainActivity.webViewRef
-                if (isAppForeground && activeWv != null) {
-                    activeWv.post {
-                        activeWv.evaluateJavascript("window.__onFloatResumeSync && window.__onFloatResumeSync();", null)
+                    val msg = if (replyOrErr.isNotBlank()) replyOrErr.take(100) else "empty_reply"
+                    deliverPetUserWakeOnce()
+                    if (sessionId.isNotBlank()) {
+                        FloatCompanionStore.appendDeliveredWake(
+                            this,
+                            "pet_err:${System.currentTimeMillis()}_${FloatCompanionStore.nextTurnSeq(this)}",
+                            sessionId,
+                            characterId,
+                            "",
+                            kind = "pet_error",
+                            errorText = msg,
+                        )
+                    }
+                    petOverlay?.onChatReplyArrived("刚才网络或模型开小差了（$msg），再试一次吧~")
+                    val activeWv = MainActivity.webViewRef
+                    if (isAppForeground && activeWv != null) {
+                        activeWv.post {
+                            activeWv.evaluateJavascript("window.__onFloatResumeSync && window.__onFloatResumeSync();", null)
+                        }
                     }
                 }
-            } else {
-                val msg = if (replyOrErr.isNotBlank()) replyOrErr.take(100) else "empty_reply"
-                if (sessionId.isNotBlank()) {
-                    FloatCompanionStore.appendDeliveredWake(
-                        this,
-                        "pet_err:${System.currentTimeMillis()}_${FloatCompanionStore.nextTurnSeq(this)}",
-                        sessionId,
-                        characterId,
-                        "",
-                        kind = "pet_error",
-                        errorText = msg,
-                    )
-                }
-                petOverlay?.onChatReplyArrived("刚才网络或模型开小差了（$msg），再试一次吧~")
-                val activeWv = MainActivity.webViewRef
-                if (isAppForeground && activeWv != null) {
-                    activeWv.post {
-                        activeWv.evaluateJavascript("window.__onFloatResumeSync && window.__onFloatResumeSync();", null)
-                    }
-                }
+            } finally {
+                activePetChatCount.decrementAndGet()
             }
         }
     }

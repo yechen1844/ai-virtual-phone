@@ -61,6 +61,7 @@ import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
 import { recordCharacterActivity } from "./complex-memory/guard";
 import { isComplexMemoryEnabled, loadComplexMemoryConfig, getRingBuffer, updateRingBuffer } from "./complex-memory/config";
 import { buildMemoryContextBundle } from "./complex-memory/recall";
+import type { MemoryContextBundle } from "./complex-memory/types";
 import { prepareShortTermContext, applyTranslationFeedMode } from "./short-term-assembler";
 import { parseActionTags, dispatchActions } from "./action-parser";
 import { findEnabledToolForSchema, getEnabledTools, type EnabledTool } from "./tool-storage";
@@ -445,6 +446,10 @@ export type ChatPromptBuildOptions = {
     forceEnableTools?: boolean;
     /** 预览等只求看结果的场景置 true：跳过复杂记忆重排序（LLM），只做向量召回，避免等一次慢排序 */
     skipMemoryRerank?: boolean;
+    /** 后台预构建原生请求包等非真实交互场景置 true：跳过记忆电压回升的 IndexedDB 读写 */
+    skipMemoryBoost?: boolean;
+    /** 同一轮多处构建提示词时共享记忆召回结果（key → bundle），复用已算好的向量召回、避免重复请求 embedding */
+    recallMemo?: Map<string, MemoryContextBundle>;
     /** 预览场景置 true：跳过图片拉网下载/GIF 拼图编码，避免打开提示词查看器被外链或解码卡死 */
     skipVisionImageResolve?: boolean;
     /** 仅解析本地 media-store:// 与已缓存 GIF 拼图，不发网络请求 */
@@ -2187,14 +2192,23 @@ export async function buildChatPromptMessages(
             ? `${character.name}: ${precedingAssistantMsg.slice(-250)}\n${userIdentity?.name?.trim() || "对方"}: ${userTurnContent}`
             : userTurnContent;
 
-        const bundle = await buildMemoryContextBundle(character.id, character.name, wbActivationContext, {
-            shortTermText: recentBlocks.map(b => b.content).filter(Boolean).join("\n"),
-            // 只在「单聊会话」触发重排（群聊走 group-chat-engine 单独处理）；预览或非会话 app（自定义/阅读等）
-            // 一律跳过重排，且非会话场景只放行最多 6 条向量召回结果，节省副 API 消耗
-            skipRerank: options?.skipMemoryRerank || !isChatSession,
-            maxRecallEntries: isChatSession ? undefined : 6,
-            userQuery: turnQuery,
-        }).catch(() => null);
+        const shortTermText = recentBlocks.map(b => b.content).filter(Boolean).join("\n");
+        // 后台一轮 bundle 重建会对同一会话连续构建多次（直聊/主动/沉溺等模板），
+        // 输入完全一致时直接复用召回结果，避免重复请求 embedding
+        const recallKey = `${character.id}\u0000${wbActivationContext}\u0000${shortTermText}\u0000${turnQuery}`;
+        let bundle = options?.recallMemo?.get(recallKey) ?? null;
+        if (!bundle) {
+            bundle = await buildMemoryContextBundle(character.id, character.name, wbActivationContext, {
+                shortTermText,
+                // 只在「单聊会话」触发重排（群聊走 group-chat-engine 单独处理）；预览或非会话 app（自定义/阅读等）
+                // 一律跳过重排，且非会话场景只放行最多 6 条向量召回结果，节省副 API 消耗
+                skipRerank: options?.skipMemoryRerank || !isChatSession,
+                skipBoost: options?.skipMemoryBoost === true,
+                maxRecallEntries: isChatSession ? undefined : 6,
+                userQuery: turnQuery,
+            }).catch(() => null);
+            if (bundle && options?.recallMemo) options.recallMemo.set(recallKey, bundle);
+        }
         if (bundle) {
             coreMemories = bundle.coreMemory;
             // 长期记忆单条目内做两个分区，让 char 明确区分"最近发生的事"与"回忆(自然回想)"：

@@ -1234,17 +1234,37 @@ function refreshSessionPreviewMetadata(sessions: ChatSession[]): NormalizedList<
  * before any chat data is accessed. Concurrent calls share the same promise;
  * a failed attempt allows the next call to retry.
  */
+/**
+ * 旧版本把 API 报错存成了不带 mediaType 的 system 消息，组装提示词时会被当成“系统事件”喂给模型。
+ * 启动时统一补上 tool_notice 标记：界面显示不变，但从此不再进入模型上下文。
+ */
+function markLegacyErrorNotices(messages: ChatMessage[]): { items: ChatMessage[]; changed: ChatMessage[] } {
+    const changed: ChatMessage[] = [];
+    const items = messages.map(msg => {
+        if (msg.role !== "system" || msg.mediaType) return msg;
+        if (!(msg.content || "").trim().startsWith("⚠️")) return msg;
+        const next = { ...msg, mediaType: "tool_notice" as const };
+        changed.push(next);
+        return next;
+    });
+    return { items, changed };
+}
+
 export function hydrateChatStorage(): Promise<void> {
     if (_hydrated || typeof window === "undefined") return Promise.resolve();
     if (_hydratePromise) return _hydratePromise;
     _hydratePromise = initChatDb().then(data => {
         const normalizedToolHistory = normalizeLegacyTextToolHistory(data.messages);
-        _messagesCache = normalizedToolHistory.items;
+        const normalizedErrorNotices = markLegacyErrorNotices(normalizedToolHistory.items);
+        _messagesCache = normalizedErrorNotices.items;
         // IndexedDB 按主键（消息 id）返回，物理顺序不等于时间序（导入消息 id 形如 wanjie:*，
         // 字典序排在 msg_* 之后）。统一重排，保证「取最近 N 条」取到的是真正最新的消息。
         sortMessagesCacheChronologically();
         if (normalizedToolHistory.changedMessages.length > 0) {
             dbPutMessages(normalizedToolHistory.changedMessages);
+        }
+        if (normalizedErrorNotices.changed.length > 0) {
+            dbPutMessages(normalizedErrorNotices.changed);
         }
 
         // 构建分会话有序缓存
@@ -1478,8 +1498,15 @@ export function pushChatMessage(msg: Omit<ChatMessage, "id" | "createdAt" | "sta
     status?: ChatMessageStatus;
     createdAt?: string;
 }): ChatMessage {
+    // 统一不变量：⚠️ 开头的系统消息一律视为「仅界面提示」，补上 tool_notice 标记。
+    // 组装提示词时 tool_notice 会被跳过，避免 API 报错（如 503）作为“系统事件”回流进上下文，
+    // 被模型在回复/思维链里复述。这里兜底所有报错路径，不依赖各调用点是否记得标记。
+    const isErrorNotice = msg.role === "system"
+        && !msg.mediaType
+        && (msg.content || "").trim().startsWith("⚠️");
     let newMsg: ChatMessage = {
         ...msg,
+        ...(isErrorNotice ? { mediaType: "tool_notice" as const } : {}),
         id: createMessageId(),
         createdAt: msg.createdAt || new Date().toISOString(),
         order: getNextMessageOrder(msg.sessionId),

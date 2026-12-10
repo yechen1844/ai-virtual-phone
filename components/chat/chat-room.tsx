@@ -2782,6 +2782,35 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
         setChatToast(text);
     };
 
+    /**
+     * 诊断提示：手机端看不到 console，静默失败必须留在聊天里才能事后定位。
+     * 用 tool_notice 保存——界面显示为灰色系统提示，同时不会进入模型上下文。
+     */
+    const pushDiagnosticNotice = (text: string) => {
+        const notice = pushChatMessage({
+            sessionId: session.id,
+            role: "system",
+            content: `⚠️ ${text}`,
+            mediaType: "tool_notice",
+        });
+        setMessages(prev => [...prev, notice]);
+        return notice;
+    };
+
+    // IndexedDB 写入重试耗尽时在界面上留痕（否则只有 console 可见，重启后消息悄悄丢失）
+    useEffect(() => {
+        let lastShownAt = 0;
+        const onDbWriteFailed = () => {
+            const now = Date.now();
+            if (now - lastShownAt < 30_000) return;
+            lastShownAt = now;
+            pushDiagnosticNotice("本地消息写入失败（IndexedDB），重启后可能丢失本轮记录");
+        };
+        window.addEventListener("chat-db-write-failed", onDbWriteFailed);
+        return () => window.removeEventListener("chat-db-write-failed", onDbWriteFailed);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [session.id]);
+
     const clearStuckGeneration = () => {
         const cancelledRun = cancelGenerationRun(session.id);
         if (cancelledRun?.pendingNativeToolCalls.length) {
@@ -3019,6 +3048,10 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                     freshStateValues,
                 });
                 setMessages(prev => [...prev, aiMsg]);
+            } else if (parts.length === 0) {
+                // 诊断：接口成功但解析不出任何内容（空回复/只返回了思考），
+                // 以前这种消息会被 isHiddenChatFlowMessage 静默藏掉，表现为“回复成功却什么都没有”
+                pushDiagnosticNotice("本轮没有解析到可见回复内容（模型可能返回了空回复或只输出了思考），已忽略");
             }
             return { hasVisible: false, stateValues, triggerCall, hasDecline };
         }
@@ -3413,7 +3446,10 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                         },
                     },
                 );
-                if (!isCurrentGeneration()) return;
+                if (!isCurrentGeneration()) {
+                    pushDiagnosticNotice("上一轮群聊回复被新的请求接管，结果未保存");
+                    return;
+                }
                 await processGroupParts(results, setMessages, generationGuard, roundReasoning);
             } else {
                 let capturedReasoning: string | undefined;
@@ -3445,7 +3481,12 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                         },
                     },
                 );
-                if (!isCurrentGeneration()) return;
+                if (!isCurrentGeneration()) {
+                    // 诊断：本轮已生成完成，但会话已被更新的请求接管，结果被直接丢弃——
+                    // 用户只会看到“思考结束、回复消失”，所以必须在聊天里留痕
+                    pushDiagnosticNotice("上一轮回复被新的请求接管，结果未保存");
+                    return;
+                }
                 const result = await splitAndSaveAIMessages(flattenCompletionResult(cr), { ...generationGuard, reasoningText: capturedReasoning });
                 if (!isCurrentGeneration()) return;
                 scheduleFollowUp(session.id, 0, result.stateValues);
@@ -3458,6 +3499,8 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                 sessionId: session.id,
                 role: "system",
                 content: `⚠️ ${errorPrefix}: ${error?.message || String(error)}`,
+                // 报错只是界面提示，绝不能作为“系统事件”回流进模型上下文
+                mediaType: "tool_notice",
             });
             setMessages(prev => [...prev, errorMsg]);
         } finally {
@@ -4021,7 +4064,9 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
             const errorMsg = pushChatMessage({
                 sessionId: session.id,
                 role: "system",
-                content: `⚠️ 发送失败: ${error?.message || String(error)}`
+                content: `⚠️ 发送失败: ${error?.message || String(error)}`,
+                // 报错只是界面提示，绝不能作为“系统事件”回流进模型上下文
+                mediaType: "tool_notice",
             });
             setMessages(prev => [...prev, errorMsg]);
         } finally {

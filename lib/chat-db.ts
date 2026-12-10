@@ -140,14 +140,40 @@ function safeParse<T>(raw: string | null): T[] {
     try { return raw ? JSON.parse(raw) : []; } catch { return []; }
 }
 
-// ── Async persistence helpers (fire-and-forget) ──
+// ── Async persistence helpers (fire-and-forget with bounded retry) ──
+
+/**
+ * IndexedDB 写入偶发失败（后台被系统强杀、事务中断、磁盘紧张）时不再静默吞掉：
+ * 有限次退避重试，仍失败才告警。主存储仍是 chat-storage 的内存缓存，
+ * 这里的重试只是降低「强杀后丢消息」的概率。
+ */
+function persistWithRetry(label: string, op: () => Promise<unknown>, attempts = 3): void {
+    void (async () => {
+        for (let attempt = 0; attempt < attempts; attempt++) {
+            try {
+                await op();
+                return;
+            } catch (err) {
+                if (attempt === attempts - 1) {
+                    console.warn(`[ChatDB] ${label} failed after ${attempts} attempts:`, err);
+                    // 手机端看不到 console：通知界面层留一条可见提示，避免消息悄悄丢失
+                    if (typeof window !== "undefined") {
+                        window.dispatchEvent(new CustomEvent("chat-db-write-failed", { detail: { label } }));
+                    }
+                    return;
+                }
+                await new Promise(r => setTimeout(r, 150 * (attempt + 1)));
+            }
+        }
+    })();
+}
 
 export function dbPutMessage(msg: ChatMessage): void {
-    chatDb.messages.put(msg).catch(err => console.warn("[ChatDB] put message failed:", err));
+    persistWithRetry("put message", () => chatDb.messages.put(msg));
 }
 
 export function dbPutMessages(msgs: ChatMessage[]): void {
-    chatDb.messages.bulkPut(msgs).catch(err => console.warn("[ChatDB] bulkPut messages failed:", err));
+    persistWithRetry("bulkPut messages", () => chatDb.messages.bulkPut(msgs));
 }
 
 export function dbDeleteMessage(id: string): void {
@@ -164,11 +190,11 @@ export function dbDeleteMessagesByIds(ids: string[]): void {
 }
 
 export function dbPutSession(session: ChatSession): void {
-    chatDb.sessions.put(session).catch(err => console.warn("[ChatDB] put session failed:", err));
+    persistWithRetry("put session", () => chatDb.sessions.put(session));
 }
 
 export function dbPutSessions(sessions: ChatSession[]): void {
-    chatDb.sessions.bulkPut(sessions).catch(err => console.warn("[ChatDB] bulkPut sessions failed:", err));
+    persistWithRetry("bulkPut sessions", () => chatDb.sessions.bulkPut(sessions));
 }
 
 export function dbReplaceSessions(sessions: ChatSession[]): void {

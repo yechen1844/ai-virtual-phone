@@ -114,7 +114,14 @@ export async function buildMemoryContextBundle(
   characterId: string,
   characterName: string,
   currentContext: string,
-  options?: { shortTermText?: string; skipRerank?: boolean; maxRecallEntries?: number; userQuery?: string },
+  options?: {
+    shortTermText?: string;
+    skipRerank?: boolean;
+    /** 后台预构建请求包等场景置 true：跳过「电压回升」的 IndexedDB 读写，避免高频后台写库 */
+    skipBoost?: boolean;
+    maxRecallEntries?: number;
+    userQuery?: string;
+  },
 ): Promise<MemoryContextBundle> {
   const config = loadComplexMemoryConfig();
 
@@ -190,7 +197,10 @@ export async function buildMemoryContextBundle(
     fixedTokens + kept.reduce((sum, item) => sum + estimateTokens(item.content) + 8, 0);
 
   // 电压回升：所有被最终注入的实体 +0.1 并刷新 lastAccessedAt
-  await boostInjected(characterId, { events: recallableEvents, dailies, periods, fixedEventCount: config.fixedRecentEventCount, yesterday, specialDailies, kept });
+  // 后台预构建请求包的场景跳过：那种构建会连续跑多次，不应把用户真实的“想起”频率写进库
+  if (!options?.skipBoost) {
+    await boostInjected(characterId, { events: recallableEvents, dailies, periods, fixedEventCount: config.fixedRecentEventCount, yesterday, specialDailies, kept });
+  }
 
   return {
     coreMemory,

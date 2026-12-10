@@ -19,6 +19,7 @@ import {
     isSessionStreamingEnabled,
 } from "./chat-storage";
 import type { ChatMessage, StateValue } from "./chat-storage";
+import type { MemoryContextBundle } from "./complex-memory/types";
 import {
     buildChatPromptMessages,
     buildNativeChatTools,
@@ -334,6 +335,8 @@ export async function requestBackgroundChatReply(sessionId: string): Promise<{ o
             sessionId,
             role: "system",
             content: `⚠️ 后台回复失败: ${message}`,
+            // 报错仅用于界面提示，不进模型上下文
+            mediaType: "tool_notice",
         });
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId } }));
         return { ok: false };
@@ -626,8 +629,10 @@ async function saveBackgroundCompletionRounds(
 export function pollSchedules() {
     try {
         if (isReconcilingNativeWakes || hasNativePendingDeliveredWakes() || isNativeBackgroundGenerating()) {
-            // 原生后台（如锁屏/桌宠期间）正在生成或已触发待合流时，必须等原生完成且合流清完旧预约后再恢复 Web 轮询，避免并发重发
-            if (hasNativePendingDeliveredWakes()) {
+            // 原生后台（如锁屏/桌宠期间）正在生成或已触发待合流时，必须等原生完成且合流清完旧预约后再恢复 Web 轮询，避免并发重发。
+            // 注意：生成期间即使已有待合流消息也先不合流——桌宠直聊中途合流会重编 nativeBgBundle，
+            // 重编完成前发出的下一轮会读到不含当前轮回复的旧包。
+            if (hasNativePendingDeliveredWakes() && !isNativeBackgroundGenerating()) {
                 void reconcileNativeDeliveredWakes();
             }
             return;
@@ -955,9 +960,11 @@ export function reconcileNativeDeliveredWakes(): Promise<void> {
             }
 
             if (mutated) saveReconciledNativeIdSet(seenIds);
-            // 先清掉已被主聊天吸收的原生增量缓存，再全量同步桌宠列表，避免 user/char 消息各出现两遍
+            // 不要在这里立刻清 pendingNativeTurns：此时到新 bundle 落盘之间还有一个重建窗口，
+            // 正好有人从桌宠发下一轮时会读到不含本轮回复的旧包。只登记清理水位，
+            // 等新 bundle 成功写入后再按水位清理（见 runSyncTimedWakesToNativeOnce）。
             if (maxDeliveredAt > 0) {
-                clearNativePendingTurnsBefore(maxDeliveredAt);
+                pendingNativeTurnsClearCutoff = Math.max(pendingNativeTurnsClearCutoff, maxDeliveredAt);
             }
         } finally {
             isReconcilingNativeWakes = false;
@@ -968,8 +975,9 @@ export function reconcileNativeDeliveredWakes(): Promise<void> {
 
     const chained = reconcileNativeQueue.then(run, run);
     reconcileNativeQueue = chained.then(() => undefined, () => undefined);
-    // 关键：原生合流并清掉 pendingNativeTurns 后，在队列外触发 refresh（skipReconcile），
-    // 彻底避免 reconcileNativeQueue 与 syncTimedWakesToNative 彼此互等死锁。
+    // 关键：原生合流并登记待清理水位后，在队列外触发 refresh（skipReconcile）。
+    // pendingNativeTurns 由这次重建在新 bundle 成功落盘后按水位清理，避免出现「旧包还在、增量已清」的盲窗；
+    // 同时彻底避免 reconcileNativeQueue 与 syncTimedWakesToNative 彼此互等死锁。
     return chained.then((consumed) => {
         if (consumed) {
             return syncTimedWakesToNative({ skipReconcile: true });
@@ -983,10 +991,13 @@ async function buildNativeRequestSpec(
     options?: Parameters<typeof buildChatPromptMessages>[2],
 ) {
     // 后台同步剧本绝不触发重排与联网下载，但允许秒读本地 media-store / 已缓存 GIF，避免底稿丢图
+    // 同时跳过记忆电压回升（skipMemoryBoost），并复用同一轮内已算好的召回（syncRoundRecallMemo）
     const built = await buildChatPromptMessages(session, history, {
         ...options,
         skipMemoryRerank: true,
         skipRemoteVisionFetch: true,
+        skipMemoryBoost: true,
+        ...(syncRoundRecallMemo ? { recallMemo: syncRoundRecallMemo } : {}),
     });
     const usesNativeTools = Boolean(built.toolsEnabled && nativeToolProtocolForConfig(built.config));
     const guardianTools = usesNativeTools
@@ -1070,6 +1081,10 @@ let syncTimedWakesInFlight: Promise<void> | null = null;
 let syncTimedWakesNeedsRerun = false;
 let syncTimedWakesPendingSkipReconcile = false;
 let lastSyncedBgBundleSig = "";
+/** 已被合流吸收、等待新 nativeBgBundle 落盘后再清理的 pendingNativeTurns 时间水位 */
+let pendingNativeTurnsClearCutoff = 0;
+/** 当前这一轮原生包重建内共享的记忆召回缓存（syncTimedWakesToNative 串行执行，用完即弃） */
+let syncRoundRecallMemo: Map<string, MemoryContextBundle> | null = null;
 
 /** 将前端待触发的 TimedWake / FollowUp / IdleReconnect / 日程提醒 / 桌宠主动搭话 / 沉溺提醒模板同步给安卓原生后台（带互斥排队与让帧） */
 export async function syncTimedWakesToNative(options?: { skipReconcile?: boolean }): Promise<void> {
@@ -1097,6 +1112,8 @@ export async function syncTimedWakesToNative(options?: { skipReconcile?: boolean
 
 async function runSyncTimedWakesToNativeOnce(options?: { skipReconcile?: boolean }): Promise<void> {
     if (!isFloatCompanionNativeAvailable()) return;
+    // 同一轮里同一会话会被多个模板复用（直聊/主动/沉溺…），共享召回结果可少跑几次向量请求
+    syncRoundRecallMemo = new Map();
     try {
         // 先吸收原生后台尚未合流的对话与提醒，避免用未合流的旧历史重编译模板快照
         if (!options?.skipReconcile && !isReconcilingNativeWakes) {
@@ -1354,6 +1371,12 @@ async function runSyncTimedWakesToNativeOnce(options?: { skipReconcile?: boolean
                 ...(petStickers ? { petStickers } : {}),
             }));
             clearNativeMainChatTailTurnsBefore(bundleBuiltAt);
+            // 新包已落盘，此时清掉已被主聊天吸收的原生增量才安全；
+            // 上限取 bundleBuiltAt：重编期间新产生的增量（createdAt >= bundleBuiltAt）必须留到下一轮。
+            if (pendingNativeTurnsClearCutoff > 0) {
+                clearNativePendingTurnsBefore(Math.min(bundleBuiltAt, pendingNativeTurnsClearCutoff));
+                pendingNativeTurnsClearCutoff = 0;
+            }
         }
 
         // 保留旧 LLM 配置同步（兜底用）
@@ -1371,6 +1394,8 @@ async function runSyncTimedWakesToNativeOnce(options?: { skipReconcile?: boolean
         }
     } catch (e) {
         console.warn("[FloatCompanion] syncTimedWakesToNative failed:", e);
+    } finally {
+        syncRoundRecallMemo = null;
     }
 }
 
@@ -1480,6 +1505,8 @@ async function fireScheduleReminder(note: ScheduleNote, sessionId: string) {
             sessionId,
             role: "system",
             content: `⚠️ 日程提醒失败: ${message}`,
+            // 报错仅用于界面提示，不进模型上下文
+            mediaType: "tool_notice",
         });
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId } }));
     } finally {
@@ -1643,6 +1670,8 @@ async function fireFollowUp(sched: { sessionId: string; count: number; delaySec?
             sessionId: sched.sessionId,
             role: "system",
             content: `⚠️ 追发失败: ${message}`,
+            // 报错仅用于界面提示，不进模型上下文
+            mediaType: "tool_notice",
         });
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: sched.sessionId } }));
     } finally {
@@ -1841,6 +1870,8 @@ async function fireTimedWake(sched: TimedWakeSchedule) {
             sessionId: sched.sessionId,
             role: "system",
             content: `⚠️ ${failureLabel}失败: ${message}`,
+            // 报错仅用于界面提示，不进模型上下文
+            mediaType: "tool_notice",
         });
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: sched.sessionId } }));
     } finally {
@@ -1916,6 +1947,8 @@ async function fireMenstrualPeriodCare(input: {
             sessionId: input.sessionId,
             role: "system",
             content: `⚠️ 经期关心失败: ${message}`,
+            // 报错仅用于界面提示，不进模型上下文
+            mediaType: "tool_notice",
         });
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: input.sessionId } }));
     } finally {
