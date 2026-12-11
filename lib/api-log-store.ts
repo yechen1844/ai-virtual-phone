@@ -144,8 +144,10 @@ function trimLogsForStorage(logs: DebugInfo[], maxCount: number, maxSerializedCh
     for (let index = candidates.length - 1; index >= 0; index -= 1) {
         const entryChars = JSON.stringify(candidates[index]).length;
         const separatorChars = newestFirst.length > 0 ? 1 : 0;
-        // 至少保留最新一条：最新记录本身超预算时也留下，否则用户会看到空日志
-        if (serializedChars + separatorChars + entryChars > maxSerializedChars && newestFirst.length > 0) break;
+        // 最近 LATEST_FULL_LOGS 条无条件保留：用户明确要求这几条不能被体积预算挤掉，
+        // 否则会出现「明明说保留完整原文，结果只剩一条」。
+        const isProtected = newestFirst.length < LATEST_FULL_LOGS;
+        if (!isProtected && serializedChars + separatorChars + entryChars > maxSerializedChars) break;
         newestFirst.push(candidates[index]);
         serializedChars += separatorChars + entryChars;
     }

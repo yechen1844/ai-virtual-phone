@@ -65,6 +65,7 @@ import {
     Trash2,
     Download,
     Activity,
+    Check,
     User,
     type LucideIcon,
 } from "lucide-react";
@@ -789,6 +790,14 @@ function RuntimeDiagnosticsView({ onBack }: { onBack: () => void }) {
 /* ══════════════════════════════════════════
    API Log Viewer (sub-page)
    ══════════════════════════════════════════ */
+/** 判断一条日志是否已被截断：显式标记，或内容里仍留有旧版本写入的截断提示。 */
+function isLogEntryTruncated(log: DebugInfo): boolean {
+    if (log.logTruncated === true) return true;
+    if ((log.rawResponse || "").includes("[日志截断")) return true;
+    if ((log.reasoning || "").includes("[日志截断")) return true;
+    return log.messages.some(message => (message.content || "").includes("[日志截断"));
+}
+
 function ApiLogViewer({ onBack }: { onBack: () => void }) {
     const [logs, setLogs] = useState<DebugInfo[]>([]);
     const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -796,6 +805,17 @@ function ApiLogViewer({ onBack }: { onBack: () => void }) {
     // 选择器收进右上角三点按钮打开的底部弹窗，列表区不再占一块
     const [hiddenSources, setHiddenSources] = useState<Set<string>>(new Set());
     const [sourcePickerOpen, setSourcePickerOpen] = useState(false);
+    const [exportHint, setExportHint] = useState<string | null>(null);
+    // 导出要哪几条完全由用户勾选决定，不默认导出任何一条
+    const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+
+    const toggleSelect = (id: string) => {
+        setSelectedIds(prev => {
+            const next = new Set(prev);
+            if (next.has(id)) next.delete(id); else next.add(id);
+            return next;
+        });
+    };
 
     useEffect(() => {
         setLogs([...getApiLogs()].reverse());
@@ -833,9 +853,15 @@ function ApiLogViewer({ onBack }: { onBack: () => void }) {
         setLogs([]);
     };
 
-    // 导出为 Markdown：手机端没法完整复制长文本，只能落成文件查看/发出去
+    // 导出为 Markdown：只导出用户勾选的那几条，不默认导出任何内容。
     const handleExport = async () => {
-        const list = [...visibleLogs].reverse(); // 按时间正序（旧→新）导出，便于顺着读
+        setExportHint(null);
+        const selected = logs.filter(log => selectedIds.has(log.id));
+        if (selected.length === 0) {
+            setExportHint("请先勾选要导出的记录（每条左侧的方框）");
+            return;
+        }
+        const list = [...selected].reverse(); // 按时间正序（旧→新）导出，便于顺着读
         const lines: string[] = [];
         lines.push("# 底层调用大模型日志", "");
         lines.push(`记录数：${list.length}`, "");
@@ -847,7 +873,8 @@ function ApiLogViewer({ onBack }: { onBack: () => void }) {
             if (log.usage) {
                 lines.push(`- Tokens：${log.usage.prompt_tokens ?? "—"} / ${log.usage.completion_tokens ?? "—"} / ${log.usage.total_tokens ?? "—"}`);
             }
-            lines.push(`- 消息数：${log.messages.length}`, "");
+            lines.push(`- 消息数：${log.messages.length}`);
+            lines.push(`- 完整原文：${isLogEntryTruncated(log) ? "否（这条在旧版本写入时已被截断，无法还原）" : "是"}`, "");
             lines.push(`### Prompt（${log.messages.length} 条消息）`, "");
             log.messages.forEach((m, i) => {
                 lines.push(`#### [${i}] ${m.role}${m.marker ? ` · ${m.marker}` : ""}`, "");
@@ -862,11 +889,13 @@ function ApiLogViewer({ onBack }: { onBack: () => void }) {
 
         const now = new Date();
         const pad = (n: number) => String(n).padStart(2, "0");
-        const filename = `float-api-logs-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}.md`;
+        const filename = `float-api-logs-${list.length}条-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}.md`;
         try {
             await downloadFile(new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" }), filename);
+            setExportHint(`已导出 ${list.length} 条，文件在设备的「下载」目录`);
         } catch (err) {
             console.warn("[ApiLog] export failed:", err);
+            setExportHint(`导出失败：${err instanceof Error ? err.message : String(err)}`);
         }
     };
 
@@ -881,15 +910,26 @@ function ApiLogViewer({ onBack }: { onBack: () => void }) {
             onBack={onBack}
             className="absolute inset-0 z-[100]"
             rightAction={logs.length > 0 ? (
-                <button
-                    type="button"
-                    className="page-back-btn"
-                    onClick={() => setSourcePickerOpen(true)}
-                    title="来源过滤"
-                    aria-label="来源过滤"
-                >
-                    <MoreHorizontal size={22} strokeWidth={1.5} />
-                </button>
+                <div className="flex items-center gap-1">
+                    <button
+                        type="button"
+                        className="page-back-btn"
+                        onClick={() => { void handleExport(); }}
+                        title={selectedIds.size > 0 ? `导出已选 ${selectedIds.size} 条` : "先勾选要导出的记录"}
+                        aria-label="导出已勾选的记录"
+                    >
+                        <Download size={20} strokeWidth={1.5} />
+                    </button>
+                    <button
+                        type="button"
+                        className="page-back-btn"
+                        onClick={() => setSourcePickerOpen(true)}
+                        title="来源过滤"
+                        aria-label="来源过滤"
+                    >
+                        <MoreHorizontal size={22} strokeWidth={1.5} />
+                    </button>
+                </div>
             ) : undefined}
         >
             <div className="page-menu">
@@ -899,6 +939,14 @@ function ApiLogViewer({ onBack }: { onBack: () => void }) {
                     </div>
                 ) : (
                     <>
+                        {/* 说明：最近几次完整，更早的旧记录在旧版本写入时就已截断，无法还原 */}
+                        <div className="ts-12 text-[var(--c-text)] opacity-70 px-4 py-2">
+                            最近 3 次调用保留完整原文；标「早期记录·已截断」的是旧版本写入时就已经截断，无法还原。
+                            勾选左侧方框选择要导出的记录（已选 {selectedIds.size} 条），再点右上角下载图标导出 .md。
+                        </div>
+                        {exportHint && (
+                            <div className="ts-12 px-4 py-2" style={{ color: "var(--c-icon-active)" }}>{exportHint}</div>
+                        )}
                         {/* 来源过滤：右上角三点打开的底部弹窗，样式同记忆库的「记忆来源」 */}
                         {sourcePickerOpen ? (
                             <div className="modal-overlay modal-overlay-bottom" data-ui="modal" onClick={() => setSourcePickerOpen(false)}>
@@ -946,12 +994,45 @@ function ApiLogViewer({ onBack }: { onBack: () => void }) {
                         <div className="flex flex-col gap-3">
                             {visibleLogs.map(log => {
                                 const isOpen = expandedId === log.id;
+                                const isSelected = selectedIds.has(log.id);
                                 return (
                                     <div key={log.id} className="menu-group">
-                                        <button
-                                            onClick={() => setExpandedId(isOpen ? null : log.id)}
-                                            className="menu-item"
-                                        >
+                                        <div className="flex items-stretch">
+                                            <button
+                                                type="button"
+                                                onClick={() => toggleSelect(log.id)}
+                                                aria-pressed={isSelected}
+                                                aria-label={isSelected ? "取消选择这条记录" : "选择这条记录"}
+                                                title={isSelected ? "取消选择" : "选择这条用于导出"}
+                                                style={{
+                                                    width: 46,
+                                                    flexShrink: 0,
+                                                    display: "flex",
+                                                    alignItems: "center",
+                                                    justifyContent: "center",
+                                                    background: "transparent",
+                                                    border: "none",
+                                                }}
+                                            >
+                                                <span
+                                                    style={{
+                                                        width: 20,
+                                                        height: 20,
+                                                        borderRadius: 6,
+                                                        border: `1.5px solid ${isSelected ? "var(--c-icon-active)" : "var(--c-card-border)"}`,
+                                                        background: isSelected ? "var(--c-icon-active)" : "transparent",
+                                                        display: "flex",
+                                                        alignItems: "center",
+                                                        justifyContent: "center",
+                                                    }}
+                                                >
+                                                    {isSelected && <Check size={14} color="#fff" strokeWidth={3} />}
+                                                </span>
+                                            </button>
+                                            <button
+                                                onClick={() => setExpandedId(isOpen ? null : log.id)}
+                                                className="menu-item flex-1"
+                                            >
                                             <div className="menu-label-group">
                                                 <div className="flex items-center gap-2 flex-wrap">
                                                     {log.characterName && (
@@ -961,6 +1042,12 @@ function ApiLogViewer({ onBack }: { onBack: () => void }) {
                                                     )}
                                                     <span className="menu-label font-semibold">{formatTime(log.timestamp)}</span>
                                                     <span className="menu-desc">{log.messages.length} 条消息</span>
+                                                    <span
+                                                        className="menu-desc"
+                                                        style={{ color: isLogEntryTruncated(log) ? "var(--c-warning)" : "var(--c-success, #3ba55d)" }}
+                                                    >
+                                                        {isLogEntryTruncated(log) ? "早期记录·已截断" : "完整原文"}
+                                                    </span>
                                                 </div>
                                                 <div className="menu-desc mt-1 flex gap-3 flex-wrap">
                                                     {log.model && <span>Model: {log.model}</span>}
@@ -977,7 +1064,8 @@ function ApiLogViewer({ onBack }: { onBack: () => void }) {
                                                     {...(isOpen ? { "data-open": "" } : {})}
                                                 />
                                             </div>
-                                        </button>
+                                            </button>
+                                        </div>
 
                                         {isOpen && (
                                             <div className="api-log-panel">
