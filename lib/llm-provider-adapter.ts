@@ -270,31 +270,6 @@ function mergeAdapterMarkers(base?: string, next?: string): string | undefined {
     return Array.from(new Set(parts)).join(" + ");
 }
 
-/**
- * 在携带原生工具定义向 Gemini（含 OpenAI 反代）发起请求时，保证忽略末尾 system 后
- * 最后一条非 system 消息是 user 或 tool，防止后台主动联系 / 续写时以 model 回合结尾触发 400。
- */
-function ensureGeminiEndsWithUserOrToolTurn(messages: LlmRequestMessage[]): LlmRequestMessage[] {
-    let lastNonSystem: LlmRequestMessage | null = null;
-    for (let idx = messages.length - 1; idx >= 0; idx -= 1) {
-        if (messages[idx].role === "system") continue;
-        lastNonSystem = messages[idx];
-        break;
-    }
-    const validTail = Boolean(
-        lastNonSystem
-        && (
-            lastNonSystem.role === "tool"
-            || (lastNonSystem.role === "user" && hasNonEmptyMessageContent(lastNonSystem.content))
-        ),
-    );
-    if (validTail) return messages;
-    return [
-        ...messages,
-        { role: "user", content: "[继续]", marker: "protocol:gemini-user-turn" },
-    ];
-}
-
 function ensureProviderHasUserMessage(messages: LlmRequestMessage[]): LlmRequestMessage[] {
     if (messages.some((message) => message.role === "user")) return messages;
 
@@ -373,10 +348,6 @@ export function buildProviderRequest(
             ),
         ),
     );
-    if (options.tools?.length && shouldStringifyToolSchemaEnums(config, baseUrl)) {
-        providerMessages = ensureGeminiEndsWithUserOrToolTurn(providerMessages);
-    }
-
     if (providerKind === "anthropic") {
         return buildAnthropicRequest(config, preset, baseUrl, providerMessages, options);
     }
