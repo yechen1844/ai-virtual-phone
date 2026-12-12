@@ -119,6 +119,8 @@ export async function buildMemoryContextBundle(
     skipRerank?: boolean;
     /** 后台预构建请求包等场景置 true：跳过「电压回升」的 IndexedDB 读写，避免高频后台写库 */
     skipBoost?: boolean;
+    /** 后台预构建原生包等非真实对话场景置 true：跳过 embedding 向量召回，只保留核心/近期固定记忆 */
+    skipVectorRecall?: boolean;
     maxRecallEntries?: number;
     userQuery?: string;
   },
@@ -154,13 +156,16 @@ export async function buildMemoryContextBundle(
   const fixedShortTerm = options?.shortTermText ?? "";
 
   // ② 向量召回（无 embedding API 时关键词退化）——只用未覆盖且未删除的事件
-  let recalledItems = await vectorRecall(
-    characterId,
-    currentContext,
-    config,
-    { events: recallableEvents, dailies, periods },
-    { userQuery: options?.userQuery }
-  );
+  // 后台预构建原生请求包时跳过：打包只为拿到模板，不该为它反复消耗向量模型额度与耗时
+  let recalledItems = options?.skipVectorRecall
+    ? []
+    : await vectorRecall(
+        characterId,
+        currentContext,
+        config,
+        { events: recallableEvents, dailies, periods },
+        { userQuery: options?.userQuery }
+      );
 
   // 剔除与固定注入区重复的实体（最新事件/昨日日记/特殊日期日记/活跃周期已硬性注入）
   const fixedIds = new Set<string>([

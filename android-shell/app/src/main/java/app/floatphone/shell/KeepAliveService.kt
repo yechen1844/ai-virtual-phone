@@ -61,7 +61,45 @@ class KeepAliveService : Service() {
         }
 
         fun stop(c: Context) {
+            NativeWakeAlarmScheduler.cancel(c)
             c.stopService(Intent(c, KeepAliveService::class.java))
+        }
+
+        private val wakeLockLock = Any()
+        private var wakeLock: PowerManager.WakeLock? = null
+
+        /** 闹钟到点/短时交接用：只唤醒 CPU 45 秒，够拉起服务并进入请求流程 */
+        fun acquireWakeHandoff(c: Context, timeoutMs: Long = 45_000L) {
+            acquireWakeLockInternal(c, timeoutMs)
+        }
+
+        /** 后台任务执行期间用：覆盖一次 LLM 请求的最长耗时 */
+        fun acquireTaskWakeLock(c: Context, timeoutMs: Long = 210_000L) {
+            acquireWakeLockInternal(c, timeoutMs)
+        }
+
+        private fun acquireWakeLockInternal(c: Context, timeoutMs: Long) {
+            synchronized(wakeLockLock) {
+                val pm = c.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+                val wl = wakeLock ?: pm.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "floatphone:NativeBgWake",
+                ).apply {
+                    setReferenceCounted(false)
+                    wakeLock = this
+                }
+                runCatching { wl.acquire(timeoutMs) }
+            }
+        }
+
+        fun releaseWakeLockIfIdle() {
+            synchronized(wakeLockLock) {
+                if (activePetChatCount.get() > 0 || instance?.firingTimedWakeIds?.isNotEmpty() == true) return
+                runCatching {
+                    if (wakeLock?.isHeld == true) wakeLock?.release()
+                }
+                wakeLock = null
+            }
         }
 
         fun hasActiveBgTask(): Boolean =
@@ -101,6 +139,8 @@ class KeepAliveService : Service() {
         .callTimeout(210, TimeUnit.SECONDS)
         .build()
     private var isAppForeground = false
+    /** 最近一次从网页端同步过来的桌宠历史基准（点开面板/切后台时用它重新合并增量） */
+    @Volatile private var lastSyncedPetBaseJson: String = "[]"
 
     private val heartbeatTask = object : Runnable {
         override fun run() {
@@ -114,6 +154,9 @@ class KeepAliveService : Service() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        // 用 Activity 的真实状态初始化：服务被网页拉起时可能正处前台，不能默认当成后台，
+        // 否则会立刻停掉网页端轮询并要求切回前台
+        isAppForeground = MainActivity.isActivityForeground
         createChannel()
         initMediaSession()
         if (Build.VERSION.SDK_INT >= 29) {
@@ -128,10 +171,15 @@ class KeepAliveService : Service() {
         startSilenceLoop()
         ensureStepSensorRegistered()
 
-        petOverlay = FloatPetOverlay(this) { userText, includeScreen ->
-            handleNativePetChatSend(userText, includeScreen)
-        }
+        petOverlay = FloatPetOverlay(
+            context = this,
+            onBeforeOpenChatPanel = { refreshPetHistoryFromNative() },
+            onSendChatMessage = { userText, includeScreen ->
+                handleNativePetChatSend(userText, includeScreen)
+            },
+        )
         petOverlay?.refreshConfig()
+        petOverlay?.setAppForeground(isAppForeground)
 
         // 注册无障碍约定锁定监听
         FloatAccessibilityService.onAppGateTriggeredListener = { pkg, label, reason, unlockAt ->
@@ -145,6 +193,8 @@ class KeepAliveService : Service() {
         }
 
         heartbeatHandler.postDelayed(heartbeatTask, 15_000L)
+        // 启动即按当前 bundle 排一次系统闹钟，保证息屏休眠时也能准点唤醒
+        NativeWakeAlarmScheduler.scheduleNext(this)
     }
 
     private fun stopSilenceAudioAndMediaSession() {
@@ -162,6 +212,9 @@ class KeepAliveService : Service() {
 
     private fun finishBgTask(taskId: String) {
         firingTimedWakeIds.remove(taskId)
+        // 任务结束：释放唤醒锁并按最新排队情况重排闹钟
+        NativeWakeAlarmScheduler.scheduleNext(this)
+        releaseWakeLockIfIdle()
     }
 
     fun ensureStepSensorRegistered() {
@@ -174,7 +227,22 @@ class KeepAliveService : Service() {
         }.getOrDefault(false)
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_NOT_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == NativeWakeAlarmScheduler.ACTION_ALARM_WAKEUP) {
+            onWakeAlarmFired()
+        }
+        return START_NOT_STICKY
+    }
+
+    /** 系统闹钟到点：唤醒 CPU、立刻跑一次心跳检查到期任务，并续排下一次闹钟 */
+    fun onWakeAlarmFired() {
+        acquireWakeHandoff(this)
+        heartbeatHandler.post {
+            runCatching { checkCompanionHeartbeat() }
+            NativeWakeAlarmScheduler.scheduleNext(this)
+            releaseWakeLockIfIdle()
+        }
+    }
 
     /** 用户从系统“最近任务”划掉 Float 后台时，干脆清理悬浮窗并停止保活服务，不留幽灵球 */
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -186,6 +254,8 @@ class KeepAliveService : Service() {
     }
 
     override fun onDestroy() {
+        NativeWakeAlarmScheduler.cancel(this)
+        releaseWakeLockIfIdle()
         heartbeatHandler.removeCallbacksAndMessages(null)
         if (stepSensorRegistered) {
             runCatching {
@@ -206,6 +276,10 @@ class KeepAliveService : Service() {
 
     fun setAppForeground(isForeground: Boolean) {
         isAppForeground = isForeground
+        // 用户刚切出 Float 时先补一次增量：桌宠里要立刻带上主聊天最新几句
+        if (!isForeground) {
+            refreshPetHistoryFromNative()
+        }
         petOverlay?.setAppForeground(isForeground)
     }
 
@@ -273,13 +347,23 @@ class KeepAliveService : Service() {
         return parseThinkingPrefsFromSpec(chosen?.optJSONObject("requestSpec"))
     }
 
+    /** 用最近一次同步的基准重新合并原生增量，刷新桌宠历史（主线程调用，立即生效） */
+    fun refreshPetHistoryFromNative() {
+        syncPetHistoryJson(lastSyncedPetBaseJson)
+    }
+
     fun syncPetHistoryJson(historyJson: String) {
-        val baseArr = runCatching { JSONArray(historyJson) }.getOrElse { JSONArray() }
+        // 空串不覆盖已有基准，避免某次空同步把桌宠历史清空后无法恢复
+        val safeBaseJson = historyJson.ifBlank { "[]" }
+        lastSyncedPetBaseJson = safeBaseJson
+        val baseArr = runCatching { JSONArray(safeBaseJson) }.getOrElse { JSONArray() }
         val bundle = FloatCompanionStore.getNativeBgBundle(this)
         val directOrPro = bundle.optJSONObject("petDirectChat") ?: bundle.optJSONObject("petProactive")
         val sessionId = directOrPro?.optString("sessionId") ?: ""
         val prefs = parseThinkingPrefsFromSpec(directOrPro?.optJSONObject("requestSpec"))
-        val pending = FloatCompanionStore.getPendingNativeTurns(this, sessionId)
+        val bundleBuiltAt = bundle.optLong("builtAt", 0L)
+        // 合并「原生增量 + 主聊天在包构建之后的增量」，否则刚在主聊天说完的话桌宠看不到
+        val pending = loadMergedPendingTurns(sessionId, bundleBuiltAt)
         if (pending.length() > 0) {
             val stickersMap = bundle.optJSONObject("petStickers")
             val pendingList = mutableListOf<JSONObject>()
@@ -615,7 +699,8 @@ class KeepAliveService : Service() {
                 )
             }
         }
-        pulsePendingCloudBailoutLeases(now)
+        // 不在到期前提前续租云端宽限：壳的云端宽限已有 90 秒，真正开始发请求时会按任务续租，
+        // 心跳里再提前推迟会让「该到点的任务」总被推到下一轮。
         if (isAppForeground) {
             // 回到 Float 前台后清空所有沉溺累计计时
             indulgenceAccumMs.clear()
@@ -757,6 +842,7 @@ class KeepAliveService : Service() {
             val allowVision = specWrapper.optBoolean("allowVision", false) ||
                 runCatching { JSONObject(FloatCompanionStore.getPetConfigJson(this)).optBoolean("allowVision", false) }.getOrDefault(false)
 
+            acquireTaskWakeLock(this)
             networkExecutor.execute {
                 // 先在切回前快照挂起的桌宠增量对话与屏幕画面，避免 bringTargetToFront 触发合流后把 pendingTurns 清空导致本次召回漏历史
                 val priorPendingTurns = if (sessionId.isNotBlank()) {
@@ -937,6 +1023,7 @@ class KeepAliveService : Service() {
                 }.getOrDefault(false)
                 val taskAllowVision = item.optBoolean("allowVision", fallbackAllowVision)
 
+                acquireTaskWakeLock(this)
                 networkExecutor.execute {
                     var succeeded = false
                     try {
@@ -962,35 +1049,61 @@ class KeepAliveService : Service() {
                             charName = charName,
                         )
                         if (ok && replyOrErr.isNotBlank()) {
-                            succeeded = true
-                            completedBgTaskIds.add(id)
-                            FloatCompanionStore.markCompletedBgTask(this, id)
-                            cancelCloudBailoutForNativeTask(kind, id, ruleId, sessionId)
-                            val nowTs = System.currentTimeMillis()
                             val prefs = parseThinkingPrefsFromSpec(spec)
-                            FloatCompanionStore.appendDeliveredWake(
-                                this, id, sessionId, characterId, replyOrErr,
-                                kind = kind, ruleId = ruleId, screenshotPath = shotPath,
-                            )
-                            val cleanedTurn = PetReplyParser.cleanNativeTurnForPrompt(
-                                replyOrErr,
-                                prefs.thinkingTag,
-                                prefs.stripTexts,
-                                prefs.outputRegexRules,
-                            )
-                            if (cleanedTurn.isNotBlank()) {
-                                FloatCompanionStore.appendPendingNativeTurn(this, sessionId, "assistant", cleanedTurn, nowTs)
-                            }
-                            FloatCompanionStore.setLastNativeProactiveAt(this, nowTs)
-                            emitNativeReplyBubbles(
-                                replyOrErr,
-                                stickersMap,
-                                showNotification = true,
-                                charName = charName,
+                            // 先判断剥离思考标签/过滤规则后是否还有正文：
+                            // 只有思考没有正文时不能静默当成功，否则云端兜底被撤掉、用户也永远收不到消息
+                            val visibleBubbles = PetReplyParser.parseToBubbles(
+                                raw = replyOrErr,
+                                stickersMap = stickersMap,
+                                isUser = false,
                                 extraThinkingTag = prefs.thinkingTag,
                                 stripTexts = prefs.stripTexts,
                                 outputRegexRules = prefs.outputRegexRules,
                             )
+                            val visiblePreview = PetReplyParser.cleanForNotificationPreview(
+                                replyOrErr,
+                                extraThinkingTag = prefs.thinkingTag,
+                                stripTexts = prefs.stripTexts,
+                                outputRegexRules = prefs.outputRegexRules,
+                            )
+                            if (visibleBubbles.length() == 0 && visiblePreview.isBlank()) {
+                                completedBgTaskIds.add(id)
+                                FloatCompanionStore.markCompletedBgTask(this, id)
+                                FloatCompanionStore.appendDeliveredWake(
+                                    this, id, sessionId, characterId, "",
+                                    kind = kind, ruleId = ruleId,
+                                    errorText = "模型仅输出了思考过程，正文为空（已保留记录，请检查模型/预设）",
+                                )
+                            } else {
+                                succeeded = true
+                                completedBgTaskIds.add(id)
+                                FloatCompanionStore.markCompletedBgTask(this, id)
+                                cancelCloudBailoutForNativeTask(kind, id, ruleId, sessionId)
+                                val nowTs = System.currentTimeMillis()
+                                FloatCompanionStore.appendDeliveredWake(
+                                    this, id, sessionId, characterId, replyOrErr,
+                                    kind = kind, ruleId = ruleId, screenshotPath = shotPath,
+                                )
+                                val cleanedTurn = PetReplyParser.cleanNativeTurnForPrompt(
+                                    replyOrErr,
+                                    prefs.thinkingTag,
+                                    prefs.stripTexts,
+                                    prefs.outputRegexRules,
+                                )
+                                if (cleanedTurn.isNotBlank()) {
+                                    FloatCompanionStore.appendPendingNativeTurn(this, sessionId, "assistant", cleanedTurn, nowTs)
+                                }
+                                FloatCompanionStore.setLastNativeProactiveAt(this, nowTs)
+                                emitNativeReplyBubbles(
+                                    replyOrErr,
+                                    stickersMap,
+                                    showNotification = true,
+                                    charName = charName,
+                                    extraThinkingTag = prefs.thinkingTag,
+                                    stripTexts = prefs.stripTexts,
+                                    outputRegexRules = prefs.outputRegexRules,
+                                )
+                            }
                         } else if (!ok) {
                             // 记录真实错误而不是静默吞掉，方便回小手机查看原因
                             completedBgTaskIds.add(id)
@@ -2524,6 +2637,7 @@ class KeepAliveService : Service() {
             val apiKey = item.optString("apiKey").trim()
             val model = item.optString("model").trim()
 
+            acquireTaskWakeLock(this)
             networkExecutor.execute {
                 var succeeded = false
                 try {
@@ -2743,6 +2857,8 @@ class KeepAliveService : Service() {
             p.isLooping = true
             // 使用极微弱接近 0 的音量而非 0f，避免部分国产系统将纯零音频静音通道挂起；人耳不可闻
             p.setVolume(0.001f, 0.001f)
+            // 息屏播放期间保持 CPU 唤醒，避免音频通道被系统挂起
+            p.setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
             p.prepare()
             p.start()
             player = p

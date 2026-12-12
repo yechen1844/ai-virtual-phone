@@ -32,6 +32,9 @@
     <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
     <!-- 帮用户设定系统闹钟 -->
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+    <!-- 息屏定时唤醒：到点短暂唤醒 CPU 执行主动消息，不发声音、不进时钟 App -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
@@ -74,6 +77,10 @@
             android:name=".KeepAliveService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
+
+        <receiver
+            android:name=".NativeWakeAlarmReceiver"
+            android:exported="false" />
 
         <receiver
             android:name=".CallActionReceiver"

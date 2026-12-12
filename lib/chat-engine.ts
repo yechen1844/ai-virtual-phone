@@ -448,6 +448,8 @@ export type ChatPromptBuildOptions = {
     skipMemoryRerank?: boolean;
     /** 后台预构建原生请求包等非真实交互场景置 true：跳过记忆电压回升的 IndexedDB 读写 */
     skipMemoryBoost?: boolean;
+    /** 后台预构建原生请求包时置 true：跳过 embedding 向量召回，只保留核心/近期固定记忆 */
+    skipMemoryVectorRecall?: boolean;
     /** 同一轮多处构建提示词时共享记忆召回结果（key → bundle），复用已算好的向量召回、避免重复请求 embedding */
     recallMemo?: Map<string, MemoryContextBundle>;
     /** 预览场景置 true：跳过图片拉网下载/GIF 拼图编码，避免打开提示词查看器被外链或解码卡死 */
@@ -2204,6 +2206,7 @@ export async function buildChatPromptMessages(
                 // 一律跳过重排，且非会话场景只放行最多 6 条向量召回结果，节省副 API 消耗
                 skipRerank: options?.skipMemoryRerank || !isChatSession,
                 skipBoost: options?.skipMemoryBoost === true,
+                skipVectorRecall: options?.skipMemoryVectorRecall === true,
                 maxRecallEntries: isChatSession ? undefined : 6,
                 userQuery: turnQuery,
             }).catch(() => null);

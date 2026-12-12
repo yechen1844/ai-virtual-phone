@@ -48,6 +48,8 @@ class MainActivity : AppCompatActivity() {
         /** 供 PushService（前台服务、无 Activity 上下文）往 WebView 投递 JS，
          *  例如收到 Realtime 广播弹通知后，触发前端拉取 outbox 合并进聊天。 */
         var webViewRef: WebView? = null
+        /** Activity 真实前后台状态：KeepAliveService 刚被拉起时用它初始化，避免误判成"在后台" */
+        @Volatile var isActivityForeground: Boolean = false
     }
 
     private lateinit var webView: WebView
@@ -338,6 +340,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        isActivityForeground = true
         KeepAliveService.instance?.setAppForeground(true)
     }
 
@@ -348,11 +351,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         super.onStop()
+        isActivityForeground = false
         KeepAliveService.instance?.setAppForeground(false)
     }
 
     override fun onResume() {
         super.onResume()
+        isActivityForeground = true
         KeepAliveService.instance?.setAppForeground(true)
         hideSystemBars()
         webView.post {

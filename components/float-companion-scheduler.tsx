@@ -48,7 +48,16 @@ export function FloatCompanionScheduler() {
       }
     };
 
+    // 水合 Promise：所有同步前都必须等它完成，否则会在聊天存储为空时把原生队列消费掉
+    const hydrationReady = Promise.all([
+      hydrateKvDb(),
+      hydrateChatStorage(),
+      hydrateSettingsDb(),
+    ]).catch(() => undefined);
+
     const flushAllToNative = async () => {
+      await hydrationReady;
+      if (!active) return;
       if (cancelHistoryTimer) {
         cancelHistoryTimer();
         cancelHistoryTimer = null;
@@ -94,6 +103,8 @@ export function FloatCompanionScheduler() {
     };
 
     const syncAll = async () => {
+      await hydrationReady;
+      if (!active) return;
       syncCompanionConfigToNative();
       await reconcileNativeDeliveredWakes();
       await syncTimedWakesToNative();
@@ -101,11 +112,7 @@ export function FloatCompanionScheduler() {
       window.dispatchEvent(new CustomEvent("float-resume-sync"));
     };
 
-    Promise.all([
-      hydrateKvDb(),
-      hydrateChatStorage(),
-      hydrateSettingsDb(),
-    ]).then(() => {
+    void hydrationReady.then(() => {
       if (!active) return;
       void syncAll();
     });
@@ -115,7 +122,7 @@ export function FloatCompanionScheduler() {
       cancelWakeChangeTimer = bgSetTimeout(() => {
         cancelWakeChangeTimer = null;
         if (active) void syncTimedWakesToNative();
-      }, 200);
+      }, 50);
     };
     const onVisibilityChange = () => {
       if (document.visibilityState === "hidden") {

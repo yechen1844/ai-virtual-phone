@@ -41,6 +41,7 @@ import org.json.JSONObject
  */
 class FloatPetOverlay(
     private val context: Context,
+    private val onBeforeOpenChatPanel: (() -> Unit)? = null,
     private val onSendChatMessage: (text: String, includeScreen: Boolean) -> Unit,
 ) {
     private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -441,6 +442,9 @@ class FloatPetOverlay(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) return
         if (chatPanelView != null) return
         hideBubble()
+        // 打开面板前先刷一次增量历史：把主聊天/原生刚产生、桌面气泡还没拿到的对话补进 recentMessages，
+        // 避免用户点开面板看到的是切出前的旧列表
+        runCatching { onBeforeOpenChatPanel?.invoke() }
 
         val screenW = context.resources.displayMetrics.widthPixels
         val widthPx = (screenW * 0.76f).toInt()
@@ -790,30 +794,34 @@ class FloatPetOverlay(
 
     /** 从主聊天室全量同步最近几条真实消息，保持两边完全一致 */
     fun replaceChatHistoryJson(historyJson: String) {
-        mainHandler.post {
-            val arr = runCatching { org.json.JSONArray(historyJson) }.getOrNull() ?: return@post
-            recentMessages.clear()
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val isUser = obj.optBoolean("isUser", false)
-                val orig = obj.optString("original").trim()
-                val trans = obj.optString("translated").trim()
-                val img = obj.optString("imageUrl").trim()
-                val emoji = obj.optString("emoji").trim()
-                if (orig.isNotEmpty() || trans.isNotEmpty() || img.isNotEmpty() || emoji.isNotEmpty()) {
-                    recentMessages.add(
-                        PetBubbleItem(
-                            isUser = isUser,
-                            original = orig.ifEmpty { trans },
-                            translated = if (orig.isNotEmpty()) trans else "",
-                            imageUrl = img,
-                            emoji = emoji,
+        val applyNow: () -> Unit = {
+            val arr = runCatching { org.json.JSONArray(historyJson) }.getOrNull()
+            if (arr != null) {
+                recentMessages.clear()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val isUser = obj.optBoolean("isUser", false)
+                    val orig = obj.optString("original").trim()
+                    val trans = obj.optString("translated").trim()
+                    val img = obj.optString("imageUrl").trim()
+                    val emoji = obj.optString("emoji").trim()
+                    if (orig.isNotEmpty() || trans.isNotEmpty() || img.isNotEmpty() || emoji.isNotEmpty()) {
+                        recentMessages.add(
+                            PetBubbleItem(
+                                isUser = isUser,
+                                original = orig.ifEmpty { trans },
+                                translated = if (orig.isNotEmpty()) trans else "",
+                                imageUrl = img,
+                                emoji = emoji,
+                            )
                         )
-                    )
+                    }
                 }
+                refreshChatHistoryUi()
             }
-            refreshChatHistoryUi()
         }
+        // 已在主线程时同步执行：点开面板前刷历史必须当场生效，否则会先画旧列表再画新列表
+        if (Looper.myLooper() == Looper.getMainLooper()) applyNow() else mainHandler.post(applyNow)
     }
 
     /** 非聊天窗口时，逐条独立弹出浮窗气泡（文本、双语、表情包图片、大号 Emoji 各自成一条，不再拼成一大坨） */

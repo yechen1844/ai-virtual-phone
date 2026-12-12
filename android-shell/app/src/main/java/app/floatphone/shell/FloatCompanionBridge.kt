@@ -360,11 +360,14 @@ class FloatCompanionBridge(
     @JavascriptInterface
     fun saveNativeTimedWakesJson(json: String) {
         FloatCompanionStore.saveNativeTimedWakesJson(context, json)
+        // 排队内容变了，立即重排系统闹钟
+        NativeWakeAlarmScheduler.scheduleNext(context)
     }
 
     @JavascriptInterface
     fun saveNativeBgBundleJson(json: String) {
         FloatCompanionStore.saveNativeBgBundleJson(context, json)
+        NativeWakeAlarmScheduler.scheduleNext(context)
     }
 
     @JavascriptInterface

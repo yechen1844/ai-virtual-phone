@@ -17,6 +17,8 @@ import {
     createResponseBatchId,
     getLatestCharacterStateValues,
     isSessionStreamingEnabled,
+    hydrateChatStorage,
+    isChatStorageHydrated,
 } from "./chat-storage";
 import type { ChatMessage, StateValue } from "./chat-storage";
 import type { MemoryContextBundle } from "./complex-memory/types";
@@ -53,7 +55,8 @@ import { getStatusRegionConfig, isCustomStatusRegionActive } from "./chat-status
 import { isKnownStickerLabel, STICKER_PACKS, findStickerByName } from "./sticker-data";
 import { findCustomStickerByName, loadCustomStickers, resolveCustomStickerUrl } from "./custom-sticker-storage";
 import { isMediaStoreRef, loadMediaBlob, storeMediaBase64 } from "./media-cache-storage";
-import { kvGet, kvSet } from "./kv-db";
+import { kvGet, kvSet, hydrateKvDb } from "./kv-db";
+import { hydrateSettingsDb } from "./settings-db";
 import { loadCharacters } from "./character-storage";
 import {
     appendCompanionLog,
@@ -628,6 +631,8 @@ async function saveBackgroundCompletionRounds(
 
 export function pollSchedules() {
     try {
+        // 未水合完成前不要轮询：此时读到的是空/旧数据，会把原生队列里的消息当成"已处理"或误判会话状态
+        if (!isChatStorageHydrated()) return;
         if (isReconcilingNativeWakes || hasNativePendingDeliveredWakes() || isNativeBackgroundGenerating()) {
             // 原生后台（如锁屏/桌宠期间）正在生成或已触发待合流时，必须等原生完成且合流清完旧预约后再恢复 Web 轮询，避免并发重发。
             // 注意：生成期间即使已有待合流消息也先不合流——桌宠直聊中途合流会重编 nativeBgBundle，
@@ -792,6 +797,14 @@ if (typeof window !== "undefined") {
 /** 认领并合并原生后台已发送的主动联系/日程提醒/沉溺提醒/桌宠直聊消息，按时间戳顺序幂等落库 */
 export function reconcileNativeDeliveredWakes(): Promise<void> {
     const run = async (): Promise<boolean> => {
+        // 必须先水合再消费原生队列：consumeNativeDeliveredWakes 会当场清空原生侧待投递消息，
+        // 若此时聊天存储还是空的，这些消息就再也没机会落进聊天记录。
+        await Promise.all([
+            hydrateKvDb(),
+            hydrateChatStorage(),
+            hydrateSettingsDb(),
+        ]).catch(() => undefined);
+        if (!isChatStorageHydrated()) return false;
         const delivered = consumeNativeDeliveredWakes();
         if (delivered.length === 0) return false;
 
@@ -1007,6 +1020,7 @@ async function buildNativeRequestSpec(
         skipMemoryRerank: true,
         skipRemoteVisionFetch: true,
         skipMemoryBoost: true,
+        skipMemoryVectorRecall: true,
         ...(syncRoundRecallMemo ? { recallMemo: syncRoundRecallMemo } : {}),
     });
     const usesNativeTools = Boolean(built.toolsEnabled && nativeToolProtocolForConfig(built.config));
