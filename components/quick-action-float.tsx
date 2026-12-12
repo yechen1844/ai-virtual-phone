@@ -23,6 +23,7 @@ import {
 import type { ApiConfig, BindingConfig, BindingSlot, WorldBookConfig } from "@/lib/settings-types";
 import { loadCharacters } from "@/lib/character-storage";
 import type { Character } from "@/lib/character-types";
+import { kvGet, kvSet } from "@/lib/kv-db";
 
 type QuickScope = "global" | "character";
 type FloatingPosition = { left: number; top: number };
@@ -39,6 +40,8 @@ type FloatingDragState = {
 };
 
 const EMPTY_BINDING_CONFIG: BindingConfig = { globalDefaults: {}, characterBindings: [] };
+/** 悬浮球上次选中的角色：重启后直接回到这个角色，不用每次重新找 */
+const QUICK_ACTION_LAST_CHAR_KEY = "float_quick_action_last_char";
 
 function clampFloatingPosition(value: number, max: number): number {
     return Math.min(Math.max(12, value), max);
@@ -59,7 +62,7 @@ export function QuickActionFloat() {
     const [enabled, setEnabled] = useState(false);
     const [open, setOpen] = useState(false);
     const [scope, setScope] = useState<QuickScope>("global");
-    const [selectedCharId, setSelectedCharId] = useState("");
+    const [selectedCharId, setSelectedCharId] = useState(() => kvGet(QUICK_ACTION_LAST_CHAR_KEY) || "");
     const [config, setConfig] = useState<BindingConfig>(EMPTY_BINDING_CONFIG);
     const [apiConfigs, setApiConfigs] = useState<ApiConfig[]>([]);
     const [worldBooks, setWorldBooks] = useState<WorldBookConfig[]>([]);
@@ -89,7 +92,8 @@ export function QuickActionFloat() {
         setWorldBooks(loadWorldBooks());
         setCharacters(nextCharacters);
         setSelectedCharId(prev => {
-            if (prev && nextCharacters.some(character => character.id === prev)) return prev;
+            const preferred = prev || kvGet(QUICK_ACTION_LAST_CHAR_KEY) || "";
+            if (preferred && nextCharacters.some(character => character.id === preferred)) return preferred;
             return nextCharacters[0]?.id || "";
         });
     }, []);
@@ -498,7 +502,12 @@ export function QuickActionFloat() {
                                 <div className="quick-action-select-shell">
                                     <select
                                         value={selectedCharId}
-                                        onChange={event => setSelectedCharId(event.target.value)}
+                                        onChange={event => {
+                                            const nextCharId = event.target.value;
+                                            setSelectedCharId(nextCharId);
+                                            // 记住本次选择，重启后直接回到这个角色
+                                            if (nextCharId) kvSet(QUICK_ACTION_LAST_CHAR_KEY, nextCharId);
+                                        }}
                                         disabled={characters.length === 0}
                                     >
                                         {characters.length === 0 ? (

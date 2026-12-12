@@ -9,7 +9,15 @@ import {
     parsePresetFromJson,
     resetBuiltinPreset,
     UNSUPPORTED_IMPORT_FORMAT,
+    loadBindingConfig,
+    resolveBinding,
 } from "@/lib/settings-storage";
+import { loadCharacters } from "@/lib/character-storage";
+import type { Character } from "@/lib/character-types";
+import { kvGet, kvSet } from "@/lib/kv-db";
+
+/** 预设管理器上次选中的角色：重启后打开直接定位到它绑定的预设 */
+const PRESET_LAST_CHAR_KEY = "float_preset_manager_last_char";
 import type { GenerationParameterKey, PresetConfig, Prompt, PromptOrderEntry } from "@/lib/settings-types";
 import {
     GENERATION_PARAMETER_KEYS,
@@ -325,6 +333,10 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
     const [expandTarget, setExpandTarget] = useState<{ identifier: string; field: string } | null>(null);
     const [importError, setImportError] = useState<string | null>(null);
     const [customApps, setCustomApps] = useState<InstalledCustomApp[]>([]);
+    // ── 角色定位：记住上次选的角色，打开时自动进入该角色绑定的预设 ──
+    const [boundCharId, setBoundCharId] = useState(() => kvGet(PRESET_LAST_CHAR_KEY) || "");
+    const [boundCharacters, setBoundCharacters] = useState<Character[]>([]);
+    const autoOpenedForCharRef = useRef(false);
     // ── 多选模式（右滑选中 / 批量操作 / 多选拖拽） ──
     const [selectMode, setSelectMode] = useState(false);
     const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -1204,6 +1216,36 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
         await downloadFile(blob, `${preset.name || "preset"}.json`);
     };
 
+    useEffect(() => {
+        setBoundCharacters(loadCharacters());
+    }, []);
+
+    // 打开时按记住的角色直接定位到它绑定的预设，不用每次重新找
+    useEffect(() => {
+        if (!isLoaded || viewMode !== "list" || presets.length === 0) return;
+        if (autoOpenedForCharRef.current) return;
+        const charId = boundCharId || kvGet(PRESET_LAST_CHAR_KEY) || "";
+        if (!charId) return;
+        const slot = resolveBinding(loadBindingConfig(), charId, "chat");
+        if (slot.presetId && presets.some(preset => preset.id === slot.presetId)) {
+            autoOpenedForCharRef.current = true;
+            setEditingId(slot.presetId);
+            setViewMode("detail");
+        }
+    }, [isLoaded, viewMode, presets, boundCharId]);
+
+    const handlePickCharacter = (charId: string) => {
+        setBoundCharId(charId);
+        if (charId) kvSet(PRESET_LAST_CHAR_KEY, charId);
+        if (!charId) return;
+        const slot = resolveBinding(loadBindingConfig(), charId, "chat");
+        if (slot.presetId && presets.some(preset => preset.id === slot.presetId)) {
+            autoOpenedForCharRef.current = true;
+            setEditingId(slot.presetId);
+            setViewMode("detail");
+        }
+    };
+
     if (!isLoaded) return null; // loading state
 
     return (
@@ -1212,8 +1254,22 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
             <input type="file" accept=".json" className="hidden" ref={entryFileInputRef} onChange={handleEntryImportFile} />
             {viewMode === "list" ? (
                 <>
-                    <div className="flex items-center">
+                    <div className="flex items-center justify-between gap-2">
                         <h2 className="m-0 mx-2 ts-28 font-bold italic leading-none text-black">Presets</h2>
+                        {boundCharacters.length > 0 && (
+                            <select
+                                value={boundCharId}
+                                onChange={event => handlePickCharacter(event.target.value)}
+                                className="ui-select ts-13 px-2 py-[6px] rounded-[6px]"
+                                aria-label="按角色定位预设"
+                                title="选一个角色，直接打开它绑定的预设"
+                            >
+                                <option value="">按角色定位…</option>
+                                {boundCharacters.map(character => (
+                                    <option key={character.id} value={character.id}>{character.name}</option>
+                                ))}
+                            </select>
+                        )}
                     </div>
 
                     {presets.length === 0 ? (

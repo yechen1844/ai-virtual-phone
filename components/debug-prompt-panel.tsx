@@ -27,6 +27,7 @@ import { getAllPosts } from "@/lib/moments-storage";
 import type { LLMMessage } from "@/lib/llm-prompt-assembler";
 import { getWeekStartIso } from "@/lib/calendar-utils";
 import { loadStorySessions, loadStoryMessages } from "@/lib/story-storage";
+import { kvGet, kvSet } from "@/lib/kv-db";
 import { previewStoryPromptPayload } from "@/lib/story-engine";
 import { loadVnSessions, loadVnMessages } from "@/lib/vn-storage";
 import { previewVnPromptPayload } from "@/lib/vn-engine";
@@ -103,6 +104,9 @@ function isExtraPromptMode(mode: DebugMode): mode is ExtraPromptAppId {
     return EXTRA_PROMPT_APPS.some(app => app.id === mode);
 }
 
+/** 提示词查看器上次选中的聊天会话：重启后直接回到上次看的那个角色 */
+const DEBUG_CHAT_SESSION_KEY = "float_debug_prompt_last_session";
+
 export function DebugPromptPanel() {
     const chatState = useSyncExternalStore(subscribeDebugChatState, getDebugChatState, () => null);
     const promptSnapshot = useSyncExternalStore(subscribeDebugPromptSnapshot, getDebugPromptSnapshot, () => null);
@@ -116,7 +120,7 @@ export function DebugPromptPanel() {
     const dockState = useSyncExternalStore(subscribeFloatingDockState, getFloatingDockState, getFloatingDockState);
     const floatingDragRef = useRef<FloatingDragState | null>(null);
     const suppressFloatingClickRef = useRef(false);
-    const [selectedChatSessionId, setSelectedChatSessionId] = useState("");
+    const [selectedChatSessionId, setSelectedChatSessionId] = useState(() => kvGet(DEBUG_CHAT_SESSION_KEY) || "");
     const [serialPreviewCharacterId, setSerialPreviewCharacterId] = useState("");
     const [followUpMode, setFollowUpMode] = useState(false);
     const [offlinePreviewMode, setOfflinePreviewMode] = useState(false);
@@ -279,7 +283,11 @@ export function DebugPromptPanel() {
             ? chatState.session.id
             : "";
         const nextSessionId = preferred || sessionOptions[0]?.session.id || "";
-        if (nextSessionId !== selectedChatSessionId) setSelectedChatSessionId(nextSessionId);
+        if (nextSessionId !== selectedChatSessionId) {
+            setSelectedChatSessionId(nextSessionId);
+            // 记住本次定位到的会话（角色），重启后直接回到这里
+            if (nextSessionId) kvSet(DEBUG_CHAT_SESSION_KEY, nextSessionId);
+        }
     }, [sessionOptions, selectedChatSessionId, chatState?.session?.id]);
 
     // 逐个角色模式：选中会话变化时，默认预览第一个在场角色
@@ -1182,7 +1190,11 @@ export function DebugPromptPanel() {
                     <>
                         <select
                             value={activeChatSession?.id || ""}
-                            onChange={e => setSelectedChatSessionId(e.target.value)}
+                            onChange={e => {
+                                const nextSessionId = e.target.value;
+                                setSelectedChatSessionId(nextSessionId);
+                                if (nextSessionId) kvSet(DEBUG_CHAT_SESSION_KEY, nextSessionId);
+                            }}
                             className="pv-select"
                         >
                             <option value="">{mode === "group" ? "选择群聊..." : "选择聊天..."}</option>
