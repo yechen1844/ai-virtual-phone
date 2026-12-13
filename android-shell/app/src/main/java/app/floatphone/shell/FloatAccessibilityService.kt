@@ -155,6 +155,12 @@ class FloatAccessibilityService : AccessibilityService() {
 
     /** 供原生心跳主动校准当前前台外部应用（兜底漏掉的无障碍切窗事件） */
     fun syncActivePackageNow() {
+        // Float 自己在前台时没有"外部窗口"可校准，而且上一个 App 的旧屏幕文字必须立刻清掉，
+        // 否则会把小说页面的残留内容当成"此刻正在看的内容"继续喂给角色。
+        if (MainActivity.isActivityForeground) {
+            screenText = ""
+            return
+        }
         runCatching {
             val root = findTopExternalWindowRoot() ?: return
             val pkg = root.packageName?.toString()?.trim().orEmpty()
@@ -216,6 +222,11 @@ class FloatAccessibilityService : AccessibilityService() {
 
     fun refreshScreenTextNow() {
         lastTextUpdateAt = System.currentTimeMillis()
+        // 人在 Float 里时不能再去抓屏：抓到的只会是上一个 App 的旧窗口，等于把小说内容当现状。
+        if (MainActivity.isActivityForeground) {
+            screenText = ""
+            return
+        }
         if (FloatCompanionStore.isPausedReading(this) || FloatCompanionStore.isPrivacyPackage(this, currentPackage)) {
             screenText = ""
             return

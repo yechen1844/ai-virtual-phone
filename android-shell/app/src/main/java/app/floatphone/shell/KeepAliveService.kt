@@ -689,7 +689,8 @@ class KeepAliveService : Service() {
         val curPkg = FloatAccessibilityService.currentPackage
         val curLabel = FloatAccessibilityService.currentAppLabel.ifBlank { curPkg }
 
-        if (curPkg.isNotBlank() && curPkg != packageName) {
+        // 人在 Float 前台时，currentPackage 仍是切出去前的旧 App，拿它查约定锁定会在 Float 里误弹"该休息了"。
+        if (!isAppForeground && curPkg.isNotBlank() && curPkg != packageName) {
             FloatCompanionStore.getActiveLockFor(this, curPkg)?.let { lock ->
                 petOverlay?.showAppGateOverlay(
                     curPkg,
@@ -1224,14 +1225,34 @@ class KeepAliveService : Service() {
         }
     }
 
+    /** 提示词里的"当前应用"行：人就在 Float 里或手机已息屏时，绝不再报上一个 App */
+    private fun buildCurrentAppPromptLine(): String {
+        if (MainActivity.isActivityForeground) {
+            return "- 当前正在使用应用：Float（正在和你聊天，不是在用别的 App）"
+        }
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (pm?.isInteractive == false) return "- 手机当前已息屏，人可能已经睡了或在忙别的"
+        val label = FloatAccessibilityService.currentAppLabel.ifBlank {
+            FloatAccessibilityService.currentPackage.ifBlank { "桌面" }
+        }
+        return "- 当前正在使用应用：$label"
+    }
+
     private fun buildLivePhoneHint(commitStepBaseline: Boolean = false): String {
         val pausedReading = FloatCompanionStore.isPausedReading(this)
+        val floatForeground = MainActivity.isActivityForeground
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val screenOn = pm?.isInteractive != false
         val curPkg = FloatAccessibilityService.currentPackage
-        val curApp = FloatAccessibilityService.currentAppLabel.ifBlank { "" }
-        val isPrivacy = FloatCompanionStore.isPrivacyPackage(this, curPkg)
-        if (pausedReading || isPrivacy || curApp.isBlank()) return ""
-        FloatAccessibilityService.instance?.refreshScreenTextNow()
-        val txt = FloatAccessibilityService.screenText.take(300)
+        val appLine = buildCurrentAppPromptLine()
+        val isPrivacy = !floatForeground && FloatCompanionStore.isPrivacyPackage(this, curPkg)
+        if (pausedReading || isPrivacy) return ""
+        // 无障碍完全没数据（未授权/刚启动）且不在 Float、也没息屏时，不硬编"桌面"
+        if (!floatForeground && screenOn && FloatAccessibilityService.currentAppLabel.isBlank()) return ""
+        if (!floatForeground && screenOn) {
+            FloatAccessibilityService.instance?.refreshScreenTextNow()
+        }
+        val txt = if (floatForeground || !screenOn) "" else FloatAccessibilityService.screenText.take(300)
         val stepsLine = if (PhoneStatsAlarmHelper.hasStepPermission(this)) {
             val steps = FloatCompanionStore.getTodayRecordedSteps(this)
             if (steps > 0) {
@@ -1242,9 +1263,9 @@ class KeepAliveService : Service() {
             ""
         }
         return if (txt.isNotBlank()) {
-            "<real_phone_context>\n- 当前应用：$curApp$stepsLine\n- 屏幕文字摘要：$txt\n</real_phone_context>"
+            "<real_phone_context>\n$appLine$stepsLine\n- 屏幕文字摘要：$txt\n</real_phone_context>"
         } else {
-            "<real_phone_context>\n- 当前应用：$curApp$stepsLine\n</real_phone_context>"
+            "<real_phone_context>\n$appLine$stepsLine\n</real_phone_context>"
         }
     }
 
@@ -2744,16 +2765,22 @@ class KeepAliveService : Service() {
         }
 
         // 附加此刻真实手机状态到末尾（仅当允许陪伴读屏时）
-        val curApp = FloatAccessibilityService.currentAppLabel.ifBlank { "" }
+        val floatForeground = MainActivity.isActivityForeground
+        val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val screenOn = powerManager?.isInteractive != false
+        val appLine = buildCurrentAppPromptLine()
         val pausedReading = FloatCompanionStore.isPausedReading(this)
-        val isPrivacy = FloatCompanionStore.isPrivacyPackage(this, FloatAccessibilityService.currentPackage)
-        if (!pausedReading && !isPrivacy && curApp.isNotBlank()) {
-            FloatAccessibilityService.instance?.refreshScreenTextNow()
-            val txt = FloatAccessibilityService.screenText.take(300)
+        val isPrivacy = !floatForeground && FloatCompanionStore.isPrivacyPackage(this, FloatAccessibilityService.currentPackage)
+        val hasRealContext = floatForeground || !screenOn || FloatAccessibilityService.currentAppLabel.isNotBlank()
+        if (!pausedReading && !isPrivacy && hasRealContext) {
+            if (!floatForeground && screenOn) {
+                FloatAccessibilityService.instance?.refreshScreenTextNow()
+            }
+            val txt = if (floatForeground || !screenOn) "" else FloatAccessibilityService.screenText.take(300)
             val realHint = if (txt.isNotBlank()) {
-                "<real_phone_context>\n- 当前应用：$curApp\n- 屏幕文字摘要：$txt\n</real_phone_context>"
+                "<real_phone_context>\n$appLine\n- 屏幕文字摘要：$txt\n</real_phone_context>"
             } else {
-                "<real_phone_context>\n- 当前应用：$curApp\n</real_phone_context>"
+                "<real_phone_context>\n$appLine\n</real_phone_context>"
             }
             messagesArr.put(JSONObject().apply {
                 put("role", "system")

@@ -366,7 +366,11 @@ export function FloatCompanionApp({
                       {phoneState?.pausedReading
                         ? "走神中已开启 · 暂停感知"
                         : inShell
-                        ? `当前应用：${phoneState?.currentAppName || "桌面"}`
+                        ? phoneState?.floatForeground
+                          ? "正在 Float 里和你聊天"
+                          : phoneState && phoneState.screenOn === false
+                            ? "手机已息屏 · 可能在休息"
+                            : `当前应用：${phoneState?.currentAppName || "桌面"}`
                         : "安装新版 Float 安卓壳 APK 后启用身旁陪伴"}
                     </p>
                   </div>
@@ -381,7 +385,9 @@ export function FloatCompanionApp({
                     <span>停留</span>
                   </div>
                   <div className="mt-0.5 text-sm font-semibold text-[var(--c-text,#111827)]">
-                    {Math.floor((phoneState?.staySeconds || 0) / 60)} 分钟
+                    {phoneState?.floatForeground || phoneState?.screenOn === false
+                      ? "—"
+                      : `${Math.floor((phoneState?.staySeconds || 0) / 60)} 分钟`}
                   </div>
                 </div>
                 <div className="rounded-xl bg-black/[0.025] px-2 py-2">

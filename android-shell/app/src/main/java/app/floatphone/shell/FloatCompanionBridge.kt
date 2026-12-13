@@ -136,7 +136,16 @@ class FloatCompanionBridge(
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val isInteractive = pm?.isInteractive ?: true
 
+        // 人就在 Float 里时，无障碍看到的仍是切出去前的那个 App。这里统一改口，
+        // 否则角色会一直以为对方还在刷小说，进而误判对方没睡、反复强行切回与追加主动消息。
+        val floatForeground = MainActivity.isActivityForeground
+        val effectiveAppName = if (floatForeground) "Float（正在和你聊天）" else appName
+        val effectiveStaySeconds = if (floatForeground) 0L else staySeconds
+        val effectivePrivacy = if (floatForeground) false else isPrivacyApp
+
         val screenText = when {
+            floatForeground -> ""
+            !isInteractive -> ""
             pausedReading -> ""
             isPrivacyApp -> ""
             else -> FloatAccessibilityService.screenText
@@ -152,13 +161,14 @@ class FloatCompanionBridge(
             put("manualClassMute", FloatCompanionStore.isManualClassMute(context))
             put("inQuietPeriod", inQuiet)
             put("currentPackage", pkg)
-            put("currentAppName", appName)
-            put("staySeconds", staySeconds)
-            put("isPrivacyApp", isPrivacyApp)
+            put("currentAppName", effectiveAppName)
+            put("staySeconds", effectiveStaySeconds)
+            put("isPrivacyApp", effectivePrivacy)
             put("screenText", screenText)
             put("battery", batteryPct)
             put("charging", isCharging)
             put("screenOn", isInteractive)
+            put("floatForeground", floatForeground)
             put("keepAliveRunning", KeepAliveService.instance != null)
             put("mediaSessionActive", KeepAliveService.isMediaSessionActive)
             put("usageStatsGranted", usageGranted)

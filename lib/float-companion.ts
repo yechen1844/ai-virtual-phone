@@ -57,6 +57,8 @@ export interface RealPhoneState {
   battery: number;
   charging: boolean;
   screenOn: boolean;
+  /** 人此刻就在 Float 里（无障碍看不到自己，靠 Activity 前台标记补齐） */
+  floatForeground?: boolean;
   keepAliveRunning: boolean;
   mediaSessionActive: boolean;
   usageStatsGranted?: boolean;
@@ -597,9 +599,14 @@ export function buildRealPhoneContextForPrompt(
     return `<real_phone_context>\n${who}当前设为「走神中」，暂时没有把屏幕内容分享给你，请温柔尊重，不要过问屏幕内容。\n</real_phone_context>`;
   }
   const stayMin = Math.floor((st.staySeconds || 0) / 60);
+  const appLine = st.floatForeground
+    ? `- 当前正在使用应用：Float（正在和你聊天，不是在用别的 App）`
+    : st.screenOn === false
+      ? `- 手机当前已息屏，人可能已经睡了或在忙别的`
+      : `- 当前正在使用应用：${st.currentAppName || "桌面"}${stayMin > 0 ? `（已连续停留 ${stayMin} 分钟）` : ""}`;
   const lines: string[] = [
     "<real_phone_context>",
-    `- 当前正在使用应用：${st.currentAppName || "桌面"}${stayMin > 0 ? `（已连续停留 ${stayMin} 分钟）` : ""}`,
+    appLine,
   ];
   if (st.battery >= 0) {
     lines.push(`- 手机电量：${st.battery}%${st.charging ? "（充电中）" : ""}`);
@@ -620,7 +627,7 @@ export function buildRealPhoneContextForPrompt(
   }
   if (st.isPrivacyApp) {
     lines.push("- 屏幕内容：当前为隐私敏感应用，已自动屏蔽读屏。");
-  } else if (st.screenText && st.screenText.trim().length > 0) {
+  } else if (st.screenText && st.screenText.trim().length > 0 && st.screenOn !== false) {
     const snippet = st.screenText.trim().slice(0, 600);
     lines.push(`- 屏幕文字摘要：${snippet}`);
   }
