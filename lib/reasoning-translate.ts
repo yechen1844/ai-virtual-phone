@@ -42,9 +42,9 @@ export async function translateReasoningText(
         return { error: "请先在设置 → 绑定配置 → 辅助 API 中设置思维链翻译 API（或设置全局默认 API）" };
     }
 
-    // 默认 90 秒超时，避免请求挂死导致调用方一直处于「翻译中」状态
+    // 默认 700 秒超时（兼容出字很慢的模型）
     const controller = options?.signal ? null : new AbortController();
-    const timer = controller ? setTimeout(() => controller.abort(), 90_000) : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 700_000) : null;
     try {
         const result = await simpleLLMCall(apiConfig, [
             { role: "user", content: buildTranslateUserMessage(trimmed) },

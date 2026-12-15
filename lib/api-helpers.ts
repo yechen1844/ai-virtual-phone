@@ -8,8 +8,8 @@ import { loadApiConfigs } from "./settings-storage";
 import { explainLocalGatewayFetchFailure } from "./llm-http";
 
 const SIMPLE_ANTHROPIC_AUTO_MAX_TOKENS = 8192;
-/** simpleLLMCall 默认请求超时：LLM 挂起时终止并报错，避免生成任务无限等待。 */
-const SIMPLE_LLM_TIMEOUT_MS = 120_000;
+/** simpleLLMCall 默认请求超时：700 秒（兼容出字很慢的模型），避免生成任务无限等待。 */
+const SIMPLE_LLM_TIMEOUT_MS = 700_000;
 
 export type SimpleLLMContentPart =
     | { type: "text"; text: string }
@@ -193,7 +193,7 @@ export async function simpleLLMCall(
         return { content: null, error: "API 地址或密钥无效" };
     }
 
-    // 默认 120s 超时：LLM 挂起时终止并报错，避免生成任务无限等待（调用方可用 signal 覆盖）
+    // 默认 700s 超时：兼容出字很慢的模型（调用方可用 signal 覆盖）
     const effectiveSignal = options?.signal;
     const timeoutController = effectiveSignal ? null : new AbortController();
     const timeoutTimer = timeoutController

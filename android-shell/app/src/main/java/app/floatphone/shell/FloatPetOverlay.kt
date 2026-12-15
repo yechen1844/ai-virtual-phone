@@ -312,7 +312,7 @@ class FloatPetOverlay(
                 return@runOnUi
             }
 
-            mainHandler.postDelayed(replySafetyTimeoutRunnable, 180_000L)
+            mainHandler.postDelayed(replySafetyTimeoutRunnable, 720_000L)
             updateAvatarAppearance()
             refreshChatHistoryUi()
 

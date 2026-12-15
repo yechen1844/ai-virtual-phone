@@ -894,7 +894,7 @@ export async function sendLLMStreamRequest(
         followUpCount?: number;
         debugSessionId?: string;
         signal?: AbortSignal;
-        /** 流式超时（毫秒）。缺省 500 秒；传 <=0 表示不限时（长文生成等场景由调用方自行停止）。 */
+        /** 流式超时（毫秒）。缺省 700 秒；传 <=0 表示不限时（长文生成等场景由调用方自行停止）。 */
         streamTimeoutMs?: number;
     },
     callbacks?: ChatCompletionStreamCallbacks,
@@ -914,8 +914,8 @@ export async function sendLLMStreamRequest(
     const request = buildProviderRequest(config, effectivePreset, requestMessages, { stream: true });
     publishDebugPromptSnapshot({ request, config, preset: effectivePreset, meta, options, requestKind: "completion" });
     const llmAbort = new AbortController();
-    // 流式超时保护：默认 500 秒；传 <=0 表示不限时（剧情长文等，交给调用方的停止按钮）。
-    const streamTimeoutMs = options?.streamTimeoutMs ?? 500_000;
+    // 流式超时保护：默认 700 秒（兼容出字很慢的模型）；传 <=0 表示不限时（剧情长文等，交给调用方的停止按钮）。
+    const streamTimeoutMs = options?.streamTimeoutMs ?? 700_000;
     let timedOut = false;
     const cancelLlmTimeout = streamTimeoutMs > 0
         ? bgSetTimeout(() => {
@@ -1000,7 +1000,7 @@ type PreferStreamOptions = {
     followUpCount?: number;
     debugSessionId?: string;
     signal?: AbortSignal;
-    /** 流式阶段的超时（毫秒），缺省 500 秒 */
+    /** 流式阶段的超时（毫秒），缺省 700 秒 */
     streamTimeoutMs?: number;
 };
 
@@ -1109,7 +1109,7 @@ export async function sendLLMRequest(
     const cancelLlmTimeout = bgSetTimeout(() => {
         timedOut = true;
         llmAbort.abort();
-    }, 500_000);
+    }, 700_000);
     const detachExternalAbort = attachExternalAbort(llmAbort, options?.signal);
 
     try {
@@ -1287,7 +1287,7 @@ export async function sendLLMToolStreamRequest(
     const cancelLlmTimeout = bgSetTimeout(() => {
         timedOut = true;
         llmAbort.abort();
-    }, 500_000);
+    }, 700_000);
     const detachExternalAbort = attachExternalAbort(llmAbort, options?.signal);
     let rawResponse = "";
     let content = "";
@@ -1448,7 +1448,7 @@ export async function sendLLMToolRequest(
     const cancelLlmTimeout = bgSetTimeout(() => {
         timedOut = true;
         llmAbort.abort();
-    }, 500_000);
+    }, 700_000);
     const detachExternalAbort = attachExternalAbort(llmAbort, options?.signal);
 
     try {

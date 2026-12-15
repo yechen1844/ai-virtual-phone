@@ -390,7 +390,7 @@ export async function generateWorldSkeleton(
   // 冒险 app 若绑定了 API，优先使用该绑定。
   const worldConfig = resolveAdventureApiConfig() ?? apiConfig;
   // 世界骨架输出很长：非流式要等模型整段写完才收到一个字节，移动端约 60 秒就判超时。
-  // 这里优先走流式（边收边等），并把流式超时放宽到 10 分钟；不支持流式时自动退回非流式。
+  // 这里优先走流式（边收边等），并把流式超时放宽到 700 秒；不支持流式时自动退回非流式。
   let rawOutput: string;
   try {
     rawOutput = await sendLLMRequestPreferStream(worldConfig, null, [
@@ -399,7 +399,7 @@ export async function generateWorldSkeleton(
     ], [], { characterName: "世界生成" }, {
       skipOutputRegex: true,
       skipTimestampStrip: true,
-      streamTimeoutMs: 600_000,
+      streamTimeoutMs: 700_000,
     });
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);

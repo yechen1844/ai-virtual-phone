@@ -86,11 +86,11 @@ function parseSseEvents(buffer: string): { events: string[]; rest: string } {
 function qaStreamIdleMs(): number {
     try {
         const raw = Number(localStorage.getItem("ai_phone_qa_stream_idle_ms"));
-        if (Number.isFinite(raw) && raw >= 1_000 && raw <= 600_000) return Math.floor(raw);
+        if (Number.isFinite(raw) && raw >= 1_000 && raw <= 700_000) return Math.floor(raw);
     } catch {
         // ignore
     }
-    return 90_000;
+    return 700_000;
 }
 
 async function streamQaProviderRequest(
@@ -99,7 +99,7 @@ async function streamQaProviderRequest(
     callbacks?: QaStreamCallbacks,
 ): Promise<{ content: string; reasoning: string }> {
     const llmAbort = new AbortController();
-    const llmTimeout = setTimeout(() => llmAbort.abort(), 500_000);
+    const llmTimeout = setTimeout(() => llmAbort.abort(), 700_000);
     const abortHandler = () => llmAbort.abort();
     if (options?.signal) {
         if (options.signal.aborted) llmAbort.abort();

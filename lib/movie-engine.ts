@@ -131,7 +131,7 @@ async function callMovieLLM(
     userName?: string,
 ): Promise<string> {
     // 看门狗：请求挂起时不能永久卡死 generatingSceneRef / chatting 状态
-    const MOVIE_LLM_TIMEOUT_MS = 180_000;
+    const MOVIE_LLM_TIMEOUT_MS = 700_000;
     let timer: ReturnType<typeof setTimeout> | null = null;
     try {
         return await Promise.race([
@@ -144,7 +144,7 @@ async function callMovieLLM(
                 { appId: "movie", appTags },
             ),
             new Promise<never>((_, reject) => {
-                timer = setTimeout(() => reject(new Error("请求超时（3 分钟无响应）")), MOVIE_LLM_TIMEOUT_MS);
+                timer = setTimeout(() => reject(new Error(`请求超时（${Math.round(MOVIE_LLM_TIMEOUT_MS / 1000)} 秒无响应）`)), MOVIE_LLM_TIMEOUT_MS);
             }),
         ]);
     } finally {

@@ -413,7 +413,7 @@ async function streamMascotProviderRequest(
     },
 ): Promise<{ content: string; reasoning: string; rawResponse: string }> {
     const llmAbort = new AbortController();
-    const llmTimeout = setTimeout(() => llmAbort.abort(), 500_000);
+    const llmTimeout = setTimeout(() => llmAbort.abort(), 700_000);
     const abortHandler = () => llmAbort.abort();
     if (options?.signal) {
         if (options.signal.aborted) llmAbort.abort();

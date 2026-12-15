@@ -73,8 +73,8 @@ class KeepAliveService : Service() {
             acquireWakeLockInternal(c, timeoutMs)
         }
 
-        /** 后台任务执行期间用：覆盖一次 LLM 请求的最长耗时 */
-        fun acquireTaskWakeLock(c: Context, timeoutMs: Long = 210_000L) {
+        /** 后台任务执行期间用：覆盖一次 LLM 请求的最长耗时（700 秒超时 + 余量） */
+        fun acquireTaskWakeLock(c: Context, timeoutMs: Long = 720_000L) {
             acquireWakeLockInternal(c, timeoutMs)
         }
 
@@ -134,9 +134,9 @@ class KeepAliveService : Service() {
     private val networkExecutor = Executors.newSingleThreadExecutor()
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(180, TimeUnit.SECONDS)
-        .callTimeout(210, TimeUnit.SECONDS)
+        .writeTimeout(700, TimeUnit.SECONDS)
+        .readTimeout(700, TimeUnit.SECONDS)
+        .callTimeout(700, TimeUnit.SECONDS)
         .build()
     private var isAppForeground = false
     /** 最近一次从网页端同步过来的桌宠历史基准（点开面板/切后台时用它重新合并增量） */

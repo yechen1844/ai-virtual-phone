@@ -45,7 +45,9 @@ object FloatCompanionStore {
     private const val KEY_LAST_PROACTIVE_MAP_JSON = "last_proactive_map_json"
     private const val KEY_MAIN_CHAT_ACTIVITY_MAP_JSON = "main_chat_activity_map_json"
     private const val KEY_MAIN_CHAT_TAIL_TURNS_JSON = "main_chat_tail_turns_json"
-    private const val PROACTIVE_IN_FLIGHT_TTL_MS = 180_000L
+    // 进行中占位的有效期：要盖住一次慢模型的完整请求（700 秒超时 + 余量），
+    // 否则生成时间一长会被误判过期，同一会话又发起第二次主动消息。
+    private const val PROACTIVE_IN_FLIGHT_TTL_MS = 720_000L
 
     data class MainChatActivity(
         val lastAt: Long = 0L,
