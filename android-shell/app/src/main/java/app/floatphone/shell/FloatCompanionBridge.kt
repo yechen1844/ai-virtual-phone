@@ -445,6 +445,26 @@ class FloatCompanionBridge(
         KeepAliveService.instance?.showWakeNotification(title, body)
     }
 
+    /** 本机/局域网地址的原生 HTTP 通道（WebView 会拦 https→http://127.0.0.1） */
+    @JavascriptInterface
+    fun startLlmHttp(
+        requestId: String,
+        method: String,
+        url: String,
+        headersJson: String,
+        body: String,
+        stream: Boolean,
+    ): Boolean = NativeLlmHttpBridge.start(requestId, method, url, headersJson, body, stream)
+
+    @JavascriptInterface
+    fun abortLlmHttp(requestId: String) {
+        NativeLlmHttpBridge.abort(requestId)
+    }
+
+    @JavascriptInterface
+    fun drainLlmHttpEventsJson(requestId: String): String =
+        NativeLlmHttpBridge.drainEventsJson(requestId)
+
     private fun dispatchInspectAppResult(
         callbackId: String,
         ok: Boolean,

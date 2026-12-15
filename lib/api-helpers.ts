@@ -5,7 +5,7 @@
 import type { ApiConfig } from "./settings-types";
 import { pushApiLog } from "./api-log-store";
 import { loadApiConfigs } from "./settings-storage";
-import { explainLocalGatewayFetchFailure } from "./llm-http";
+import { explainLocalGatewayFetchFailure, sendLocalHttpViaNative } from "./llm-http";
 
 const SIMPLE_ANTHROPIC_AUTO_MAX_TOKENS = 8192;
 /** simpleLLMCall 默认请求超时：700 秒（兼容出字很慢的模型），避免生成任务无限等待。 */
@@ -265,18 +265,28 @@ export async function simpleLLMCall(
         console.log("[simpleLLMCall] Request:", { url: fetchUrl.slice(0, 80), bodySize, bodyTokenEstimate, model: config.defaultModel });
 
         // OpenCode 网关未开放浏览器 CORS，统一经本站 /api/llm-proxy 服务端转发
-        const res = isOpenCodeGateway(config)
+        const isOpenCode = isOpenCodeGateway(config);
+        // 本机/局域网地址：壳内走原生通道，绕开 WebView 拦截；公网地址仍走网页 fetch
+        const localNativeRequest = isOpenCode ? null : sendLocalHttpViaNative(fetchUrl, {
+            method: "POST",
+            headers,
+            body,
+            signal,
+        });
+        const res = isOpenCode
             ? await fetch("/api/llm-proxy", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ url: fetchUrl, headers, body }),
                 signal,
             })
-            : await fetch(fetchUrl, { method: "POST", headers, body, signal }).catch((err: unknown) => {
-                // 本机反代被浏览器/WebView 混合内容策略拦截时给出可读错误
-                const explained = explainLocalGatewayFetchFailure(fetchUrl);
-                throw explained ? new Error(explained) : err;
-            });
+            : localNativeRequest
+                ? await localNativeRequest
+                : await fetch(fetchUrl, { method: "POST", headers, body, signal }).catch((err: unknown) => {
+                    // 本机反代被浏览器/WebView 混合内容策略拦截时给出可读错误
+                    const explained = explainLocalGatewayFetchFailure(fetchUrl);
+                    throw explained ? new Error(explained) : err;
+                });
 
         if (!res.ok) {
             const errText = await res.text().catch(() => "");

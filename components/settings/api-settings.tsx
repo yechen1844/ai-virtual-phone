@@ -10,7 +10,7 @@ import { ConfirmDialog } from "@/components/ui/modal";
 import { Toggle, Input } from "@/components/ui/form";
 import { Alert } from "@/components/ui/feedback";
 import { determineBaseUrl, isOpenCodeGateway, openCodeUsesAnthropicProtocol, simpleLLMCall } from "@/lib/api-helpers";
-import { explainLocalGatewayFetchFailure } from "@/lib/llm-http";
+import { explainLocalGatewayFetchFailure, sendLocalHttpViaNative } from "@/lib/llm-http";
 
 const DEFAULT_CONFIGS: ApiConfig[] = [
     {
@@ -137,17 +137,21 @@ export function ApiSettings() {
 
             // OpenCode 网关未开放浏览器 CORS，走本站 /api/llm-proxy 服务端转发
             const proxied = isOpenCodeGateway(config);
+            // 本机/局域网地址：壳内走原生通道，绕开 WebView 拦截
+            const localNativeRequest = proxied ? null : sendLocalHttpViaNative(url, { method: "GET", headers });
             const response = proxied
                 ? await fetch("/api/llm-proxy", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({ url, method: "GET", headers }),
                 })
-                : await fetch(url, { method: "GET", headers }).catch((err: unknown) => {
-                    // 本机反代被浏览器/WebView 混合内容策略拦截时给出可读错误
-                    const explained = explainLocalGatewayFetchFailure(url);
-                    throw explained ? new Error(explained) : err;
-                });
+                : localNativeRequest
+                    ? await localNativeRequest
+                    : await fetch(url, { method: "GET", headers }).catch((err: unknown) => {
+                        // 本机反代被浏览器/WebView 混合内容策略拦截时给出可读错误
+                        const explained = explainLocalGatewayFetchFailure(url);
+                        throw explained ? new Error(explained) : err;
+                    });
 
             if (!response.ok) {
                 const errorData = await response.json().catch(() => ({}));
