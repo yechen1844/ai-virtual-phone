@@ -72,6 +72,8 @@ import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
 import { recordCharacterActivity } from "./complex-memory/guard";
 import { isComplexMemoryEnabled } from "./complex-memory/config";
 import { buildMemoryContextBundle } from "./complex-memory/recall";
+import { isMemoryPalaceEnabled } from "./memory-palace/config";
+import { buildPalaceContextBundle } from "./memory-palace/recall";
 import { prepareShortTermContext, prepareGroupShortTermContext, applyTranslationFeedMode } from "./short-term-assembler";
 import { parseActionTags, dispatchActions } from "./action-parser";
 import { getCustomStickerExample, loadCustomStickers } from "./custom-sticker-storage";
@@ -361,7 +363,34 @@ async function buildGroupChatPromptMessages(
         });
         let coreMemories = "", longTermMemories = "";
         try {
-            if (isComplexMemoryEnabled(charId)) {
+            if (isMemoryPalaceEnabled(charId)) {
+                const userTail: string[] = [];
+                let hIdx = history.length - 1;
+                while (hIdx >= 0 && history[hIdx].role === "user") {
+                    const text = (history[hIdx].content || "").trim();
+                    if (text) userTail.unshift(text);
+                    hIdx--;
+                }
+                const precedingOther = hIdx >= 0 ? (history[hIdx].content || "").trim().slice(-200) : "";
+                const turnQuery = precedingOther ? `${precedingOther}\n用户: ${userTail.join(" ")}` : userTail.join(" ");
+
+                const pBundle = await buildPalaceContextBundle(charId, wbActivationContext, {
+                    userQuery: turnQuery || undefined,
+                    maxRecallEntries: options?.maxRecallEntries,
+                }).catch(() => null);
+                if (pBundle) {
+                    coreMemories = pBundle.coreMemory;
+                    longTermMemories = [
+                        pBundle.activeStatesText ? `【近期现状】\n${pBundle.activeStatesText}` : "",
+                        pBundle.emotionText,
+                        pBundle.recentNodesText,
+                        pBundle.yesterdayDailyText,
+                        pBundle.recalledText,
+                    ]
+                        .filter(Boolean)
+                        .join("\n\n");
+                }
+            } else if (isComplexMemoryEnabled(charId)) {
                 // 提取群聊最近一轮对话（前序发言 + 本轮用户发言）
                 const userTail: string[] = [];
                 let hIdx = history.length - 1;

@@ -62,6 +62,13 @@ import { recordCharacterActivity } from "./complex-memory/guard";
 import { isComplexMemoryEnabled, loadComplexMemoryConfig, getRingBuffer, updateRingBuffer } from "./complex-memory/config";
 import { buildMemoryContextBundle } from "./complex-memory/recall";
 import type { MemoryContextBundle } from "./complex-memory/types";
+import {
+    isMemoryPalaceEnabled,
+    loadPalaceConfig,
+    getPalaceRingBuffer,
+    updatePalaceRingBuffer,
+} from "./memory-palace/config";
+import { buildPalaceContextBundle } from "./memory-palace/recall";
 import { prepareShortTermContext, applyTranslationFeedMode } from "./short-term-assembler";
 import { parseActionTags, dispatchActions } from "./action-parser";
 import { findEnabledToolForSchema, getEnabledTools, type EnabledTool } from "./tool-storage";
@@ -1670,8 +1677,9 @@ function countChatActivity(characterId: string, characterName: string, history: 
     try {
         if (!characterId) return;
         let activityCount: number;
-        if (isComplexMemoryEnabled(characterId)) {
-            const ring = getRingBuffer(characterId);
+        if (isMemoryPalaceEnabled(characterId) || isComplexMemoryEnabled(characterId)) {
+            const usePalace = isMemoryPalaceEnabled(characterId);
+            const ring = usePalace ? getPalaceRingBuffer(characterId) : getRingBuffer(characterId);
             const lastId = ring.lastCountedChatMessageId ?? null;
 
             // 默认：从已统计 id 之后开始数；若 lastId 为空（首次），从 0 开始
@@ -1680,7 +1688,6 @@ function countChatActivity(characterId: string, characterName: string, history: 
                 for (let i = history.length - 1; i >= 0; i--) {
                     if (history[i].id === lastId) { startIdx = i + 1; break; }
                 }
-                // 找不到 lastId → 说明发生删除/重roll：回退到「最后一个 assistant 之后」，只数真正新增的 user
                 if (startIdx === -1) {
                     let lastAssistantIdx = -1;
                     for (let i = history.length - 1; i >= 0; i--) {
@@ -1697,21 +1704,26 @@ function countChatActivity(characterId: string, characterName: string, history: 
             const replyMsgs = countReplyMessages(parts);
             activityCount = Math.max(1, userMsgs + replyMsgs);
             const newLastId = history.length > 0 ? history[history.length - 1].id : lastId;
-            console.log(`[ComplexMemory:DIAG] 主聊天按id计数 lastId=${lastId ?? "null"} startIdx=${startIdx} 新增user=${userMsgs} 回复${replyMsgs}段 = ${activityCount} 分 新lastId=${newLastId ?? "null"}`);
             if (newLastId) {
-                updateRingBuffer(characterId, { lastCountedChatMessageId: newLastId });
-            }
-            // 持久化诊断（无控制台也可见）：记录主聊天每轮计数
-            try {
-                if (typeof window !== "undefined") {
-                    const K = "ai_phone_cm_chat_count_log_v1";
-                    let ll: unknown[] = [];
-                    try { ll = JSON.parse(localStorage.getItem(K) ?? "[]") as unknown[]; } catch { ll = []; }
-                    ll.push({ at: new Date().toISOString(), user: userMsgs, reply: replyMsgs, count: activityCount, lastId: newLastId ?? null });
-                    if (ll.length > 20) ll = ll.slice(-20);
-                    localStorage.setItem(K, JSON.stringify(ll));
+                if (usePalace) {
+                    updatePalaceRingBuffer(characterId, { lastCountedChatMessageId: newLastId });
+                } else {
+                    updateRingBuffer(characterId, { lastCountedChatMessageId: newLastId });
                 }
-            } catch { /* 诊断不阻断 */ }
+            }
+            if (!usePalace) {
+                console.log(`[ComplexMemory:DIAG] 主聊天按id计数 lastId=${lastId ?? "null"} startIdx=${startIdx} 新增user=${userMsgs} 回复${replyMsgs}段 = ${activityCount} 分 新lastId=${newLastId ?? "null"}`);
+                try {
+                    if (typeof window !== "undefined") {
+                        const K = "ai_phone_cm_chat_count_log_v1";
+                        let ll: unknown[] = [];
+                        try { ll = JSON.parse(localStorage.getItem(K) ?? "[]") as unknown[]; } catch { ll = []; }
+                        ll.push({ at: new Date().toISOString(), user: userMsgs, reply: replyMsgs, count: activityCount, lastId: newLastId ?? null });
+                        if (ll.length > 20) ll = ll.slice(-20);
+                        localStorage.setItem(K, JSON.stringify(ll));
+                    }
+                } catch { /* 诊断不阻断 */ }
+            }
         } else {
             const replyMsgs = countReplyMessages(parts);
             activityCount = Math.max(2, replyMsgs);
@@ -2138,7 +2150,11 @@ export async function buildChatPromptMessages(
         excludeOfflineSessionId: options?.excludeOfflineSessionId,
         excludeGroupSessionId: options?.excludeGroupSessionId,
         promptTimestampOptions,
-        maxShortTermEntries: isComplexMemoryEnabled(character.id) ? loadComplexMemoryConfig().fixedShortTermEntries : undefined,
+        maxShortTermEntries: isMemoryPalaceEnabled(character.id)
+            ? loadPalaceConfig().fixedShortTermEntries
+            : isComplexMemoryEnabled(character.id)
+                ? loadComplexMemoryConfig().fixedShortTermEntries
+                : undefined,
     });
     // 输入端双语文案裁剪：按会话 translationFeedMode，喂给模型的历史消息只保留原文/或只剩译文，
     // 避免模型吃到多余的 原文|译文 双语内容（输出侧仍保持双语，此处只影响输入）。
@@ -2170,7 +2186,47 @@ export async function buildChatPromptMessages(
 
     let longTermMemories = "";
     let coreMemories = "";
-    if (isComplexMemoryEnabled(character.id)) {
+    if (isMemoryPalaceEnabled(character.id)) {
+        const isChatSession = resolvedAppId === "chat";
+        const userTailMsgs: string[] = [];
+        let curIdx = historyForPrompt.length - 1;
+        while (curIdx >= 0 && historyForPrompt[curIdx].role === "user") {
+            const text = (historyForPrompt[curIdx].content || "").trim();
+            if (text) userTailMsgs.unshift(text);
+            curIdx--;
+        }
+        let precedingAssistantMsg = "";
+        while (curIdx >= 0 && historyForPrompt[curIdx].role === "assistant") {
+            const text = (historyForPrompt[curIdx].content || "").trim();
+            if (text) {
+                precedingAssistantMsg = text;
+                break;
+            }
+            curIdx--;
+        }
+        const userTurnContent = userTailMsgs.join("\n");
+        const turnQuery = precedingAssistantMsg
+            ? `${character.name}: ${precedingAssistantMsg.slice(-250)}\n${userIdentity?.name?.trim() || "对方"}: ${userTurnContent}`
+            : userTurnContent;
+
+        const pBundle = await buildPalaceContextBundle(character.id, wbActivationContext, {
+            userQuery: turnQuery,
+            skipVectorRecall: options?.skipMemoryVectorRecall === true,
+            skipBoost: options?.skipMemoryBoost === true,
+            maxRecallEntries: isChatSession ? undefined : 6,
+        }).catch(() => null);
+
+        if (pBundle) {
+            coreMemories = pBundle.coreMemory;
+            const sections: string[] = [];
+            if (pBundle.activeStatesText) sections.push(`【近期生活状况与现实约束（务必遵守）】\n${pBundle.activeStatesText}`);
+            if (pBundle.emotionText) sections.push(pBundle.emotionText);
+            const recentPart = [pBundle.recentNodesText, pBundle.yesterdayDailyText].filter(Boolean).join("\n");
+            if (recentPart) sections.push(`【最近发生的事】\n${recentPart}`);
+            if (pBundle.recalledText) sections.push(`【记忆宫殿 · 关联回想】\n${pBundle.recalledText}`);
+            longTermMemories = sections.join("\n\n");
+        }
+    } else if (isComplexMemoryEnabled(character.id)) {
         const isChatSession = resolvedAppId === "chat";
         // 提取当前一整轮对话语境（Assistant 上句发起的话题 + User 本轮发送的所有连续气泡）
         const userTailMsgs: string[] = [];

@@ -1,0 +1,430 @@
+// lib/memory-palace/recall.ts
+// 记忆宫殿 · 零阻塞检索管线（<10ms 本地 + 单批 Sub-Spike 向量检索，回复前不调大模型）。
+// 流程：
+//   1. 常驻直注（免搜）：4 块门牌 + 有效时效状态板 + 连续心境余温/阁楼/窗台 + 最近 N 条节点
+//   2. Sub-Spike 拆句多路向量 + 双向量取 max + 专有名词硬匹配
+//   3. 整盒展开 + 1 跳关联扩散
+//   4. 冲突状态压制标注（把“现状变更”直接挂到对应旧回忆上）
+
+import { cosineSimilarity, generateEmbedding, keywordOverlapRatio, resolveEmbeddingModel } from "../memory-embedding";
+import { resolveAuxiliaryApiConfig } from "../settings-storage";
+import { estimateTokens } from "../token-counter";
+import { loadPalaceConfig } from "./config";
+import {
+  loadPalaceBoxes,
+  loadPalaceDailies,
+  loadPalaceEmotion,
+  loadPalaceNodes,
+  loadPalacePlates,
+  loadPalaceStates,
+  loadPalaceTensions,
+  savePalaceNodes,
+} from "./db";
+import { DEFAULT_PALACE_PROMPTS } from "./prompts";
+import { pushPalaceRecallReceipt } from "./receipts";
+import { findAffectingActiveStates, formatActiveStatesText } from "./state-ledger";
+import type {
+  PalaceContextBundle,
+  PalaceEmotionState,
+  PalaceEventBox,
+  PalaceNode,
+  PalacePlate,
+  PalacePlateRoom,
+  PalaceRecallItem,
+  PalaceTensionItem,
+} from "./types";
+import { dateString, formatLocalDateTime, normalizeEntityKey } from "./utils";
+
+const PLATE_TITLES: Record<PalacePlateRoom, string> = {
+  user: "关于 TA 的稳定认知",
+  self: "关于我自己的认知",
+  bond: "我们之间的相处与默契",
+  shared_jokes: "共同梗与小约定",
+};
+
+const SPLIT_RE = /[\n\r，。！？、；;!?…]+/u;
+const URL_RE = /https?:\/\/\S+|data:[^\s]+/gi;
+
+/** 把当前对话拆成专注的 Sub-Spike 子弹，避免长句互相稀释。 */
+function buildSubSpikes(
+  userQuery: string,
+  currentContext: string,
+): { spikes: string[]; contextFallback: string } {
+  const raw = (userQuery || currentContext || "").replace(URL_RE, " ").trim();
+  if (!raw) return { spikes: [], contextFallback: "" };
+
+  const lines = raw.split(/\n+/).map((l) => l.trim()).filter(Boolean);
+  // 取最后 4 行里最聚焦的句子拆成子句
+  const recentLines = lines.slice(-4);
+  const seen = new Set<string>();
+  const spikes: string[] = [];
+
+  for (const line of recentLines) {
+    // 去掉说话人前缀再拆
+    const cleanLine = line.replace(/^[^:：\n]{1,16}[:：]\s*/, "").trim();
+    if (cleanLine.length >= 2 && !seen.has(cleanLine)) {
+      seen.add(cleanLine);
+      spikes.push(cleanLine.slice(0, 300));
+    }
+    const parts = cleanLine.split(SPLIT_RE).map((p) => p.trim()).filter((p) => p.length >= 2);
+    for (const part of parts) {
+      if (!seen.has(part) && spikes.length < 8) {
+        seen.add(part);
+        spikes.push(part.slice(0, 180));
+      }
+    }
+    if (spikes.length >= 8) break;
+  }
+
+  const contextFallback = lines.slice(-6, -1).join(" ").slice(0, 400);
+  return { spikes, contextFallback };
+}
+
+function formatPlatesText(plates: PalacePlate[]): string {
+  const sections: string[] = [];
+  for (const room of ["user", "self", "bond", "shared_jokes"] as PalacePlateRoom[]) {
+    const p = plates.find((x) => x.room === room);
+    if (!p || p.entries.length === 0) continue;
+    sections.push(`【${PLATE_TITLES[room]}】\n${p.entries.map((e) => `- ${e.text}`).join("\n")}`);
+  }
+  return sections.join("\n\n");
+}
+
+function formatEmotionAndTensions(
+  emotion: PalaceEmotionState | null,
+  tensions: PalaceTensionItem[],
+  nowMs: number,
+): string {
+  const parts: string[] = [];
+  if (emotion) {
+    // 心境惯性随时间（半衰期 36h）缓慢回到平稳基线，不突然归零
+    const hours = Math.max(0, (nowMs - new Date(emotion.updatedAt).getTime()) / 3_600_000);
+    const decay = Math.pow(0.5, hours / 36);
+    const v = emotion.valence * decay;
+    const a = emotion.arousal * decay;
+    if (emotion.moodNote || Math.abs(v) > 0.08) {
+      parts.push(
+        `【延续至今的心境余温】${emotion.moodNote || "平稳温和"}（情绪余温效价 ${v >= 0 ? "+" : ""}${v.toFixed(2)}，唤醒 ${a.toFixed(2)}，留存 ${Math.round(decay * 100)}%）`,
+      );
+    }
+  }
+  const activeAttic = tensions.filter((t) => t.kind === "attic" && t.status === "active").slice(0, 5);
+  if (activeAttic.length > 0) {
+    parts.push(`【阁楼 · 心里还在牵挂的事】\n${activeAttic.map((t) => `- ${t.content}`).join("\n")}`);
+  }
+  const activeWin = tensions.filter((t) => t.kind === "windowsill" && t.status === "active").slice(0, 5);
+  if (activeWin.length > 0) {
+    parts.push(`【窗台 · 小约定与期盼】\n${activeWin.map((t) => `- ${t.content}`).join("\n")}`);
+  }
+  return parts.join("\n\n");
+}
+
+/** 计算一条候选记忆在所有 Sub-Spike 里的最高语义分 + 实体硬匹配加分。 */
+function scoreTextAgainstSpikes(
+  spikes: string[],
+  spikeEmbeddings: Array<number[] | null>,
+  contextEmbedding: number[] | null,
+  itemText: string,
+  itemEntities: string[],
+  embA?: number[],
+  embB?: number[],
+): { score: number; matchedBy: string } {
+  let maxVec = 0;
+  let matchedBy = "关键词";
+
+  for (let i = 0; i < spikeEmbeddings.length; i++) {
+    const qEmb = spikeEmbeddings[i];
+    if (!qEmb) continue;
+    const simA = embA && embA.length > 0 ? cosineSimilarity(qEmb, embA) : 0;
+    const simB = embB && embB.length > 0 ? cosineSimilarity(qEmb, embB) : 0;
+    const sim = Math.max(simA, simB);
+    if (sim > maxVec) {
+      maxVec = sim;
+      matchedBy = simB > simA ? "干货线索向量" : "正文向量";
+    }
+  }
+
+  if (contextEmbedding) {
+    const simA = embA && embA.length > 0 ? cosineSimilarity(contextEmbedding, embA) : 0;
+    const simB = embB && embB.length > 0 ? cosineSimilarity(contextEmbedding, embB) : 0;
+    const ctxSim = Math.max(simA, simB) * 0.5;
+    if (ctxSim > maxVec) {
+      maxVec = ctxSim;
+      matchedBy = "上轮语境";
+    }
+  }
+
+  // 精确实体硬匹配保底
+  const compactQuery = normalizeEntityKey(spikes.join(" "));
+  let entityHits = 0;
+  for (const ent of itemEntities) {
+    const ek = normalizeEntityKey(ent);
+    if (ek.length >= 2 && compactQuery.includes(ek)) entityHits += 1;
+  }
+  if (entityHits > 0) matchedBy = "专名硬命中";
+
+  const kw = Math.max(...spikes.map((s) => keywordOverlapRatio(s, itemText)), 0);
+  const entityBonus = entityHits > 0 ? Math.min(0.45, 0.25 + entityHits * 0.1) : 0;
+  const score = Math.max(maxVec, maxVec * 0.75 + kw * 0.25) + entityBonus;
+
+  return { score, matchedBy };
+}
+
+export async function buildPalaceContextBundle(
+  characterId: string,
+  currentContext: string,
+  options?: {
+    userQuery?: string;
+    skipVectorRecall?: boolean;
+    skipBoost?: boolean;
+    maxRecallEntries?: number;
+  },
+): Promise<PalaceContextBundle> {
+  const cfg = loadPalaceConfig();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  const [plates, states, boxes, nodes, dailies, tensions, emotion] = await Promise.all([
+    loadPalacePlates(characterId),
+    loadPalaceStates(characterId),
+    loadPalaceBoxes(characterId),
+    loadPalaceNodes(characterId),
+    loadPalaceDailies(characterId),
+    loadPalaceTensions(characterId),
+    loadPalaceEmotion(characterId),
+  ]);
+
+  const activeStates = states.filter(
+    (s) => s.status === "active" && (!s.validUntil || s.validUntil >= nowIso),
+  );
+
+  // ① 常驻免搜区
+  const coreMemory = formatPlatesText(plates);
+  const activeStatesText = formatActiveStatesText(activeStates, nowIso);
+  const emotionText = formatEmotionAndTensions(emotion, tensions, nowMs);
+
+  const recentNodes = nodes.slice(-Math.max(0, cfg.fixedRecentNodeCount));
+  const recentNodeIds = new Set(recentNodes.map((n) => n.id));
+  const recentNodesText = recentNodes
+    .map((n) => `[${formatLocalDateTime(n.timestamp)}] ${n.content}`)
+    .join("\n");
+
+  const yesterday = dailies.find((d) => d.date === dateString(-1));
+  const yesterdayDailyText = yesterday ? `[昨日日记 ${yesterday.date}] ${yesterday.content}` : "";
+
+  // ② 零大模型快查：Sub-Spike 拆句向量 + 实体硬命中 + 整盒展开 + 1跳扩散
+  let recalledItems: PalaceRecallItem[] = [];
+  if (!options?.skipVectorRecall && (nodes.length > 0 || boxes.length > 0 || dailies.length > 0)) {
+    const { spikes, contextFallback } = buildSubSpikes(options?.userQuery || "", currentContext);
+    if (spikes.length > 0) {
+      const embConfig = cfg.vectorRecallEnabled ? resolveAuxiliaryApiConfig("embeddingApiConfigId") : null;
+      const canEmb = Boolean(embConfig && resolveEmbeddingModel(embConfig));
+
+      const spikeEmbeddings: Array<number[] | null> = canEmb && embConfig
+        ? await Promise.all(spikes.map((s) => generateEmbedding(s, embConfig)))
+        : spikes.map(() => null);
+      const contextEmbedding =
+        canEmb && embConfig && contextFallback
+          ? await generateEmbedding(contextFallback, embConfig)
+          : null;
+
+      const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+      const boxMap = new Map<string, PalaceEventBox>(boxes.map((b) => [b.id, b]));
+      const rawScored: Array<{ kind: "node" | "box" | "daily"; id: string; score: number; matchedBy: string }> = [];
+
+      for (const n of nodes) {
+        if (recentNodeIds.has(n.id)) continue;
+        const { score, matchedBy } = scoreTextAgainstSpikes(
+          spikes,
+          spikeEmbeddings,
+          contextEmbedding,
+          `${n.indexText} ${n.content}`,
+          [...n.entities, ...n.keywords],
+          n.contentEmbedding,
+          n.indexEmbedding,
+        );
+        if (score >= 0.28) rawScored.push({ kind: "node", id: n.id, score, matchedBy });
+      }
+
+      for (const b of boxes) {
+        const { score, matchedBy } = scoreTextAgainstSpikes(
+          spikes,
+          spikeEmbeddings,
+          contextEmbedding,
+          `${b.title} ${b.summary}`,
+          [...b.entities, ...b.tags],
+          b.summaryEmbedding,
+          b.indexEmbedding,
+        );
+        if (score >= 0.28) rawScored.push({ kind: "box", id: b.id, score: score * 1.05, matchedBy });
+      }
+
+      for (const d of dailies) {
+        if (yesterday && d.id === yesterday.id) continue;
+        const { score, matchedBy } = scoreTextAgainstSpikes(
+          spikes,
+          spikeEmbeddings,
+          contextEmbedding,
+          `${d.indexText} ${d.content}`,
+          [],
+          d.contentEmbedding,
+          d.indexEmbedding,
+        );
+        if (score >= 0.3) rawScored.push({ kind: "daily", id: d.id, score: score * 0.95, matchedBy });
+      }
+
+      rawScored.sort((a, b) => b.score - a.score);
+
+      const pickedIds = new Set<string>();
+      const maxEntries = options?.maxRecallEntries ?? 10;
+      const expanded: PalaceRecallItem[] = [];
+
+      const pushNodeWithConflict = (n: PalaceNode, score: number, matchedBy: string) => {
+        if (pickedIds.has(n.id) || recentNodeIds.has(n.id)) return;
+        pickedIds.add(n.id);
+        const hits = findAffectingActiveStates(activeStates, `${n.content} ${n.entities.join(" ")}`);
+        expanded.push({
+          kind: "node",
+          id: n.id,
+          timestamp: n.timestamp,
+          content: n.content,
+          score,
+          matchedBy,
+          boxId: n.boxId,
+          entities: n.entities,
+          suppressedNote: hits.length > 0
+            ? `现状已变化：${hits.map((h) => `${h.entity}（${h.state}）`).join("；")}`
+            : undefined,
+        });
+      };
+
+      for (const cand of rawScored) {
+        if (expanded.length >= maxEntries) break;
+        if (cand.kind === "box") {
+          const box = boxMap.get(cand.id);
+          if (!box || pickedIds.has(box.id)) continue;
+          pickedIds.add(box.id);
+          const hits = findAffectingActiveStates(activeStates, `${box.title} ${box.summary} ${box.entities.join(" ")}`);
+          expanded.push({
+            kind: "box",
+            id: box.id,
+            timestamp: box.lastActiveAt,
+            title: box.title,
+            content: box.summary,
+            score: cand.score,
+            matchedBy: cand.matchedBy,
+            entities: box.entities,
+            suppressedNote: hits.length > 0
+              ? `现状已变化：${hits.map((h) => `${h.entity}（${h.state}）`).join("；")}`
+              : undefined,
+          });
+          // 顺带拉出该盒最新 1 条原始节点保留鲜活细节
+          const tailNodeId = box.nodeIds[box.nodeIds.length - 1];
+          const tailNode = tailNodeId ? nodeMap.get(tailNodeId) : undefined;
+          if (tailNode && expanded.length < maxEntries) {
+            pushNodeWithConflict(tailNode, cand.score * 0.9, "同事件盒展开");
+          }
+        } else if (cand.kind === "node") {
+          const node = nodeMap.get(cand.id);
+          if (!node) continue;
+          pushNodeWithConflict(node, cand.score, cand.matchedBy);
+          // 命中节点顺带唤醒所属事件盒 + 1跳强关联边
+          if (node.boxId && !pickedIds.has(node.boxId) && expanded.length < maxEntries) {
+            const box = boxMap.get(node.boxId);
+            if (box) {
+              pickedIds.add(box.id);
+              expanded.push({
+                kind: "box",
+                id: box.id,
+                timestamp: box.lastActiveAt,
+                title: box.title,
+                content: box.summary,
+                score: cand.score * 0.92,
+                matchedBy: "所属事件盒",
+                entities: box.entities,
+              });
+            }
+          }
+          for (const link of node.links.slice(0, 2)) {
+            if (expanded.length >= maxEntries) break;
+            if (link.strength < 0.5) continue;
+            const neighbor = nodeMap.get(link.targetId);
+            if (neighbor) pushNodeWithConflict(neighbor, cand.score * link.strength * 0.8, `关联扩散(${link.type})`);
+          }
+        } else if (cand.kind === "daily") {
+          const daily = dailies.find((x) => x.id === cand.id);
+          if (!daily || pickedIds.has(daily.id)) continue;
+          pickedIds.add(daily.id);
+          expanded.push({
+            kind: "daily",
+            id: daily.id,
+            timestamp: daily.date,
+            content: daily.content,
+            score: cand.score,
+            matchedBy: cand.matchedBy,
+          });
+        }
+      }
+
+      recalledItems = expanded;
+    }
+  }
+
+  // ③ 预算裁剪
+  const fixedText = [coreMemory, activeStatesText, emotionText, recentNodesText, yesterdayDailyText]
+    .filter(Boolean)
+    .join("\n\n");
+  let usedTokens = estimateTokens(fixedText);
+  const kept: PalaceRecallItem[] = [];
+  for (const item of recalledItems) {
+    const cost = estimateTokens(item.content) + 16;
+    if (usedTokens + cost > cfg.totalInjectTokenBudget) break;
+    kept.push(item);
+    usedTokens += cost;
+  }
+
+  const recalledText = kept
+    .map((item) => {
+      const head =
+        item.kind === "box"
+          ? `[事件盒·${item.title || "主题"} · ${item.timestamp.slice(0, 10)}]`
+          : item.kind === "daily"
+            ? `[日记·${item.timestamp.slice(0, 10)}]`
+            : `[回忆·${formatLocalDateTime(item.timestamp)}]`;
+      const warn = item.suppressedNote ? `\n  ⚠️ ${item.suppressedNote}` : "";
+      return `${head} ${item.content}${warn}`;
+    })
+    .join("\n\n");
+
+  if (!options?.skipBoost) {
+    if (kept.length > 0) {
+      const hitNodeIds = new Set(kept.filter((x) => x.kind === "node").map((x) => x.id));
+      const toBoost = nodes
+        .filter((n) => hitNodeIds.has(n.id))
+        .map((n) => ({ ...n, accessCount: (n.accessCount || 0) + 1, lastAccessedAt: nowIso }));
+      if (toBoost.length > 0) void savePalaceNodes(toBoost).catch(() => {});
+    }
+    pushPalaceRecallReceipt({
+      characterId,
+      userQuery: (options?.userQuery || currentContext || "").slice(0, 160),
+      platesCount: plates.reduce((s, p) => s + p.entries.length, 0),
+      activeStates: activeStates.map((s) => `${s.entity}：${s.state}`),
+      moodNote: emotion?.moodNote || "",
+      activeTensionsCount: tensions.filter((t) => t.status === "active").length,
+      recentNodesCount: recentNodes.length,
+      recalledItems: kept,
+      tokenEstimate: usedTokens,
+    });
+  }
+
+  return {
+    coreMemory,
+    activeStatesText,
+    emotionText,
+    recentNodesText,
+    yesterdayDailyText,
+    recalledText,
+    recalledItems: kept,
+    tokenEstimate: usedTokens,
+  };
+}

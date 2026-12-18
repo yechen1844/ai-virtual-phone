@@ -1,0 +1,258 @@
+// lib/memory-palace/db.ts
+// 新「记忆宫殿」系统 · 专属 IndexedDB 存储层（ai_phone_memory_palace_db_v1）。
+// 完全独立于 complex-memory 与原生记忆库。
+
+import { openIndexedDbAtLeast } from "../idb-open";
+import type {
+  PalaceCommunity,
+  PalaceDaily,
+  PalaceDigestReport,
+  PalaceEmotionState,
+  PalaceEventBox,
+  PalaceNode,
+  PalacePlate,
+  PalaceStateItem,
+  PalaceTensionItem,
+} from "./types";
+
+export const MEMORY_PALACE_DB_NAME = "ai_phone_memory_palace_db_v1";
+const DB_VERSION = 2;
+
+export const STORE_NODES = "nodes";
+export const STORE_BOXES = "boxes";
+export const STORE_STATES = "states";
+export const STORE_PLATES = "plates";
+export const STORE_DAILIES = "dailies";
+export const STORE_TENSIONS = "tensions";
+export const STORE_EMOTIONS = "emotions";
+export const STORE_DIGEST_REPORTS = "digest_reports";
+export const STORE_COMMUNITIES = "communities";
+
+const ALL_STORES = [
+  STORE_NODES,
+  STORE_BOXES,
+  STORE_STATES,
+  STORE_PLATES,
+  STORE_DAILIES,
+  STORE_TENSIONS,
+  STORE_EMOTIONS,
+  STORE_DIGEST_REPORTS,
+  STORE_COMMUNITIES,
+] as const;
+
+function hasBrowserApi(): boolean {
+  return typeof window !== "undefined" && typeof indexedDB !== "undefined";
+}
+
+function openDb(): Promise<IDBDatabase | null> {
+  if (!hasBrowserApi()) return Promise.resolve(null);
+  return openIndexedDbAtLeast(MEMORY_PALACE_DB_NAME, DB_VERSION, (db, _oldVersion, tx) => {
+    for (const name of ALL_STORES) {
+      const store = db.objectStoreNames.contains(name)
+        ? tx?.objectStore(name)
+        : db.createObjectStore(name, { keyPath: name === STORE_EMOTIONS ? "characterId" : "id" });
+      if (store && name !== STORE_EMOTIONS && !store.indexNames.contains("by_character")) {
+        store.createIndex("by_character", "characterId", { unique: false });
+      }
+    }
+  }).catch(() => null);
+}
+
+function runReq<T>(req: IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function txDone(tx: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+async function getAllByChar<T>(storeName: string, characterId: string): Promise<T[]> {
+  const db = await openDb();
+  if (!db) return [];
+  try {
+    const tx = db.transaction(storeName, "readonly");
+    const store = tx.objectStore(storeName);
+    const idx = store.index("by_character");
+    const items = await runReq(idx.getAll(characterId));
+    return Array.isArray(items) ? (items as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function getOne<T>(storeName: string, key: string): Promise<T | null> {
+  const db = await openDb();
+  if (!db) return null;
+  try {
+    const tx = db.transaction(storeName, "readonly");
+    const res = await runReq(tx.objectStore(storeName).get(key));
+    return (res as T | undefined) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function putMany<T>(storeName: string, items: T[]): Promise<void> {
+  if (items.length === 0) return;
+  const db = await openDb();
+  if (!db) return;
+  const tx = db.transaction(storeName, "readwrite");
+  const store = tx.objectStore(storeName);
+  for (const item of items) store.put(item);
+  await txDone(tx);
+}
+
+async function deleteOne(storeName: string, id: string): Promise<void> {
+  const db = await openDb();
+  if (!db) return;
+  const tx = db.transaction(storeName, "readwrite");
+  tx.objectStore(storeName).delete(id);
+  await txDone(tx);
+}
+
+// ── Nodes ──
+export async function loadPalaceNodes(characterId: string): Promise<PalaceNode[]> {
+  const list = await getAllByChar<PalaceNode>(STORE_NODES, characterId);
+  return list.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+}
+export const savePalaceNode = (node: PalaceNode) => putMany(STORE_NODES, [node]);
+export const savePalaceNodes = (nodes: PalaceNode[]) => putMany(STORE_NODES, nodes);
+export const deletePalaceNode = (id: string) => deleteOne(STORE_NODES, id);
+
+// ── EventBoxes ──
+export async function loadPalaceBoxes(characterId: string): Promise<PalaceEventBox[]> {
+  const list = await getAllByChar<PalaceEventBox>(STORE_BOXES, characterId);
+  return list.sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt));
+}
+export const savePalaceBox = (box: PalaceEventBox) => putMany(STORE_BOXES, [box]);
+export const savePalaceBoxes = (boxes: PalaceEventBox[]) => putMany(STORE_BOXES, boxes);
+export const deletePalaceBox = (id: string) => deleteOne(STORE_BOXES, id);
+
+// ── Temporal States ──
+export async function loadPalaceStates(characterId: string): Promise<PalaceStateItem[]> {
+  const list = await getAllByChar<PalaceStateItem>(STORE_STATES, characterId);
+  return list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+export const savePalaceState = (item: PalaceStateItem) => putMany(STORE_STATES, [item]);
+export const savePalaceStates = (items: PalaceStateItem[]) => putMany(STORE_STATES, items);
+export const deletePalaceState = (id: string) => deleteOne(STORE_STATES, id);
+
+// ── Room Plates ──
+export async function loadPalacePlates(characterId: string): Promise<PalacePlate[]> {
+  return getAllByChar<PalacePlate>(STORE_PLATES, characterId);
+}
+export const savePalacePlate = (plate: PalacePlate) => putMany(STORE_PLATES, [plate]);
+export const savePalacePlates = (plates: PalacePlate[]) => putMany(STORE_PLATES, plates);
+
+// ── Dailies ──
+export async function loadPalaceDailies(characterId: string): Promise<PalaceDaily[]> {
+  const list = await getAllByChar<PalaceDaily>(STORE_DAILIES, characterId);
+  return list.sort((a, b) => a.date.localeCompare(b.date));
+}
+export const getPalaceDaily = (characterId: string, date: string) =>
+  getOne<PalaceDaily>(STORE_DAILIES, `pday_${characterId}_${date.replace(/-/g, "")}`);
+export const savePalaceDaily = (daily: PalaceDaily) => putMany(STORE_DAILIES, [daily]);
+export const deletePalaceDaily = (id: string) => deleteOne(STORE_DAILIES, id);
+
+// ── Tensions (Attic & Windowsill) ──
+export async function loadPalaceTensions(characterId: string): Promise<PalaceTensionItem[]> {
+  const list = await getAllByChar<PalaceTensionItem>(STORE_TENSIONS, characterId);
+  return list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+export const savePalaceTension = (item: PalaceTensionItem) => putMany(STORE_TENSIONS, [item]);
+export const savePalaceTensions = (items: PalaceTensionItem[]) => putMany(STORE_TENSIONS, items);
+export const deletePalaceTension = (id: string) => deleteOne(STORE_TENSIONS, id);
+
+// ── Emotion State ──
+export const loadPalaceEmotion = (characterId: string) =>
+  getOne<PalaceEmotionState>(STORE_EMOTIONS, characterId);
+export const savePalaceEmotion = (emotion: PalaceEmotionState) => putMany(STORE_EMOTIONS, [emotion]);
+
+// ── Digest Reports (Phase 2) ──
+export async function loadPalaceDigestReports(characterId: string): Promise<PalaceDigestReport[]> {
+  const list = await getAllByChar<PalaceDigestReport>(STORE_DIGEST_REPORTS, characterId);
+  return list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+export const savePalaceDigestReport = (report: PalaceDigestReport) =>
+  putMany(STORE_DIGEST_REPORTS, [report]);
+
+// ── Communities (Phase 2) ──
+export async function loadPalaceCommunities(characterId: string): Promise<PalaceCommunity[]> {
+  const list = await getAllByChar<PalaceCommunity>(STORE_COMMUNITIES, characterId);
+  return list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+export const savePalaceCommunities = (communities: PalaceCommunity[]) =>
+  putMany(STORE_COMMUNITIES, communities);
+export async function replacePalaceCommunities(
+  characterId: string,
+  communities: PalaceCommunity[],
+): Promise<void> {
+  const old = await loadPalaceCommunities(characterId);
+  const db = await openDb();
+  if (!db) return;
+  const tx = db.transaction(STORE_COMMUNITIES, "readwrite");
+  const store = tx.objectStore(STORE_COMMUNITIES);
+  for (const item of old) store.delete(item.id);
+  for (const item of communities) store.put(item);
+  await txDone(tx);
+}
+
+// ── Aggregate Counts & Wipe ──
+export async function countPalaceByCharacter(characterId: string): Promise<{
+  nodes: number;
+  boxes: number;
+  activeStates: number;
+  plates: number;
+  dailies: number;
+  activeTensions: number;
+}> {
+  const [nodes, boxes, states, plates, dailies, tensions] = await Promise.all([
+    loadPalaceNodes(characterId),
+    loadPalaceBoxes(characterId),
+    loadPalaceStates(characterId),
+    loadPalacePlates(characterId),
+    loadPalaceDailies(characterId),
+    loadPalaceTensions(characterId),
+  ]);
+  return {
+    nodes: nodes.length,
+    boxes: boxes.length,
+    activeStates: states.filter((s) => s.status === "active").length,
+    plates: plates.reduce((acc, p) => acc + p.entries.length, 0),
+    dailies: dailies.length,
+    activeTensions: tensions.filter((t) => t.status === "active").length,
+  };
+}
+
+export async function deletePalaceCharacterAll(characterId: string): Promise<void> {
+  const db = await openDb();
+  if (!db) return;
+  const [nodes, boxes, states, plates, dailies, tensions, reports, communities] = await Promise.all([
+    loadPalaceNodes(characterId),
+    loadPalaceBoxes(characterId),
+    loadPalaceStates(characterId),
+    loadPalacePlates(characterId),
+    loadPalaceDailies(characterId),
+    loadPalaceTensions(characterId),
+    loadPalaceDigestReports(characterId),
+    loadPalaceCommunities(characterId),
+  ]);
+  const tx = db.transaction([...ALL_STORES], "readwrite");
+  for (const n of nodes) tx.objectStore(STORE_NODES).delete(n.id);
+  for (const b of boxes) tx.objectStore(STORE_BOXES).delete(b.id);
+  for (const s of states) tx.objectStore(STORE_STATES).delete(s.id);
+  for (const p of plates) tx.objectStore(STORE_PLATES).delete(p.id);
+  for (const d of dailies) tx.objectStore(STORE_DAILIES).delete(d.id);
+  for (const t of tensions) tx.objectStore(STORE_TENSIONS).delete(t.id);
+  for (const r of reports) tx.objectStore(STORE_DIGEST_REPORTS).delete(r.id);
+  for (const c of communities) tx.objectStore(STORE_COMMUNITIES).delete(c.id);
+  tx.objectStore(STORE_EMOTIONS).delete(characterId);
+  await txDone(tx);
+}

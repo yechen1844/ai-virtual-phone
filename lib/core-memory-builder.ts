@@ -12,6 +12,7 @@ import {
 import { resolveAuxiliaryApiConfig, resolveUserIdentity } from "./settings-storage";
 import { simpleLLMCall } from "./api-helpers";
 import { isComplexMemoryEnabled } from "./complex-memory/config";
+import { isMemoryPalaceEnabled } from "./memory-palace/config";
 
 const coreBuildingSet = new Set<string>();
 
@@ -147,8 +148,8 @@ export async function maybeRunCoreMemoryPipeline(
     characterId: string,
     characterName: string,
 ): Promise<void> {
-    // 复杂记忆守卫：该角色已启用复杂记忆时，float 核心管线停摆，由镜像代劳
-    if (isComplexMemoryEnabled(characterId)) return;
+    // 复杂记忆 / 记忆宫殿守卫：启用任一高级记忆系统时，float 核心管线停摆，由镜像代劳
+    if (isComplexMemoryEnabled(characterId) || isMemoryPalaceEnabled(characterId)) return;
     const config = loadMemoryConfig();
     if (!config.autoBuildCoreEnabled) return;
 

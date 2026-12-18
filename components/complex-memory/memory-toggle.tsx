@@ -10,6 +10,11 @@ import {
   getRingBuffer,
 } from "@/lib/complex-memory/config";
 import {
+  getCharacterMemoryMode,
+  setCharacterMemoryMode,
+  type MemoryEngineMode,
+} from "@/lib/memory-palace/config";
+import {
   countByCharacter,
   getCurrentCoreView,
   getDaily,
@@ -32,6 +37,7 @@ type StatusSummary = {
 
 export function ComplexMemoryToggle({ characterId, characterName }: ComplexMemoryToggleProps) {
   const [enabled, setEnabled] = useState<boolean>(() => isComplexMemoryEnabled(characterId));
+  const [memoryMode, setMemoryMode] = useState<MemoryEngineMode>(() => getCharacterMemoryMode(characterId));
   const [status, setStatus] = useState<StatusSummary | null>(null);
   const [countLog, setCountLog] = useState<Array<{ at: string; user: number; reply: number; count: number; lastId: string | null }>>([]);
 
@@ -76,6 +82,13 @@ export function ComplexMemoryToggle({ characterId, characterName }: ComplexMemor
   const handleToggle = (next: boolean) => {
     setComplexMemoryEnabled(characterId, next);
     setEnabled(next);
+    setMemoryMode(getCharacterMemoryMode(characterId));
+  };
+
+  const handleModeChange = (mode: MemoryEngineMode) => {
+    setCharacterMemoryMode(characterId, mode);
+    setMemoryMode(mode);
+    setEnabled(mode === "complex");
   };
 
   return (
@@ -111,8 +124,21 @@ export function ComplexMemoryToggle({ characterId, characterName }: ComplexMemor
           </span>
         )}
       </div>
-      <div className="menu-right">
+      <div className="menu-right" style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 6 }}>
         <Toggle checked={enabled} onChange={handleToggle} />
+        <div style={{ display: "flex", gap: 4 }}>
+          {(["native", "complex", "palace"] as MemoryEngineMode[]).map((m) => (
+            <button
+              key={m}
+              type="button"
+              onClick={() => handleModeChange(m)}
+              className={`ui-btn ts-12 ${memoryMode === m ? "ui-btn-primary" : ""}`}
+              style={{ padding: "2px 8px", fontSize: 11 }}
+            >
+              {m === "native" ? "原生" : m === "complex" ? "复杂" : "宫殿"}
+            </button>
+          ))}
+        </div>
       </div>
     </div>
   );

@@ -26,6 +26,7 @@ import { generateEmbedding, resolveEmbeddingModel } from "./memory-embedding";
 import { simpleLLMCallWithMediaFallback } from "./api-helpers";
 import { maybeRunCoreMemoryPipeline } from "./core-memory-builder";
 import { isComplexMemoryEnabled } from "./complex-memory/config";
+import { isMemoryPalaceEnabled } from "./memory-palace/config";
 import { validateSummaryOutput } from "./complex-memory/output-guard";
 
 /** Per-character lock to prevent concurrent summarization. */
@@ -40,8 +41,8 @@ export async function maybeRunSummarization(
     characterId: string,
     characterName: string
 ): Promise<void> {
-    // 复杂记忆守卫：该角色已启用复杂记忆时，float 自动总结停摆，由镜像代劳
-    if (isComplexMemoryEnabled(characterId)) return;
+    // 复杂记忆 / 记忆宫殿守卫：启用任一高级记忆系统时，float 自动总结停摆，由镜像代劳
+    if (isComplexMemoryEnabled(characterId) || isMemoryPalaceEnabled(characterId)) return;
     const config = loadMemoryConfig();
     if (!config.autoSummarizeEnabled) return;
 
