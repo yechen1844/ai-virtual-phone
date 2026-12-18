@@ -1,12 +1,15 @@
 package app.floatphone.shell
 
 import android.accessibilityservice.AccessibilityService
+import android.app.KeyguardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Base64
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
@@ -37,6 +40,27 @@ class FloatAccessibilityService : AccessibilityService() {
         @Volatile var onAppGateTriggeredListener: ((pkg: String, label: String, reason: String, unlockAt: Long) -> Unit)? = null
 
         fun isReady(): Boolean = instance != null
+
+        /** 息屏/锁屏时人不算在使用任何 App：清掉旧的前台应用与屏幕文字，避免把上一个 App 当成现状 */
+        fun clearPresenceForScreenInactive() {
+            val hadPackage = currentPackage.isNotEmpty()
+            currentPackage = ""
+            currentAppLabel = ""
+            currentPackageSince = 0L
+            screenText = ""
+            if (hadPackage) {
+                // 通知外部（约定锁定遮挡等）当前已没有前台应用
+                onPackageChangedListener?.invoke("", "")
+            }
+        }
+    }
+
+    /** 屏幕亮着且未锁屏才算"在用手机" */
+    private fun isScreenUsable(): Boolean {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (pm?.isInteractive == false) return false
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        return km?.isKeyguardLocked != true
     }
 
     private val screenshotExecutor = Executors.newSingleThreadExecutor()
@@ -76,6 +100,8 @@ class FloatAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        // 息屏/锁屏期间不接受"当前应用"更新：锁屏界面、通知栏事件不能当成用户正在用的 App
+        if (!isScreenUsable()) return
         val pkg = event.packageName?.toString()?.trim().orEmpty()
 
         // 绝不让 Float 自身悬浮窗覆盖 currentPackage
@@ -157,6 +183,10 @@ class FloatAccessibilityService : AccessibilityService() {
     fun syncActivePackageNow() {
         // Float 自己在前台时没有"外部窗口"可校准，而且上一个 App 的旧屏幕文字必须立刻清掉，
         // 否则会把小说页面的残留内容当成"此刻正在看的内容"继续喂给角色。
+        if (!isScreenUsable()) {
+            clearPresenceForScreenInactive()
+            return
+        }
         if (MainActivity.isActivityForeground) {
             screenText = ""
             return
@@ -223,7 +253,7 @@ class FloatAccessibilityService : AccessibilityService() {
     fun refreshScreenTextNow() {
         lastTextUpdateAt = System.currentTimeMillis()
         // 人在 Float 里时不能再去抓屏：抓到的只会是上一个 App 的旧窗口，等于把小说内容当现状。
-        if (MainActivity.isActivityForeground) {
+        if (MainActivity.isActivityForeground || !isScreenUsable()) {
             screenText = ""
             return
         }

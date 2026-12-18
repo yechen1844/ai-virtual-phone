@@ -23,6 +23,7 @@ object FloatCompanionStore {
     private const val KEY_RULES_JSON = "companion_rules_json"
     private const val KEY_PAUSED_READING = "privacy_paused_reading"
     private const val KEY_MANUAL_CLASS_MUTE = "manual_class_mute"
+    private const val KEY_SCREEN_OFF_SINCE = "screen_off_since_ms"
     private const val KEY_APP_LOCKS_JSON = "app_locks_json"
     private const val KEY_EMERGENCY_BYPASS_JSON = "emergency_bypass_json"
     private const val KEY_PET_CONFIG_JSON = "pet_config_json"
@@ -70,6 +71,39 @@ object FloatCompanionStore {
 
     fun setManualClassMute(ctx: Context, muted: Boolean) {
         prefs(ctx).edit().putBoolean(KEY_MANUAL_CLASS_MUTE, muted).apply()
+    }
+
+    // ── 息屏时长：记录进入"息屏/锁屏"的时刻，亮屏解锁后清除 ──
+
+    /** 读取有效的息屏起点；负数、未来时间或超过 7 天都视为无效 */
+    fun getScreenOffSince(ctx: Context): Long {
+        val since = prefs(ctx).getLong(KEY_SCREEN_OFF_SINCE, 0L)
+        val now = System.currentTimeMillis()
+        if (since <= 0L || since > now || now - since > 7L * 24 * 3600 * 1000L) return 0L
+        return since
+    }
+
+    /** 进入息屏/锁屏：只在还没有有效起点时记一次，持久化保存，服务重启后继续算 */
+    fun markScreenOff(ctx: Context, now: Long = System.currentTimeMillis()) {
+        val sp = prefs(ctx)
+        val existing = sp.getLong(KEY_SCREEN_OFF_SINCE, 0L)
+        val valid = existing > 0L && existing <= now && now - existing <= 7L * 24 * 3600 * 1000L
+        if (!valid) sp.edit().putLong(KEY_SCREEN_OFF_SINCE, now).apply()
+    }
+
+    /** 亮屏解锁：清掉息屏起点 */
+    fun clearScreenOffSince(ctx: Context) {
+        val sp = prefs(ctx)
+        if (sp.getLong(KEY_SCREEN_OFF_SINCE, 0L) != 0L) {
+            sp.edit().putLong(KEY_SCREEN_OFF_SINCE, 0L).apply()
+        }
+    }
+
+    /** 当前已息屏多少秒；无有效起点时返回 0 */
+    fun getScreenOffSeconds(ctx: Context): Long {
+        val since = getScreenOffSince(ctx)
+        if (since <= 0L) return 0L
+        return ((System.currentTimeMillis() - since) / 1000L).coerceAtLeast(0L)
     }
 
     fun getRulesJson(ctx: Context): String =

@@ -1,5 +1,6 @@
 package app.floatphone.shell
 
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -135,17 +136,26 @@ class FloatCompanionBridge(
 
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val isInteractive = pm?.isInteractive ?: true
+        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        val keyguardLocked = km?.isKeyguardLocked == true
+        // 息屏或锁屏都算"没在用手机"
+        val screenIdle = !isInteractive || keyguardLocked
 
         // 人就在 Float 里时，无障碍看到的仍是切出去前的那个 App。这里统一改口，
         // 否则角色会一直以为对方还在刷小说，进而误判对方没睡、反复强行切回与追加主动消息。
         val floatForeground = MainActivity.isActivityForeground
-        val effectiveAppName = if (floatForeground) "Float（正在和你聊天）" else appName
-        val effectiveStaySeconds = if (floatForeground) 0L else staySeconds
-        val effectivePrivacy = if (floatForeground) false else isPrivacyApp
+        val effectiveAppName = when {
+            floatForeground -> "Float（正在和你聊天）"
+            screenIdle -> "（已息屏）"
+            else -> appName
+        }
+        val effectiveStaySeconds = if (floatForeground || screenIdle) 0L else staySeconds
+        val effectivePrivacy = if (floatForeground || screenIdle) false else isPrivacyApp
+        val screenOffSeconds = if (screenIdle) FloatCompanionStore.getScreenOffSeconds(context) else 0L
 
         val screenText = when {
             floatForeground -> ""
-            !isInteractive -> ""
+            screenIdle -> ""
             pausedReading -> ""
             isPrivacyApp -> ""
             else -> FloatAccessibilityService.screenText
@@ -168,6 +178,8 @@ class FloatCompanionBridge(
             put("battery", batteryPct)
             put("charging", isCharging)
             put("screenOn", isInteractive)
+            put("screenIdle", screenIdle)
+            put("screenOffSeconds", screenOffSeconds)
             put("floatForeground", floatForeground)
             put("keepAliveRunning", KeepAliveService.instance != null)
             put("mediaSessionActive", KeepAliveService.isMediaSessionActive)

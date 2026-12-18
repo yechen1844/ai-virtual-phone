@@ -57,6 +57,10 @@ export interface RealPhoneState {
   battery: number;
   charging: boolean;
   screenOn: boolean;
+  /** 屏幕熄灭或锁屏都算"息屏"（没有在用手机） */
+  screenIdle?: boolean;
+  /** 已息屏秒数；亮屏时为 0，无有效起点时也为 0 */
+  screenOffSeconds?: number;
   /** 人此刻就在 Float 里（无障碍看不到自己，靠 Activity 前台标记补齐） */
   floatForeground?: boolean;
   keepAliveRunning: boolean;
@@ -588,6 +592,21 @@ export function inspectRealApp(
   });
 }
 
+/** 把息屏秒数格式化为"X 分钟 / X 小时 Y 分钟 / X 天 Y 小时"（不足 1 分钟返回"不到 1 分钟"） */
+export function formatScreenOffDuration(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds || 0));
+  if (s < 60) return "不到 1 分钟";
+  if (s < 3600) return `${Math.floor(s / 60)} 分钟`;
+  if (s < 86400) {
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return m > 0 ? `${h} 小时 ${m} 分钟` : `${h} 小时`;
+  }
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  return h > 0 ? `${d} 天 ${h} 小时` : `${d} 天`;
+}
+
 /**
  * 构建用于注入预设条目的 {{realPhoneContext}} 文本。
  * 仅在真正组装提示词时按需抓取一次屏幕文字，日常零扫屏开销。
@@ -602,11 +621,15 @@ export function buildRealPhoneContextForPrompt(
   if (st.pausedReading) {
     return `<real_phone_context>\n${who}当前设为「走神中」，暂时没有把屏幕内容分享给你，请温柔尊重，不要过问屏幕内容。\n</real_phone_context>`;
   }
+  const screenIdle = st.screenIdle === true || st.screenOn === false;
+  const offSeconds = typeof st.screenOffSeconds === "number" ? st.screenOffSeconds : 0;
   const stayMin = Math.floor((st.staySeconds || 0) / 60);
   const appLine = st.floatForeground
     ? `- 当前正在使用应用：Float（正在和你聊天，不是在用别的 App）`
-    : st.screenOn === false
-      ? `- 手机当前已息屏，人可能已经睡了或在忙别的`
+    : screenIdle
+      ? (offSeconds > 0
+        ? `- 手机已息屏：${formatScreenOffDuration(offSeconds)}`
+        : `- 手机当前已息屏`)
       : `- 当前正在使用应用：${st.currentAppName || "桌面"}${stayMin > 0 ? `（已连续停留 ${stayMin} 分钟）` : ""}`;
   const lines: string[] = [
     "<real_phone_context>",
@@ -631,7 +654,7 @@ export function buildRealPhoneContextForPrompt(
   }
   if (st.isPrivacyApp) {
     lines.push("- 屏幕内容：当前为隐私敏感应用，已自动屏蔽读屏。");
-  } else if (st.screenText && st.screenText.trim().length > 0 && st.screenOn !== false) {
+  } else if (st.screenText && st.screenText.trim().length > 0 && !screenIdle) {
     const snippet = st.screenText.trim().slice(0, 600);
     lines.push(`- 屏幕文字摘要：${snippet}`);
   }

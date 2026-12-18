@@ -41,6 +41,7 @@ import {
   savePetConfig,
   loadCompanionLogs,
   getRealPhoneState,
+  formatScreenOffDuration,
   getInstalledApps,
   getActiveAppLocks,
   takeRealPhoneScreenshot,
@@ -368,8 +369,8 @@ export function FloatCompanionApp({
                         : inShell
                         ? phoneState?.floatForeground
                           ? "正在 Float 里和你聊天"
-                          : phoneState && phoneState.screenOn === false
-                            ? "手机已息屏 · 可能在休息"
+                          : phoneState && (phoneState.screenIdle || phoneState.screenOn === false)
+                            ? `手机已息屏${phoneState.screenOffSeconds && phoneState.screenOffSeconds > 0 ? ` · 已息屏 ${formatScreenOffDuration(phoneState.screenOffSeconds)}` : ""}`
                             : `当前应用：${phoneState?.currentAppName || "桌面"}`
                         : "安装新版 Float 安卓壳 APK 后启用身旁陪伴"}
                     </p>
@@ -385,7 +386,7 @@ export function FloatCompanionApp({
                     <span>停留</span>
                   </div>
                   <div className="mt-0.5 text-sm font-semibold text-[var(--c-text,#111827)]">
-                    {phoneState?.floatForeground || phoneState?.screenOn === false
+                    {phoneState?.floatForeground || phoneState?.screenIdle || phoneState?.screenOn === false
                       ? "—"
                       : `${Math.floor((phoneState?.staySeconds || 0) / 60)} 分钟`}
                   </div>

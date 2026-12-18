@@ -5074,6 +5074,16 @@ async function executePhoneGuardianTool(call: ToolCall, _context?: ToolExecution
     }
 
     if (call.name === "敲门") {
+        // 息屏/锁屏时无法真正切回，如实告知，不能假报成功
+        const phoneState = getRealPhoneState(false);
+        if (phoneState && (phoneState.screenIdle || phoneState.screenOn === false)) {
+            return {
+                name: call.name,
+                success: false,
+                data: "手机当前已息屏或锁屏，无法切回；等对方亮屏后再提醒。",
+                error: "手机已息屏，无法切回",
+            };
+        }
         const target = typeof args.target === "string" && args.target.trim()
             ? args.target.trim()
             : (loadCompanionRules().returnTargetPackage || "float");
