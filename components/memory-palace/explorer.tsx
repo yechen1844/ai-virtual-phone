@@ -1,31 +1,35 @@
 "use client";
 
-// components/memory-palace/explorer.tsx
-// 新「记忆宫殿」资源库面板：独立于复杂记忆，未启用时也可挂机后台迁移 180+ 天。
-
-import { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
-  Archive,
+  ArrowLeft,
   BookOpen,
+  Check,
   Clock,
-  Eye,
-  Heart,
+  Cpu,
+  Edit3,
+  FileSearch,
   Layers,
-  Loader2,
+  Moon,
+  Orbit,
   Pause,
   Play,
-  Plus,
   RefreshCw,
-  Rocket,
-  Save,
-  Settings2,
-  ShieldAlert,
-  Sparkles,
+  RotateCcw,
+  Search,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sun,
+  TableProperties,
+  Terminal,
   Trash2,
 } from "lucide-react";
-import { Input, Textarea, Toggle } from "@/components/ui/form";
+import "./palace.css";
 import { loadCharacters } from "@/lib/character-storage";
+import type { Character } from "@/lib/character-types";
+import { generateEmbedding, resolveEmbeddingModel } from "@/lib/memory-embedding";
+import { resolveAuxiliaryApiConfig } from "@/lib/settings-storage";
 import {
   applyPalaceLintFix,
   buildPalaceCharacterContext,
@@ -34,7 +38,10 @@ import {
   clearPalaceRecallReceipts,
   computePalaceMigrationDates,
   countPalaceByCharacter,
+  deletePalaceBox,
   deletePalaceCharacterAll,
+  deletePalaceDaily,
+  deletePalaceNode,
   deletePalaceState,
   deletePalaceTension,
   drivePalaceMigration,
@@ -52,18 +59,23 @@ import {
   loadPalaceRecallReceipts,
   loadPalaceStates,
   loadPalaceTensions,
+  mirrorPalaceCoreToFloat,
+  mirrorPalaceNodeToFloat,
   pausePalaceMigration,
   resumePalaceMigration,
   runPalaceDailyAndDigestion,
   runPalaceDeepReflection,
   runPalaceMemoryLinter,
+  savePalaceBox,
   savePalaceConfig,
+  savePalaceNode,
   savePalacePlate,
   savePalaceState,
   savePalaceTension,
   setCharacterMemoryMode,
   startPalaceMigration,
 } from "@/lib/memory-palace";
+import { DEFAULT_PALACE_PROMPTS } from "@/lib/memory-palace/prompts";
 import type {
   MemoryEngineMode,
   PalaceCommunity,
@@ -78,1059 +90,1823 @@ import type {
   PalaceNode,
   PalacePlate,
   PalacePlateRoom,
+  PalacePromptKey,
   PalaceRecallReceipt,
   PalaceStateItem,
+  PalaceStateStatus,
   PalaceTensionItem,
-} from "@/lib/memory-palace";
-import { DEFAULT_PALACE_PROMPTS } from "@/lib/memory-palace/prompts";
-import { dateString } from "@/lib/memory-palace/utils";
+  PalaceTensionStatus,
+} from "@/lib/memory-palace/types";
+import { dateString, formatLocalDateTime } from "@/lib/memory-palace/utils";
+import { AddMemoryModal, AddStarTriggerButton } from "./AddMemoryModal";
+import { StarSeaCanvas, type PalaceTheme } from "./StarSeaCanvas";
 
-type TabId = "migration" | "plates" | "boxes" | "emotion" | "receipts" | "config" | "feed";
+type ViewMode = "canvas" | "directory";
+type DirectoryTab =
+  | "plates_lint"
+  | "boxes_mesh"
+  | "emotion_daily"
+  | "receipts"
+  | "migration"
+  | "config_preset"
+  | "audit";
 
-const TABS: Array<{ id: TabId; label: string; icon: typeof Layers }> = [
-  { id: "migration", label: "一键迁移", icon: Rocket },
-  { id: "plates", label: "门牌与体检", icon: Clock },
-  { id: "boxes", label: "事件盒网", icon: Archive },
-  { id: "emotion", label: "情绪与日志", icon: Heart },
-  { id: "receipts", label: "召回回执", icon: ShieldAlert },
-  { id: "config", label: "配置与预设", icon: Settings2 },
-  { id: "feed", label: "投喂审计", icon: Eye },
-];
+const THEME_STORAGE_KEY = "ai_phone_mp_ui_theme_v1";
+const VIEW_STORAGE_KEY = "ai_phone_mp_ui_view_v1";
 
 const MODE_LABELS: Record<MemoryEngineMode, string> = {
   native: "原生记忆",
   complex: "复杂记忆",
-  palace: "记忆宫殿（新）",
+  palace: "记忆宫殿",
 };
 
-const PLATE_LABELS: Record<PalacePlateRoom, string> = {
-  user: "关于 TA",
-  self: "关于我",
-  bond: "我们之间",
-  shared_jokes: "共同梗与约定",
+const ROOM_LABELS: Record<PalacePlateRoom, string> = {
+  user: "01 · 关于你",
+  self: "02 · 关于我",
+  bond: "03 · 我们之间",
+  shared_jokes: "04 · 共同梗与约定",
 };
 
-export function MemoryPalaceExplorer() {
-  const [characters, setCharacters] = useState<Array<{ id: string; name: string; avatar?: string }>>([]);
-  const [selectedId, setSelectedId] = useState<string>("");
-  const [tab, setTab] = useState<TabId>("migration");
-  const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
-  const [engineMode, setEngineMode] = useState<MemoryEngineMode>("native");
-  const [counts, setCounts] = useState<{
-    nodes: number;
-    boxes: number;
-    activeStates: number;
-    plates: number;
-    dailies: number;
-    activeTensions: number;
-  } | null>(null);
+const PROMPT_LABELS: Record<PalacePromptKey, string> = {
+  extract: "对话实时提炼与状态更新",
+  boxCompress: "事件盒雪球压缩",
+  digestion: "每日睡前认知消化",
+  daily: "第一人称日记生成",
+  reflection: "跨记忆深层关联沉思",
+  linter: "矛盾记忆体检官",
+};
 
-  const notify = useCallback((kind: "ok" | "err", text: string) => {
-    setNotice({ kind, text });
-  }, []);
-
-  const refreshCounts = useCallback(async (charId: string) => {
-    if (!charId) return;
-    setEngineMode(getCharacterMemoryMode(charId));
-    const c = await countPalaceByCharacter(charId);
-    setCounts(c);
-  }, []);
-
-  useEffect(() => {
-    const chars = loadCharacters().map((c) => ({ id: c.id, name: c.name, avatar: c.avatar ?? undefined }));
-    setCharacters(chars);
-    if (chars.length > 0 && !selectedId) {
-      setSelectedId(chars[0].id);
-    }
-  }, [selectedId]);
-
-  useEffect(() => {
-    if (selectedId) void refreshCounts(selectedId);
-  }, [selectedId, refreshCounts]);
-
-  const selected = characters.find((c) => c.id === selectedId) ?? null;
-
-  const handleModeSwitch = (mode: MemoryEngineMode) => {
-    if (!selected) return;
-    setCharacterMemoryMode(selected.id, mode);
-    setEngineMode(mode);
-    notify("ok", `已将「${selected.name}」的聊天记忆引擎切换为：${MODE_LABELS[mode]}`);
-  };
-
-  const handleReset = async () => {
-    if (!selected) return;
-    if (!window.confirm(`确定清空「${selected.name}」在新记忆宫殿中的所有数据吗？（不会影响旧复杂记忆）`)) {
-      return;
-    }
-    await deletePalaceCharacterAll(selected.id);
-    clearPalaceMigrationState(selected.id);
-    await refreshCounts(selected.id);
-    notify("ok", "已清空该角色的记忆宫殿数据");
-  };
-
-  return (
-    <div className="cm-explorer">
-      <div className="cm-toolbar">
-        <div className="cm-character-select">
-          <span className="cm-toolbar-label">角色</span>
-          <div className="cm-character-chips" role="listbox" aria-label="选择角色">
-            {characters.length === 0 && <span className="cm-meta-text">暂无角色</span>}
-            {characters.map((c) => {
-              const active = c.id === selectedId;
-              return (
-                <button
-                  key={c.id}
-                  type="button"
-                  role="option"
-                  aria-selected={active}
-                  className={`cm-char-chip${active ? " is-active" : ""}`}
-                  onClick={() => setSelectedId(c.id)}
-                >
-                  <span className="cm-char-avatar">
-                    {c.avatar ? (
-                      <img src={c.avatar} alt={c.name} loading="lazy" />
-                    ) : (
-                      <span className="cm-char-fallback">{c.name.slice(0, 1).toUpperCase()}</span>
-                    )}
-                  </span>
-                  <span className="cm-char-name">{c.name}</span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {selected && (
-          <button
-            type="button"
-            className="ui-btn ui-btn-danger ts-12 cm-toolbar-reset"
-            onClick={() => void handleReset()}
-          >
-            <Trash2 size={14} /> 清空宫殿库
-          </button>
-        )}
-
-        <div className="cm-tabs" role="tablist">
-          {TABS.map(({ id, label, icon: Icon }) => (
-            <button
-              key={id}
-              type="button"
-              role="tab"
-              aria-selected={tab === id}
-              className={`cm-tab ${tab === id ? "is-active" : ""}`}
-              onClick={() => setTab(id)}
-            >
-              <Icon size={15} strokeWidth={1.8} />
-              <span>{label}</span>
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {notice && (
-        <div
-          className="ts-12 px-3 py-2 rounded-lg mb-3 flex items-center justify-between"
-          style={{
-            background: notice.kind === "ok" ? "rgba(47,158,151,0.14)" : "rgba(220,76,76,0.14)",
-            border: `1px solid ${notice.kind === "ok" ? "rgba(47,158,151,0.4)" : "rgba(220,76,76,0.4)"}`,
-          }}
-        >
-          <span>{notice.text}</span>
-          <button type="button" className="ui-bare-btn ts-12 opacity-70" onClick={() => setNotice(null)}>
-            关闭
-          </button>
-        </div>
-      )}
-
-      {selected && (
-        <div className="p-3 rounded-xl mb-3 space-y-2" style={{ background: "var(--c-card, rgba(255,255,255,0.04))", border: "1px solid var(--c-border, rgba(255,255,255,0.1))" }}>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="ts-12">
-              <strong>当前聊天模式：</strong>
-              <span style={{ color: "var(--c-icon-active, #2F9E97)" }}>{MODE_LABELS[engineMode]}</span>
-              {counts && (
-                <span className="ml-2 opacity-70">
-                  节点 {counts.nodes} · 盒 {counts.boxes} · 有效状态 {counts.activeStates} · 门牌 {counts.plates} · 牵挂/期盼 {counts.activeTensions} · 日记 {counts.dailies}
-                </span>
-              )}
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {(["native", "complex", "palace"] as MemoryEngineMode[]).map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  onClick={() => handleModeSwitch(m)}
-                  className={`ui-btn ts-12 ${engineMode === m ? "ui-btn-primary" : ""}`}
-                >
-                  {MODE_LABELS[m]}
-                </button>
-              ))}
-            </div>
-          </div>
-          {engineMode !== "palace" && (
-            <div className="ts-12 opacity-75">
-              💡 你现在可以放心在下方运行 180+ 天「一键迁移」；迁移期间前台仍正常使用「{MODE_LABELS[engineMode]}」聊天，互不干扰。等明早跑完再切过来即可！
-            </div>
-          )}
-        </div>
-      )}
-
-      {!selected ? (
-        <div className="cm-empty">
-          <Sparkles size={28} strokeWidth={1.5} />
-          <p>请先创建一个角色，再使用记忆宫殿。</p>
-        </div>
-      ) : (
-        <div className="cm-tab-body">
-          {tab === "migration" && (
-            <MigrationPanel
-              characterId={selected.id}
-              characterName={selected.name}
-              notify={notify}
-              onUpdated={() => void refreshCounts(selected.id)}
-            />
-          )}
-          {tab === "plates" && (
-            <PlatesAndStatesPanel
-              characterId={selected.id}
-              characterName={selected.name}
-              notify={notify}
-              onUpdated={() => void refreshCounts(selected.id)}
-            />
-          )}
-          {tab === "boxes" && (
-            <BoxesAndNodesPanel
-              characterId={selected.id}
-              characterName={selected.name}
-              notify={notify}
-            />
-          )}
-          {tab === "emotion" && (
-            <EmotionAndDailyPanel
-              characterId={selected.id}
-              notify={notify}
-              onUpdated={() => void refreshCounts(selected.id)}
-            />
-          )}
-          {tab === "receipts" && <RecallReceiptsPanel characterId={selected.id} notify={notify} />}
-          {tab === "config" && <ConfigPanel characterId={selected.id} notify={notify} />}
-          {tab === "feed" && <FeedAuditPanel notify={notify} />}
-        </div>
-      )}
-    </div>
-  );
+function splitTokens(raw: string): string[] {
+  return raw
+    .split(/[,，、\n]/u)
+    .map((x) => x.trim())
+    .filter(Boolean);
 }
 
-// ── 1. 一键迁移面板 ──
-function MigrationPanel({
-  characterId,
-  characterName,
-  notify,
-  onUpdated,
-}: {
-  characterId: string;
-  characterName: string;
-  notify: (kind: "ok" | "err", text: string) => void;
-  onUpdated: () => void;
-}) {
-  const [days, setDays] = useState<number>(0);
-  const [rangeStart, setRangeStart] = useState("");
-  const [rangeEnd, setRangeEnd] = useState("");
-  const [wipeFirst, setWipeFirst] = useState(false);
-  const [state, setState] = useState<PalaceMigrationState | null>(() => getPalaceMigrationState(characterId));
-  const [previewDates, setPreviewDates] = useState<number>(0);
+export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
+  const [theme, setTheme] = useState<PalaceTheme>(() => {
+    if (typeof window === "undefined") return "night";
+    return localStorage.getItem(THEME_STORAGE_KEY) === "day" ? "day" : "night";
+  });
+  const [viewMode, setViewMode] = useState<ViewMode>(() => {
+    if (typeof window === "undefined") return "canvas";
+    return localStorage.getItem(VIEW_STORAGE_KEY) === "directory" ? "directory" : "canvas";
+  });
+  const [dirTab, setDirTab] = useState<DirectoryTab>("plates_lint");
 
-  useEffect(() => {
-    setState(getPalaceMigrationState(characterId));
-    setPreviewDates(
-      computePalaceMigrationDates(characterId, days, {
-        start: rangeStart || undefined,
-        end: rangeEnd || undefined,
-      }).length,
-    );
-  }, [characterId, days, rangeStart, rangeEnd]);
+  const [characters, setCharacters] = useState<Character[]>([]);
+  const [characterId, setCharacterId] = useState<string>("");
+  const [engineMode, setEngineMode] = useState<MemoryEngineMode>("complex");
 
-  useEffect(() => {
-    if (state?.status !== "running") return;
-    // 页面重新打开时若处于 running 状态，自动续推驱动循环
-    void drivePalaceMigration(characterId, characterName);
-    const timer = setInterval(() => {
-      const next = getPalaceMigrationState(characterId);
-      setState(next);
-      onUpdated();
-    }, 1500);
-    return () => clearInterval(timer);
-  }, [characterId, characterName, state?.status, onUpdated]);
+  // Core data stores
+  const [loading, setLoading] = useState(false);
+  const [banner, setBanner] = useState<string>("");
+  const [searchQuery, setSearchQuery] = useState<string>("");
+  const [addModalOpen, setAddModalOpen] = useState(false);
 
-  const handleStart = async () => {
-    const res = await startPalaceMigration(characterId, characterName, {
-      days,
-      range: rangeStart || rangeEnd ? { start: rangeStart || undefined, end: rangeEnd || undefined } : undefined,
-      wipeBeforeStart: wipeFirst,
-    });
-    if (!res.success) {
-      notify("err", res.error || "启动迁移失败");
-      return;
-    }
-    setState(res.state ?? null);
-    notify("ok", "已启动后台迁移（按天正序整理中，可安心挂机或切换回前台聊天）");
-  };
-
-  const pct =
-    state && state.totalDays > 0 ? Math.min(100, Math.round((state.doneDays / state.totalDays) * 100)) : 0;
-
-  return (
-    <div className="space-y-3 ts-12">
-      <div className="p-3 rounded-xl space-y-2.5" style={{ background: "var(--c-card, rgba(255,255,255,0.04))", border: "1px solid var(--c-border, rgba(255,255,255,0.1))" }}>
-        <div className="font-semibold flex items-center gap-1.5">
-          <Rocket size={15} /> 180+ 天历史一键迁移（时间正序 · 断点续跑）
-        </div>
-        <div className="flex flex-wrap gap-1.5">
-          {[
-            { label: "最近 30 天", val: 30 },
-            { label: "最近 90 天", val: 90 },
-            { label: "全量（180+天）", val: 0 },
-          ].map((opt) => (
-            <button
-              key={opt.val}
-              type="button"
-              onClick={() => setDays(opt.val)}
-              className={`ui-btn ts-12 ${days === opt.val ? "ui-btn-primary" : ""}`}
-            >
-              {opt.label}
-            </button>
-          ))}
-        </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-          <label className="space-y-1">
-            <span className="opacity-70">可选起始日（YYYY-MM-DD）</span>
-            <Input value={rangeStart} onChange={(e) => setRangeStart(e.target.value)} placeholder="如 2026-06-01" />
-          </label>
-          <label className="space-y-1">
-            <span className="opacity-70">可选结束日（YYYY-MM-DD）</span>
-            <Input value={rangeEnd} onChange={(e) => setRangeEnd(e.target.value)} placeholder="留空表示到今天" />
-          </label>
-        </div>
-        <label className="flex items-center gap-2 cursor-pointer">
-          <Toggle checked={wipeFirst} onChange={setWipeFirst} />
-          <span>开始前清空该角色现有宫殿数据（重头洗）</span>
-        </label>
-        <div className="opacity-75">预计整理天数：<b>{previewDates}</b> 个活跃日（复用「复杂记忆生成 API + Embedding API」）</div>
-        <div className="flex flex-wrap gap-2">
-          {state?.status !== "running" ? (
-            <button type="button" className="ui-btn ui-btn-primary ts-12" onClick={() => void handleStart()}>
-              <Play size={14} /> 开始一键迁移
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="ui-btn ts-12"
-              onClick={() => {
-                pausePalaceMigration(characterId);
-                setState(getPalaceMigrationState(characterId));
-              }}
-            >
-              <Pause size={14} /> 暂停
-            </button>
-          )}
-          {state?.status === "paused" && (
-            <button
-              type="button"
-              className="ui-btn ui-btn-primary ts-12"
-              onClick={() => {
-                resumePalaceMigration(characterId, characterName);
-                setState(getPalaceMigrationState(characterId));
-              }}
-            >
-              <Play size={14} /> 从断点继续
-            </button>
-          )}
-        </div>
-      </div>
-
-      {state && (
-        <div className="p-3 rounded-xl space-y-2" style={{ background: "var(--c-card, rgba(255,255,255,0.04))", border: "1px solid var(--c-border, rgba(255,255,255,0.1))" }}>
-          <div className="flex items-center justify-between">
-            <span>
-              状态：<b>{state.status === "running" ? "整理中…" : state.status === "paused" ? "已暂停" : state.status === "done" ? "已完成 ✅" : "空闲"}</b>
-              {state.currentDate ? ` · 当前处理 ${state.currentDate}` : ""}
-            </span>
-            <span>
-              {state.doneDays} / {state.totalDays} 天（{pct}%）
-            </span>
-          </div>
-          <div className="w-full h-2 rounded-full overflow-hidden" style={{ background: "rgba(255,255,255,0.08)" }}>
-            <div
-              className="h-full transition-all"
-              style={{ width: `${pct}%`, background: "var(--c-icon-active, #2F9E97)" }}
-            />
-          </div>
-          {state.error && <div style={{ color: "var(--c-warning, #d08770)" }}>最近提示：{state.error}</div>}
-          {state.failedDates.length > 0 && (
-            <div style={{ color: "var(--c-danger, #e06c75)" }}>
-              跳过/失败日期（可在投喂审计查看原因）：{state.failedDates.join("、")}
-            </div>
-          )}
-          {state.report && (
-            <div className="opacity-85">
-              成果报告：节点 {state.report.nodes} 条 · 事件盒 {state.report.boxes} 个 · 门牌 {state.report.platesUpdated} 条 · 状态 {state.report.states} 条 · 日记 {state.report.dailies} 篇
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
-// ── 2. 常驻门牌 + 时效状态板 ──
-function PlatesAndStatesPanel({
-  characterId,
-  characterName,
-  notify,
-  onUpdated,
-}: {
-  characterId: string;
-  characterName: string;
-  notify: (kind: "ok" | "err", text: string) => void;
-  onUpdated: () => void;
-}) {
   const [plates, setPlates] = useState<PalacePlate[]>([]);
   const [states, setStates] = useState<PalaceStateItem[]>([]);
-  const [newEntity, setNewEntity] = useState("");
-  const [newState, setNewState] = useState("");
-  const [newAffects, setNewAffects] = useState("");
-  const [newDays, setNewDays] = useState("30");
-  const [digestBusy, setDigestBusy] = useState(false);
-  const [lintBusy, setLintBusy] = useState(false);
-  const [lintIssues, setLintIssues] = useState<PalaceLintIssue[] | null>(null);
+  const [boxes, setBoxes] = useState<PalaceEventBox[]>([]);
+  const [nodes, setNodes] = useState<PalaceNode[]>([]);
+  const [tensions, setTensions] = useState<PalaceTensionItem[]>([]);
+  const [dailies, setDailies] = useState<PalaceDaily[]>([]);
+  const [emotion, setEmotion] = useState<PalaceEmotionState | null>(null);
+  const [communities, setCommunities] = useState<PalaceCommunity[]>([]);
+  const [digestReports, setDigestReports] = useState<PalaceDigestReport[]>([]);
+  const [receipts, setReceipts] = useState<PalaceRecallReceipt[]>([]);
+  const [audits, setAudits] = useState<PalaceFeedAuditEntry[]>([]);
+  const [migration, setMigration] = useState<PalaceMigrationState | null>(null);
+  const [config, setConfig] = useState<PalaceConfig>(() => loadPalaceConfig());
+  const [counts, setCounts] = useState({
+    plates: 0,
+    activeStates: 0,
+    boxes: 0,
+    nodes: 0,
+    dailies: 0,
+    activeTensions: 0,
+  });
 
-  const reload = useCallback(async () => {
-    const [p, s] = await Promise.all([loadPalacePlates(characterId), loadPalaceStates(characterId)]);
-    setPlates(p);
-    setStates(s);
+  // Linter & pipeline action state
+  const [lintIssues, setLintIssues] = useState<PalaceLintIssue[]>([]);
+  const [busyAction, setBusyAction] = useState<string>("");
+  const [migDays, setMigDays] = useState<number>(config.migrationDefaultDays ?? 0);
+  const [migStart, setMigStart] = useState<string>("");
+  const [migEnd, setMigEnd] = useState<string>("");
+  const [migWipe, setMigWipe] = useState<boolean>(false);
+  const [confirmWipeChar, setConfirmWipeChar] = useState<boolean>(false);
+
+  // Directory inline editing state
+  const [editingKey, setEditingKey] = useState<string | null>(null);
+  const [editTitle, setEditTitle] = useState("");
+  const [editBody, setEditBody] = useState("");
+  const [editEntities, setEditEntities] = useState("");
+  const [editAffects, setEditAffects] = useState("");
+  const [editKeywords, setEditKeywords] = useState("");
+  const [editValidUntil, setEditValidUntil] = useState("");
+  const [editStatus, setEditStatus] = useState("");
+  const [addingRoom, setAddingRoom] = useState<PalacePlateRoom | null>(null);
+  const [newRoomEntryText, setNewRoomEntryText] = useState("");
+
+  const currentCharacter = useMemo(
+    () => characters.find((c) => c.id === characterId) || null,
+    [characters, characterId],
+  );
+  const characterName = currentCharacter?.name || "角色";
+
+  // Load characters once on mount
+  useEffect(() => {
+    const chars = loadCharacters();
+    setCharacters(chars);
+    if (chars.length > 0 && !characterId) {
+      setCharacterId(chars[0].id);
+    }
+  }, [characterId]);
+
+  // Persist theme & view
+  const changeTheme = (next: PalaceTheme) => {
+    setTheme(next);
+    if (typeof window !== "undefined") localStorage.setItem(THEME_STORAGE_KEY, next);
+  };
+
+  const changeView = (next: ViewMode) => {
+    setViewMode(next);
+    if (typeof window !== "undefined") localStorage.setItem(VIEW_STORAGE_KEY, next);
+  };
+
+  const refreshData = useCallback(async () => {
+    if (!characterId) return;
+    setLoading(true);
+    try {
+      setEngineMode(getCharacterMemoryMode(characterId));
+      const [
+        pList,
+        sList,
+        bList,
+        nList,
+        tList,
+        dList,
+        em,
+        commList,
+        repList,
+        cnt,
+      ] = await Promise.all([
+        loadPalacePlates(characterId),
+        loadPalaceStates(characterId),
+        loadPalaceBoxes(characterId),
+        loadPalaceNodes(characterId),
+        loadPalaceTensions(characterId),
+        loadPalaceDailies(characterId),
+        loadPalaceEmotion(characterId),
+        loadPalaceCommunities(characterId),
+        loadPalaceDigestReports(characterId),
+        countPalaceByCharacter(characterId),
+      ]);
+      setPlates(pList);
+      setStates(sList.slice().sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)));
+      setBoxes(bList.slice().sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt)));
+      setNodes(nList.slice().sort((a, b) => b.timestamp.localeCompare(a.timestamp)));
+      setTensions(tList.slice().sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)));
+      setDailies(dList.slice().sort((a, b) => b.date.localeCompare(a.date)));
+      setEmotion(em);
+      setCommunities(commList);
+      setDigestReports(repList.slice().sort((a, b) => b.date.localeCompare(a.date)));
+      setCounts(cnt);
+      setReceipts(loadPalaceRecallReceipts(characterId));
+      setAudits(getPalaceFeedAudit().filter((a) => a.characterId === characterId));
+      setMigration(getPalaceMigrationState(characterId));
+    } finally {
+      setLoading(false);
+    }
   }, [characterId]);
 
   useEffect(() => {
-    void reload();
-  }, [reload]);
+    refreshData();
+  }, [refreshData]);
 
-  const handleAddState = async () => {
-    if (!newEntity.trim() || !newState.trim()) return;
-    const nowIso = new Date().toISOString();
-    const d = Number(newDays);
-    const validUntil = Number.isFinite(d) && d > 0 ? new Date(Date.now() + d * 86_400_000).toISOString() : null;
-    const item: PalaceStateItem = {
-      id: `pstate_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      characterId,
-      entity: newEntity.trim(),
-      state: newState.trim(),
-      affects: newAffects.split(/[,，、\s]+/).map((x) => x.trim()).filter(Boolean),
-      triggerKeywords: [newEntity.trim(), ...newAffects.split(/[,，、\s]+/).map((x) => x.trim()).filter(Boolean)],
-      validFrom: nowIso,
-      validUntil,
-      status: "active",
-      createdAt: nowIso,
-      updatedAt: nowIso,
+  // Poll migration progress while running & resume unfinished migration driver
+  useEffect(() => {
+    if (!characterId || migration?.status !== "running") return;
+    void drivePalaceMigration(characterId, characterName);
+    const timer = setInterval(() => {
+      setMigration(getPalaceMigrationState(characterId));
+      void refreshData();
+    }, 3500);
+    return () => clearInterval(timer);
+  }, [characterId, characterName, migration?.status, refreshData]);
+
+  // Re-embedding helper when editing boxes or nodes
+  const withBoxEmbeddings = useCallback(async (box: PalaceEventBox): Promise<PalaceEventBox> => {
+    const cfg = loadPalaceConfig();
+    if (!cfg.vectorRecallEnabled) return box;
+    const embCfg = resolveAuxiliaryApiConfig("embeddingApiConfigId");
+    if (!embCfg || !resolveEmbeddingModel(embCfg)) return box;
+    const [sEmb, iEmb] = await Promise.all([
+      generateEmbedding(box.summary, embCfg).catch(() => null),
+      generateEmbedding(`${box.title} ${box.entities.join(" ")} ${box.tags.join(" ")}`, embCfg).catch(() => null),
+    ]);
+    return {
+      ...box,
+      summaryEmbedding: sEmb ?? box.summaryEmbedding,
+      indexEmbedding: iEmb ?? box.indexEmbedding,
     };
-    await savePalaceState(item);
-    setNewEntity("");
-    setNewState("");
-    setNewAffects("");
-    await reload();
-    onUpdated();
-    notify("ok", "已写入时效状态板");
+  }, []);
+
+  const withNodeEmbeddings = useCallback(async (node: PalaceNode): Promise<PalaceNode> => {
+    const cfg = loadPalaceConfig();
+    if (!cfg.vectorRecallEnabled) return node;
+    const embCfg = resolveAuxiliaryApiConfig("embeddingApiConfigId");
+    if (!embCfg || !resolveEmbeddingModel(embCfg)) return node;
+    const idxText = node.content.slice(0, 80);
+    const [cEmb, iEmb] = await Promise.all([
+      generateEmbedding(node.content, embCfg).catch(() => null),
+      generateEmbedding(`${idxText} ${node.entities.join(" ")} ${node.keywords.join(" ")}`, embCfg).catch(() => null),
+    ]);
+    return {
+      ...node,
+      indexText: idxText,
+      contentEmbedding: cEmb ?? node.contentEmbedding,
+      indexEmbedding: iEmb ?? node.indexEmbedding,
+    };
+  }, []);
+
+  // Unified CRUD handlers (shared between StarSeaCanvas & Directory)
+  const handleSavePlate = useCallback(
+    async (plate: PalacePlate) => {
+      await savePalacePlate(plate);
+      await mirrorPalaceCoreToFloat(characterId).catch(() => {});
+      await refreshData();
+      setBanner("已更新铭牌条目。");
+    },
+    [characterId, refreshData],
+  );
+
+  const handleSaveState = useCallback(
+    async (item: PalaceStateItem) => {
+      await savePalaceState(item);
+      await mirrorPalaceCoreToFloat(characterId).catch(() => {});
+      await refreshData();
+      setBanner(`已更新时效状态「${item.entity}」。`);
+    },
+    [characterId, refreshData],
+  );
+
+  const handleDeleteState = useCallback(
+    async (id: string) => {
+      await deletePalaceState(id);
+      await mirrorPalaceCoreToFloat(characterId).catch(() => {});
+      await refreshData();
+      setBanner("已移除该时效状态。");
+    },
+    [characterId, refreshData],
+  );
+
+  const handleSaveBox = useCallback(
+    async (box: PalaceEventBox) => {
+      const updated = await withBoxEmbeddings(box);
+      await savePalaceBox(updated);
+      await refreshData();
+      setBanner(`已保存事件盒「${box.title}」。`);
+    },
+    [refreshData, withBoxEmbeddings],
+  );
+
+  const handleDeleteBox = useCallback(
+    async (id: string) => {
+      await deletePalaceBox(id);
+      await refreshData();
+      setBanner("已移除该事件盒。");
+    },
+    [refreshData],
+  );
+
+  const handleSaveNode = useCallback(
+    async (node: PalaceNode) => {
+      const updated = await withNodeEmbeddings(node);
+      await savePalaceNode(updated);
+      await mirrorPalaceNodeToFloat(updated).catch(() => {});
+      await refreshData();
+      setBanner("已更新记忆片段。");
+    },
+    [refreshData, withNodeEmbeddings],
+  );
+
+  const handleDeleteNode = useCallback(
+    async (id: string) => {
+      await deletePalaceNode(id);
+      await refreshData();
+      setBanner("已移除该记忆片段。");
+    },
+    [refreshData],
+  );
+
+  const handleSaveTension = useCallback(
+    async (item: PalaceTensionItem) => {
+      await savePalaceTension(item);
+      await refreshData();
+      setBanner("已更新牵挂与期盼。");
+    },
+    [refreshData],
+  );
+
+  const handleDeleteTension = useCallback(
+    async (id: string) => {
+      await deletePalaceTension(id);
+      await refreshData();
+      setBanner("已移除该条牵挂或期盼。");
+    },
+    [refreshData],
+  );
+
+  const handleDeleteDaily = useCallback(
+    async (id: string) => {
+      await deletePalaceDaily(id);
+      await refreshData();
+      setBanner("已移除该日日记。");
+    },
+    [refreshData],
+  );
+
+  // Mode Switch
+  const handleSwitchMode = (nextMode: MemoryEngineMode) => {
+    if (!characterId) return;
+    setCharacterMemoryMode(characterId, nextMode);
+    setEngineMode(nextMode);
+    setBanner(`已将「${characterName}」切换至 ${MODE_LABELS[nextMode]}。`);
   };
 
-  const handleManualDigest = async () => {
-    setDigestBusy(true);
+  // Search matching helper
+  const q = searchQuery.trim().toLowerCase();
+  const matchesQuery = useCallback(
+    (...parts: Array<string | string[] | undefined>) => {
+      if (!q) return true;
+      for (const p of parts) {
+        if (Array.isArray(p)) {
+          if (p.some((item) => item.toLowerCase().includes(q))) return true;
+        } else if (typeof p === "string" && p.toLowerCase().includes(q)) {
+          return true;
+        }
+      }
+      return false;
+    },
+    [q],
+  );
+
+  // Preset Context Preview
+  const presetContext = useMemo(() => {
+    if (!characterId) return null;
     try {
-      const res = await runPalaceDailyAndDigestion(characterId, characterName, dateString(0));
-      if (res.success) {
-        await reload();
-        onUpdated();
-        notify("ok", "已完成一次认知消化与门牌整理");
-      } else {
-        notify("err", res.error || "认知消化失败");
+      return buildPalaceCharacterContext(characterId);
+    } catch {
+      return null;
+    }
+  }, [characterId]);
+
+  const plannedMigrationDates = useMemo(() => {
+    if (!characterId) return [];
+    return computePalaceMigrationDates(characterId, migDays, {
+      start: migStart || undefined,
+      end: migEnd || undefined,
+    });
+  }, [characterId, migDays, migEnd, migStart]);
+
+  // Actions in Directory tools
+  const handleRunLint = async () => {
+    if (!characterId || busyAction) return;
+    setBusyAction("lint");
+    try {
+      const res = await runPalaceMemoryLinter(characterId, characterName);
+      if (!res.success) setBanner(res.error || "体检执行失败。");
+      else {
+        setLintIssues(res.issues);
+        setBanner(
+          res.issues.length === 0
+            ? "记忆体检完成，当前认知之间没有明显打架。"
+            : `记忆体检完成，发现 ${res.issues.length} 处潜在矛盾或过时条目。`,
+        );
       }
     } finally {
-      setDigestBusy(false);
+      setBusyAction("");
+    }
+  };
+
+  const handleApplyLintFix = async (issue: PalaceLintIssue) => {
+    if (!characterId || busyAction) return;
+    setBusyAction(issue.id);
+    try {
+      const ok = await applyPalaceLintFix(characterId, issue);
+      if (ok) {
+        setLintIssues((prev) => prev.filter((x) => x.id !== issue.id));
+        await refreshData();
+        setBanner("已执行一键修复并刷新状态。");
+      } else {
+        setBanner("该条建议为人工提示型，请直接点击对应条目手动修订。");
+      }
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleRunReflection = async () => {
+    if (!characterId || busyAction) return;
+    setBusyAction("reflect");
+    try {
+      const res = await runPalaceDeepReflection(characterId, characterName);
+      await refreshData();
+      setBanner(
+        res.success
+          ? `深层沉思完成：新增 ${res.linksAdded} 条跨节点关联，聚合 ${res.communitiesCount} 个生活主题社区。`
+          : res.error || "深层沉思失败。",
+      );
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleRunDailyDigestion = async () => {
+    if (!characterId || busyAction) return;
+    setBusyAction("daily");
+    try {
+      const today = dateString(0);
+      const res = await runPalaceDailyAndDigestion(characterId, characterName, today);
+      await refreshData();
+      setBanner(
+        res.success
+          ? `已完成 ${today} 的日记、门牌演进与睡前认知消化。`
+          : res.error || "整理日记与消化失败。",
+      );
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleStartMigration = async () => {
+    if (!characterId || busyAction) return;
+    setBusyAction("migrate");
+    try {
+      const res = await startPalaceMigration(characterId, characterName, {
+        days: migDays,
+        range: { start: migStart || undefined, end: migEnd || undefined },
+        wipeBeforeStart: migWipe,
+      });
+      setMigration(res.state ?? getPalaceMigrationState(characterId));
+      setBanner(
+        res.success
+          ? "已启动历史记忆后台回放迁移；即使不切换前台模式也会安稳推进。"
+          : res.error || "启动迁移失败。",
+      );
+    } finally {
+      setBusyAction("");
     }
   };
 
   return (
-    <div className="space-y-4 ts-12">
-      <div className="p-3 rounded-xl space-y-2" style={{ background: "var(--c-card, rgba(255,255,255,0.04))", border: "1px solid var(--c-border, rgba(255,255,255,0.1))" }}>
-        <div className="font-semibold flex items-center justify-between">
-          <span>⏳ 时效状态板（带到期日 · 压制过时建议）</span>
-        </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-          <Input value={newEntity} onChange={(e) => setNewEntity(e.target.value)} placeholder="实体（如 校门口小吃摊）" />
-          <Input value={newAffects} onChange={(e) => setNewAffects(e.target.value)} placeholder="影响词（如 土豆粉, 蛋炒饭）" />
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <Input
-            className="flex-1"
-            value={newState}
-            onChange={(e) => setNewState(e.target.value)}
-            placeholder="现状描述（如 管控暂停出摊一个月）"
-          />
-          <Input style={{ width: 90 }} value={newDays} onChange={(e) => setNewDays(e.target.value)} placeholder="有效天数" />
-          <button type="button" className="ui-btn ui-btn-primary ts-12" onClick={() => void handleAddState()}>
-            <Plus size={14} /> 添加约束
-          </button>
-        </div>
-        <div className="space-y-1.5 pt-1">
-          {states.length === 0 && <div className="opacity-60">暂无时效状态记录</div>}
-          {states.map((s) => (
-            <div key={s.id} className="p-2 rounded-lg flex items-start justify-between gap-2" style={{ background: "rgba(255,255,255,0.03)", border: "1px solid var(--c-border, rgba(255,255,255,0.08))" }}>
-              <div>
-                <div>
-                  <b>【{s.entity}】</b> {s.state}{" "}
-                  <span className="opacity-70">
-                    ({s.status === "active" ? "生效中" : s.status}
-                    {s.validUntil ? ` · 至 ${s.validUntil.slice(0, 10)}` : ""})
-                  </span>
-                </div>
-                {s.affects.length > 0 && <div className="opacity-65">影响偏好：{s.affects.join("、")}</div>}
-              </div>
-              <button
-                type="button"
-                className="ui-bare-btn opacity-70"
-                onClick={async () => {
-                  await deletePalaceState(s.id);
-                  await reload();
-                  onUpdated();
-                }}
-              >
-                <Trash2 size={14} />
-              </button>
+    <div className="mp-root" data-theme={theme}>
+      {/* Editorial Top Bar */}
+      <header className="mp-header">
+        <div className="flex items-center gap-2.5 min-w-0">
+          {onBack && (
+            <button type="button" onClick={onBack} className="mp-btn px-2 py-1" title="返回">
+              <ArrowLeft className="w-3.5 h-3.5" strokeWidth={1.35} />
+            </button>
+          )}
+          <div className="min-w-0">
+            <div className="mp-kicker">MEMORY PALACE · SANCTUM</div>
+            <div className="flex items-center gap-2">
+              <h2 className="mp-serif text-base font-medium truncate">记忆宫殿</h2>
+              <span className="mp-badge mp-badge-accent">{MODE_LABELS[engineMode]}</span>
             </div>
-          ))}
+          </div>
         </div>
-      </div>
 
-      <div className="p-3 rounded-xl space-y-2.5" style={{ background: "var(--c-card, rgba(255,255,255,0.04))", border: "1px solid var(--c-border, rgba(255,255,255,0.1))" }}>
-        <div className="flex items-center justify-between">
-          <span className="font-semibold">🪧 常驻门牌（每轮免搜直注）</span>
-          <button type="button" className="ui-btn ts-12" disabled={digestBusy} onClick={() => void handleManualDigest()}>
-            {digestBusy ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />} 立即认知消化
-          </button>
-        </div>
-        {(["user", "self", "bond", "shared_jokes"] as PalacePlateRoom[]).map((room) => {
-          const plate = plates.find((p) => p.room === room);
-          return (
-            <div key={room} className="p-2 rounded-lg space-y-1" style={{ background: "rgba(255,255,255,0.03)" }}>
-              <div className="font-semibold">{PLATE_LABELS[room]}（{plate?.entries.length ?? 0} 条）</div>
-              {(!plate || plate.entries.length === 0) && <div className="opacity-60">暂无内容</div>}
-              {plate?.entries.map((e) => (
-                <div key={e.id} className="flex items-start justify-between gap-2 opacity-90">
-                  <span>• {e.text} <span className="opacity-50">(印证 {e.sourceCount} 次)</span></span>
-                  <button
-                    type="button"
-                    className="ui-bare-btn opacity-60"
-                    onClick={async () => {
-                      await savePalacePlate({
-                        ...plate,
-                        entries: plate.entries.filter((x) => x.id !== e.id),
-                        updatedAt: new Date().toISOString(),
-                      });
-                      await reload();
-                      onUpdated();
-                    }}
-                  >
-                    <Trash2 size={12} />
-                  </button>
-                </div>
-              ))}
-            </div>
-          );
-        })}
-      </div>
-
-      {/* Phase 3 · 记忆矛盾体检官 */}
-      <div className="p-3 rounded-xl space-y-2" style={{ background: "var(--c-card, rgba(255,255,255,0.04))", border: "1px solid var(--c-border, rgba(255,255,255,0.1))" }}>
-        <div className="flex items-center justify-between gap-2">
-          <span className="font-semibold">🩺 记忆矛盾体检（Memory Linter）</span>
-          <button
-            type="button"
-            className="ui-btn ui-btn-primary ts-12"
-            disabled={lintBusy}
-            onClick={async () => {
-              setLintBusy(true);
-              try {
-                const res = await runPalaceMemoryLinter(characterId, characterName);
-                if (!res.success) {
-                  notify("err", res.error || "体检失败");
-                } else {
-                  setLintIssues(res.issues);
-                  notify("ok", res.issues.length === 0 ? "太棒了，暂未发现明显矛盾！" : `发现 ${res.issues.length} 处潜在冲突`);
-                }
-              } finally {
-                setLintBusy(false);
-              }
+        <div className="mp-header-controls">
+          {/* Character Select */}
+          <select
+            className="mp-select w-auto min-w-[120px]"
+            value={characterId}
+            onChange={(e) => {
+              setCharacterId(e.target.value);
+              setLintIssues([]);
+              setEditingKey(null);
             }}
           >
-            {lintBusy ? <Loader2 size={14} className="animate-spin" /> : <ShieldAlert size={14} />} 开始体检
-          </button>
-        </div>
-        {lintIssues && lintIssues.length === 0 && (
-          <div className="opacity-75">✅ 当前门牌、状态板与活跃事件盒逻辑一致，没有冲突。</div>
-        )}
-        {lintIssues && lintIssues.map((issue) => (
-          <div key={issue.id} className="p-2 rounded bg-black/15 space-y-1">
-            <div className="font-semibold">
-              {issue.severity === "high" ? "🔴 高危冲突" : "🟡 建议排查"} · {issue.description}
-            </div>
-            <div className="opacity-75">建议：{issue.suggestion}</div>
-            {issue.action !== "note_only" && (
+            {characters.map((ch) => (
+              <option key={ch.id} value={ch.id}>
+                {ch.name}
+              </option>
+            ))}
+          </select>
+
+          {/* 3-way Engine Switcher */}
+          <div className="mp-seg" role="group" aria-label="记忆系统切换">
+            {(["native", "complex", "palace"] as MemoryEngineMode[]).map((mode) => (
               <button
+                key={mode}
                 type="button"
-                className="ui-btn ts-12"
-                onClick={async () => {
-                  const ok = await applyPalaceLintFix(characterId, issue);
-                  if (ok) {
-                    setLintIssues((prev) => (prev ? prev.filter((x) => x.id !== issue.id) : null));
-                    await reload();
-                    onUpdated();
-                    notify("ok", "已应用修复");
-                  } else {
-                    notify("err", "未找到对应条目，请手动在上方检查");
-                  }
-                }}
+                onClick={() => handleSwitchMode(mode)}
+                className={`mp-seg-btn ${engineMode === mode ? "is-active" : ""}`}
               >
-                一键修复
+                {MODE_LABELS[mode]}
               </button>
-            )}
+            ))}
           </div>
-        ))}
-      </div>
-    </div>
-  );
-}
 
-// ── 3. 事件盒网 + 关联沉思主题群面板 ──
-function BoxesAndNodesPanel({
-  characterId,
-  characterName,
-  notify,
-}: {
-  characterId: string;
-  characterName: string;
-  notify: (kind: "ok" | "err", text: string) => void;
-}) {
-  const [boxes, setBoxes] = useState<PalaceEventBox[]>([]);
-  const [nodes, setNodes] = useState<PalaceNode[]>([]);
-  const [communities, setCommunities] = useState<PalaceCommunity[]>([]);
-  const [openBoxId, setOpenBoxId] = useState<string | null>(null);
-  const [reflectBusy, setReflectBusy] = useState(false);
-
-  const reload = useCallback(async () => {
-    const [b, n, c] = await Promise.all([
-      loadPalaceBoxes(characterId),
-      loadPalaceNodes(characterId),
-      loadPalaceCommunities(characterId),
-    ]);
-    setBoxes(b);
-    setNodes(n);
-    setCommunities(c);
-  }, [characterId]);
-
-  useEffect(() => {
-    void reload();
-  }, [reload]);
-
-  const nodeMap = new Map(nodes.map((n) => [n.id, n]));
-
-  return (
-    <div className="space-y-2.5 ts-12">
-      <div className="p-3 rounded-xl space-y-2" style={{ background: "var(--c-card, rgba(255,255,255,0.04))", border: "1px solid var(--c-border, rgba(255,255,255,0.1))" }}>
-        <div className="flex items-center justify-between gap-2">
-          <span className="font-semibold">🕸️ 主题社区大群（关联沉思产物 · {communities.length} 群）</span>
-          <button
-            type="button"
-            className="ui-btn ts-12"
-            disabled={reflectBusy}
-            onClick={async () => {
-              setReflectBusy(true);
-              try {
-                const res = await runPalaceDeepReflection(characterId, characterName, { recentLimit: 12 });
-                if (res.success) {
-                  await reload();
-                  notify("ok", `关联沉思完成：新增深层连线 ${res.linksAdded} 条 · 归类主题群 ${res.communitiesCount} 个`);
-                } else {
-                  notify("err", res.error || "关联沉思失败");
-                }
-              } finally {
-                setReflectBusy(false);
-              }
-            }}
-          >
-            {reflectBusy ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />} 立即关联沉思
-          </button>
-        </div>
-        {communities.length === 0 && <div className="opacity-60">暂无主题群（迁移每 7 天或点击上方按钮自动梳理）</div>}
-        {communities.map((c) => (
-          <div key={c.id} className="p-2 rounded bg-black/15 space-y-0.5">
-            <div className="font-semibold">🌐 {c.title} <span className="opacity-60">({c.boxIds.length} 个事件盒)</span></div>
-            <div className="opacity-85">{c.summary}</div>
-          </div>
-        ))}
-      </div>
-
-      {boxes.length === 0 && <div className="opacity-65 p-4 text-center">暂无事件盒（完成迁移或聊天沉淀后会自动生成）</div>}
-      {boxes.map((box) => {
-        const isOpen = openBoxId === box.id;
-        return (
-          <div key={box.id} className="p-3 rounded-xl space-y-1.5" style={{ background: "var(--c-card, rgba(255,255,255,0.04))", border: "1px solid var(--c-border, rgba(255,255,255,0.1))" }}>
+          {/* Theme Switcher (Night Milky Way <-> Day Horology) */}
+          <div className="mp-seg" role="group" aria-label="昼夜主题">
             <button
               type="button"
-              className="w-full text-left flex items-center justify-between gap-2 ui-bare-btn"
-              onClick={() => setOpenBoxId(isOpen ? null : box.id)}
+              onClick={() => changeTheme("night")}
+              className={`mp-seg-btn ${theme === "night" ? "is-active" : ""}`}
             >
-              <span className="font-semibold">
-                📦 {box.title} <span className="opacity-60">({box.status === "active" ? "活跃" : "休眠"} · {box.nodeIds.length} 片段)</span>
-              </span>
-              <span className="opacity-60">{box.lastActiveAt.slice(0, 10)}</span>
+              <Moon className="w-3.5 h-3.5" strokeWidth={1.35} />
+              <span>黑夜星海</span>
             </button>
-            <div className="opacity-85 leading-relaxed">{box.summary}</div>
-            {box.entities.length > 0 && <div className="opacity-60">实体：{box.entities.join(" · ")}</div>}
-            {isOpen && (
-              <div className="pt-2 space-y-1.5 border-t border-white/10">
-                {box.nodeIds.map((nid) => {
-                  const n = nodeMap.get(nid);
-                  if (!n) return null;
+            <button
+              type="button"
+              onClick={() => changeTheme("day")}
+              className={`mp-seg-btn ${theme === "day" ? "is-active" : ""}`}
+            >
+              <Sun className="w-3.5 h-3.5" strokeWidth={1.35} />
+              <span>白昼钟表</span>
+            </button>
+          </div>
+
+          {/* View Switcher (Star Sea Canvas <-> Directory Table) */}
+          <div className="mp-seg" role="group" aria-label="视图切换">
+            <button
+              type="button"
+              onClick={() => changeView("canvas")}
+              className={`mp-seg-btn ${viewMode === "canvas" ? "is-active" : ""}`}
+            >
+              <Orbit className="w-3.5 h-3.5" strokeWidth={1.35} />
+              <span>星海图谱</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => changeView("directory")}
+              className={`mp-seg-btn ${viewMode === "directory" ? "is-active" : ""}`}
+            >
+              <TableProperties className="w-3.5 h-3.5" strokeWidth={1.35} />
+              <span>目录表格</span>
+            </button>
+          </div>
+
+          <AddStarTriggerButton onClick={() => setAddModalOpen(true)} />
+
+          <button
+            type="button"
+            onClick={() => refreshData()}
+            disabled={loading}
+            className="mp-btn px-2"
+            title="刷新记忆库"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.35} />
+          </button>
+        </div>
+      </header>
+
+      {/* Background Migration Safety Notice */}
+      {engineMode !== "palace" && (
+        <div
+          className="mp-subcard flex flex-wrap items-center justify-between gap-2 text-xs"
+          style={{ borderColor: "var(--mp-border-strong)" }}
+        >
+          <span>
+            当前前台仍由「{MODE_LABELS[engineMode]}」驱动主聊天；你可先在后台完成 180 天记忆梳理与校对，随时无损切换回「记忆宫殿」。
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              changeView("directory");
+              setDirTab("migration");
+            }}
+            className="mp-btn py-1 px-2.5 text-[11px]"
+          >
+            打开一键迁移
+          </button>
+        </div>
+      )}
+
+      {/* Status Notice Banner */}
+      {banner && (
+        <div className="mp-subcard flex items-center justify-between gap-2 text-xs">
+          <span style={{ color: "var(--mp-accent)" }}>{banner}</span>
+          <button type="button" onClick={() => setBanner("")} className="mp-btn py-0.5 px-2 text-[11px]">
+            收起
+          </button>
+        </div>
+      )}
+
+      {/* Mood Continuum & Atlas Summary Strip */}
+      <div className="mp-card flex flex-wrap items-center justify-between gap-2.5 py-2">
+        <div className="flex flex-wrap items-center gap-3 text-xs">
+          <div className="flex items-center gap-1.5">
+            <Activity className="w-3.5 h-3.5" strokeWidth={1.35} style={{ color: "var(--mp-accent)" }} />
+            <span className="mp-serif">长期心境连续体</span>
+          </div>
+          {emotion ? (
+            <>
+              <span className="mp-badge">愉悦 {emotion.valence.toFixed(2)}</span>
+              <span className="mp-badge">唤醒 {emotion.arousal.toFixed(2)}</span>
+              <span className="mp-badge">亲密 {emotion.closeness.toFixed(2)}</span>
+              {emotion.moodNote && (
+                <span className="text-xs truncate max-w-md" style={{ color: "var(--mp-muted)" }}>
+                  「{emotion.moodNote}」
+                </span>
+              )}
+            </>
+          ) : (
+            <span className="text-xs" style={{ color: "var(--mp-muted)" }}>
+              暂无情绪基线，首轮提炼或睡前消化后自动建立
+            </span>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="mp-badge">铭牌 {counts.plates}</span>
+          <span className="mp-badge mp-badge-conflict">生效状态 {counts.activeStates}</span>
+          <span className="mp-badge">事件盒 {counts.boxes}</span>
+          <span className="mp-badge">片段 {counts.nodes}</span>
+          <span className="mp-badge">牵挂期盼 {counts.activeTensions}</span>
+          <span className="mp-badge">日记 {counts.dailies}</span>
+        </div>
+      </div>
+
+      {/* VIEW A: Star Sea / Horology Canvas */}
+      {viewMode === "canvas" ? (
+        <StarSeaCanvas
+          theme={theme}
+          plates={plates}
+          states={states}
+          boxes={boxes}
+          nodes={nodes}
+          tensions={tensions}
+          dailies={dailies}
+          communities={communities}
+          onSavePlate={handleSavePlate}
+          onSaveState={handleSaveState}
+          onDeleteState={handleDeleteState}
+          onSaveBox={handleSaveBox}
+          onDeleteBox={handleDeleteBox}
+          onSaveNode={handleSaveNode}
+          onDeleteNode={handleDeleteNode}
+          onSaveTension={handleSaveTension}
+          onDeleteTension={handleDeleteTension}
+          onDeleteDaily={handleDeleteDaily}
+          onOpenAddModal={() => setAddModalOpen(true)}
+        />
+      ) : (
+        /* VIEW B: Editorial Directory & Management Suite */
+        <div className="space-y-3">
+          {/* Search + Tabs */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="relative flex-1 max-w-md">
+              <Search
+                className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                strokeWidth={1.35}
+                style={{ color: "var(--mp-muted)" }}
+              />
+              <input
+                className="mp-input pl-8"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="检索铭牌、时效状态、事件盒、片段或牵挂…"
+              />
+            </div>
+
+            <div className="mp-tab-strip">
+              {(
+                [
+                  ["plates_lint", "门牌与体检", ShieldCheck],
+                  ["boxes_mesh", "事件盒网", Layers],
+                  ["emotion_daily", "情绪与日记", BookOpen],
+                  ["receipts", "召回回执", FileSearch],
+                  ["migration", "一键迁移", Clock],
+                  ["config_preset", "配置与预设", SlidersHorizontal],
+                  ["audit", "投喂审计", Terminal],
+                ] as Array<[DirectoryTab, string, React.ComponentType<{ className?: string; strokeWidth?: number }>]>
+              ).map(([tabKey, label, Icon]) => (
+                <button
+                  key={tabKey}
+                  type="button"
+                  onClick={() => setDirTab(tabKey)}
+                  className={`mp-tab ${dirTab === tabKey ? "is-active" : ""}`}
+                >
+                  <Icon className="w-3.5 h-3.5" strokeWidth={1.35} />
+                  <span>{label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* TAB 1: Plates, Temporal State Ledger & Linter */}
+          {dirTab === "plates_lint" && (
+            <div className="space-y-3">
+              {/* Memory Linter */}
+              <div className="mp-card space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="mp-kicker">MEMORY LINTER · 认知矛盾体检官</div>
+                    <h3 className="mp-serif text-sm">检查常驻铭牌、时效状态板与活跃事件盒是否互相打架</h3>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleRunLint}
+                    disabled={busyAction === "lint"}
+                    className="mp-btn mp-btn-primary"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" strokeWidth={1.4} />
+                    <span>{busyAction === "lint" ? "体检中..." : "开始全面体检"}</span>
+                  </button>
+                </div>
+
+                {lintIssues.length > 0 && (
+                  <div className="space-y-2 pt-1">
+                    {lintIssues.map((issue) => (
+                      <div key={issue.id} className="mp-subcard flex flex-wrap items-start justify-between gap-2 text-xs">
+                        <div className="space-y-1 flex-1 min-w-[200px]">
+                          <div className="flex items-center gap-1.5">
+                            <span className={`mp-badge ${issue.severity === "high" ? "mp-badge-conflict" : ""}`}>
+                              {issue.severity === "high" ? "高冲突" : "提醒"}
+                            </span>
+                            <span className="font-medium">{issue.description}</span>
+                          </div>
+                          {issue.suggestion && (
+                            <div style={{ color: "var(--mp-muted)" }}>建议：{issue.suggestion}</div>
+                          )}
+                        </div>
+                        {issue.action !== "note_only" && (
+                          <button
+                            type="button"
+                            onClick={() => handleApplyLintFix(issue)}
+                            disabled={busyAction === issue.id}
+                            className="mp-btn py-1 px-2.5"
+                          >
+                            {busyAction === issue.id ? "修复中..." : "一键修复"}
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Temporal State Ledger */}
+              <div className="mp-card space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="mp-kicker">TEMPORAL STATE LEDGER · 时效状态板</div>
+                    <h3 className="mp-serif text-sm">带期限或条件约束的现实变化（优先压制旧喜好误推荐）</h3>
+                  </div>
+                  <span className="mp-badge">{states.length} 条</span>
+                </div>
+
+                {states.filter((s) => matchesQuery(s.entity, s.state, s.affects, s.triggerKeywords)).length === 0 ? (
+                  <div className="text-xs py-2" style={{ color: "var(--mp-muted)" }}>
+                    暂无匹配的时效状态条目。
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                    {states
+                      .filter((s) => matchesQuery(s.entity, s.state, s.affects, s.triggerKeywords))
+                      .map((st) => {
+                        const isEdit = editingKey === `state:${st.id}`;
+                        return (
+                          <div key={st.id} className="mp-subcard space-y-1.5 text-xs">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span
+                                  className={`mp-badge ${st.status === "active" ? "mp-badge-conflict" : ""}`}
+                                >
+                                  {st.status}
+                                </span>
+                                <span className="mp-serif font-medium truncate">{st.entity}</span>
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (isEdit) {
+                                      setEditingKey(null);
+                                    } else {
+                                      setEditingKey(`state:${st.id}`);
+                                      setEditTitle(st.entity);
+                                      setEditBody(st.state);
+                                      setEditAffects(st.affects.join("、"));
+                                      setEditKeywords(st.triggerKeywords.join("、"));
+                                      setEditValidUntil(st.validUntil ? st.validUntil.slice(0, 10) : "");
+                                      setEditStatus(st.status);
+                                    }
+                                  }}
+                                  className="mp-btn py-0.5 px-2 text-[11px]"
+                                >
+                                  <Edit3 className="w-3 h-3" strokeWidth={1.35} />
+                                  <span>{isEdit ? "收起" : "编辑"}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteState(st.id)}
+                                  className="mp-btn mp-btn-danger py-0.5 px-1.5"
+                                >
+                                  <Trash2 className="w-3 h-3" strokeWidth={1.35} />
+                                </button>
+                              </div>
+                            </div>
+
+                            {isEdit ? (
+                              <div className="space-y-1.5 pt-1">
+                                <input className="mp-input" value={editTitle} onChange={(e) => setEditTitle(e.target.value)} />
+                                <textarea rows={2} className="mp-textarea" value={editBody} onChange={(e) => setEditBody(e.target.value)} />
+                                <input className="mp-input" value={editAffects} onChange={(e) => setEditAffects(e.target.value)} placeholder="影响范围（顿号分隔）" />
+                                <input className="mp-input" value={editKeywords} onChange={(e) => setEditKeywords(e.target.value)} placeholder="触发关键词（顿号分隔）" />
+                                <div className="grid grid-cols-2 gap-1.5">
+                                  <input type="date" className="mp-input" value={editValidUntil} onChange={(e) => setEditValidUntil(e.target.value)} />
+                                  <select className="mp-select" value={editStatus} onChange={(e) => setEditStatus(e.target.value)}>
+                                    <option value="active">active (生效)</option>
+                                    <option value="suspended">suspended (暂停)</option>
+                                    <option value="expired">expired (到期)</option>
+                                  </select>
+                                </div>
+                                <div className="flex justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      await handleSaveState({
+                                        ...st,
+                                        entity: editTitle.trim() || st.entity,
+                                        state: editBody.trim() || st.state,
+                                        affects: splitTokens(editAffects),
+                                        triggerKeywords: splitTokens(editKeywords),
+                                        validUntil: editValidUntil.trim() ? `${editValidUntil.trim()}T23:59:59.000Z` : null,
+                                        status: (editStatus as PalaceStateStatus) || st.status,
+                                        updatedAt: new Date().toISOString(),
+                                      });
+                                      setEditingKey(null);
+                                    }}
+                                    className="mp-btn mp-btn-primary py-1 px-2.5"
+                                  >
+                                    <Check className="w-3 h-3" strokeWidth={1.5} />
+                                    <span>保存</span>
+                                  </button>
+                                </div>
+                              </div>
+                            ) : (
+                              <>
+                                <div className="leading-relaxed">{st.state}</div>
+                                <div className="flex flex-wrap gap-1 text-[11px]" style={{ color: "var(--mp-muted)" }}>
+                                  <span>{st.validUntil ? `至 ${st.validUntil.slice(0, 10)}` : "长期生效"}</span>
+                                  {st.affects.length > 0 && <span>· 影响：{st.affects.join("、")}</span>}
+                                </div>
+                              </>
+                            )}
+                          </div>
+                        );
+                      })}
+                  </div>
+                )}
+              </div>
+
+              {/* Four Room Plates */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {(["user", "self", "bond", "shared_jokes"] as PalacePlateRoom[]).map((room) => {
+                  const plate = plates.find((p) => p.room === room);
+                  const entries = (plate?.entries || []).filter((en) => matchesQuery(en.text));
                   return (
-                    <div key={nid} className="p-2 rounded bg-black/15 space-y-0.5">
-                      <div className="opacity-60">[{n.date}] 关联边 {n.links.length} 条 · 索引：{n.indexText}</div>
-                      <div>{n.content}</div>
+                    <div key={room} className="mp-card space-y-2">
+                      <div className="flex items-center justify-between gap-2 pb-1.5" style={{ borderBottom: "1px solid var(--mp-border)" }}>
+                        <span className="mp-serif text-sm">{ROOM_LABELS[room]}</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAddingRoom(addingRoom === room ? null : room);
+                            setNewRoomEntryText("");
+                          }}
+                          className="mp-btn py-0.5 px-2 text-[11px]"
+                        >
+                          {addingRoom === room ? "取消" : "+ 刻录条文"}
+                        </button>
+                      </div>
+
+                      {addingRoom === room && (
+                        <div className="mp-subcard space-y-1.5">
+                          <textarea
+                            rows={2}
+                            className="mp-textarea"
+                            value={newRoomEntryText}
+                            onChange={(e) => setNewRoomEntryText(e.target.value)}
+                            placeholder="输入常驻认知条文…"
+                          />
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const txt = newRoomEntryText.trim();
+                                if (!txt || !characterId) return;
+                                const nowIso = new Date().toISOString();
+                                const entry = {
+                                  id: `pplate_${room}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                                  text: txt,
+                                  firstLearnedAt: nowIso,
+                                  sourceCount: 1,
+                                  updatedAt: nowIso,
+                                };
+                                await handleSavePlate({
+                                  id: plate?.id ?? `plate_${characterId}_${room}`,
+                                  characterId,
+                                  room,
+                                  entries: plate ? [...plate.entries, entry] : [entry],
+                                  updatedAt: nowIso,
+                                });
+                                setAddingRoom(null);
+                                setNewRoomEntryText("");
+                              }}
+                              className="mp-btn mp-btn-primary py-1 px-2.5 text-[11px]"
+                            >
+                              写入铭牌
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {entries.length === 0 ? (
+                        <div className="text-xs py-1" style={{ color: "var(--mp-muted)" }}>
+                          暂无条目
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5">
+                          {entries.map((entry) => {
+                            const eKey = `plate:${room}:${entry.id}`;
+                            const isEdit = editingKey === eKey;
+                            return (
+                              <div key={entry.id} className="mp-subcard text-xs space-y-1">
+                                {isEdit ? (
+                                  <div className="space-y-1.5">
+                                    <textarea rows={2} className="mp-textarea" value={editBody} onChange={(e) => setEditBody(e.target.value)} />
+                                    <div className="flex justify-end gap-1">
+                                      <button type="button" onClick={() => setEditingKey(null)} className="mp-btn py-0.5 px-2 text-[11px]">取消</button>
+                                      <button
+                                        type="button"
+                                        onClick={async () => {
+                                          if (!plate) return;
+                                          const nowIso = new Date().toISOString();
+                                          await handleSavePlate({
+                                            ...plate,
+                                            entries: plate.entries.map((x) =>
+                                              x.id === entry.id ? { ...x, text: editBody.trim() || x.text, updatedAt: nowIso } : x,
+                                            ),
+                                            updatedAt: nowIso,
+                                          });
+                                          setEditingKey(null);
+                                        }}
+                                        className="mp-btn mp-btn-primary py-0.5 px-2 text-[11px]"
+                                      >
+                                        保存
+                                      </button>
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <div className="flex items-start justify-between gap-2">
+                                    <div className="space-y-0.5 flex-1">
+                                      <div className="leading-relaxed">{entry.text}</div>
+                                      <div className="text-[11px]" style={{ color: "var(--mp-muted)" }}>
+                                        印证 {entry.sourceCount} 次 · 始见 {entry.firstLearnedAt.slice(0, 10)}
+                                      </div>
+                                    </div>
+                                    <div className="flex items-center gap-1 shrink-0">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setEditingKey(eKey);
+                                          setEditBody(entry.text);
+                                        }}
+                                        className="mp-btn py-0.5 px-1.5"
+                                        title="编辑"
+                                      >
+                                        <Edit3 className="w-3 h-3" strokeWidth={1.35} />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={async () => {
+                                          if (!plate) return;
+                                          await handleSavePlate({
+                                            ...plate,
+                                            entries: plate.entries.filter((x) => x.id !== entry.id),
+                                            updatedAt: new Date().toISOString(),
+                                          });
+                                        }}
+                                        className="mp-btn mp-btn-danger py-0.5 px-1.5"
+                                        title="删除"
+                                      >
+                                        <Trash2 className="w-3 h-3" strokeWidth={1.35} />
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
               </div>
-            )}
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
-// ── 4. 情绪连续体 + 阁楼/窗台 + 消化日志 + 日记 ──
-function EmotionAndDailyPanel({
-  characterId,
-  notify,
-  onUpdated,
-}: {
-  characterId: string;
-  notify: (kind: "ok" | "err", text: string) => void;
-  onUpdated: () => void;
-}) {
-  const [emotion, setEmotion] = useState<PalaceEmotionState | null>(null);
-  const [tensions, setTensions] = useState<PalaceTensionItem[]>([]);
-  const [dailies, setDailies] = useState<PalaceDaily[]>([]);
-  const [reports, setReports] = useState<PalaceDigestReport[]>([]);
-
-  const reload = useCallback(async () => {
-    const [e, t, d, r] = await Promise.all([
-      loadPalaceEmotion(characterId),
-      loadPalaceTensions(characterId),
-      loadPalaceDailies(characterId),
-      loadPalaceDigestReports(characterId),
-    ]);
-    setEmotion(e);
-    setTensions(t);
-    setDailies(d.slice().reverse());
-    setReports(r);
-  }, [characterId]);
-
-  useEffect(() => {
-    void reload();
-  }, [reload]);
-
-  return (
-    <div className="space-y-3 ts-12">
-      <div className="p-3 rounded-xl space-y-1" style={{ background: "var(--c-card, rgba(255,255,255,0.04))", border: "1px solid var(--c-border, rgba(255,255,255,0.1))" }}>
-        <div className="font-semibold flex items-center gap-1.5"><Activity size={14} /> 心境连续体（跨天余温）</div>
-        {emotion ? (
-          <>
-            <div>效价 {emotion.valence.toFixed(2)} · 唤醒 {emotion.arousal.toFixed(2)} · 亲密 {emotion.closeness.toFixed(2)}</div>
-            <div className="opacity-85">{emotion.moodNote || "暂无独白"}</div>
-          </>
-        ) : (
-          <div className="opacity-60">暂无心境记录</div>
-        )}
-      </div>
-
-      <div className="p-3 rounded-xl space-y-2" style={{ background: "var(--c-card, rgba(255,255,255,0.04))", border: "1px solid var(--c-border, rgba(255,255,255,0.1))" }}>
-        <div className="font-semibold">🏚️ 阁楼（牵挂/心结）& 🪟 窗台（期盼/约定）</div>
-        {tensions.length === 0 && <div className="opacity-60">暂无活跃条目</div>}
-        {tensions.map((t) => (
-          <div key={t.id} className="p-2 rounded bg-black/15 flex items-start justify-between gap-2">
-            <div>
-              <span>{t.kind === "attic" ? "🏚️ 牵挂" : "🪟 期盼"} · </span>
-              <span>{t.content}</span>
-              <span className="ml-2 opacity-60">[{t.status}]</span>
             </div>
-            <div className="flex gap-1 shrink-0">
-              {t.status === "active" && (
+          )}
+
+          {/* TAB 2: EventBoxes & Nodes + Deep Reflection Communities */}
+          {dirTab === "boxes_mesh" && (
+            <div className="space-y-3">
+              <div className="mp-card space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="mp-kicker">DEEP REFLECTION · 关联沉思与主题社区</div>
+                    <h3 className="mp-serif text-sm">主动思考新旧事件之间的因果与情绪隐喻</h3>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleRunReflection}
+                    disabled={busyAction === "reflect"}
+                    className="mp-btn mp-btn-primary"
+                  >
+                    <Cpu className="w-3.5 h-3.5" strokeWidth={1.4} />
+                    <span>{busyAction === "reflect" ? "沉思连线中..." : "执行关联沉思"}</span>
+                  </button>
+                </div>
+
+                {communities.length > 0 && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                    {communities.map((comm) => (
+                      <div key={comm.id} className="mp-subcard text-xs space-y-1">
+                        <div className="mp-serif font-medium" style={{ color: "var(--mp-accent)" }}>
+                          {comm.title}（{comm.boxIds.length} 盒）
+                        </div>
+                        <div style={{ color: "var(--mp-muted)" }}>{comm.summary}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* EventBoxes List */}
+              {boxes.filter((b) => matchesQuery(b.title, b.summary, b.entities, b.tags)).length === 0 ? (
+                <div className="mp-card text-xs py-6 text-center" style={{ color: "var(--mp-muted)" }}>
+                  暂无匹配的事件盒。
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {boxes
+                    .filter((b) => matchesQuery(b.title, b.summary, b.entities, b.tags))
+                    .map((box) => {
+                      const childNodes = nodes.filter((n) => n.boxId === box.id);
+                      const isEdit = editingKey === `box:${box.id}`;
+                      return (
+                        <div key={box.id} className="mp-card space-y-2 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className={`mp-badge ${box.status === "active" ? "mp-badge-accent" : ""}`}>
+                                {box.status === "active" ? "活跃" : "休眠"}
+                              </span>
+                              <span className="mp-serif text-sm font-medium truncate">{box.title}</span>
+                              <span style={{ color: "var(--mp-muted)" }}>
+                                ({childNodes.length} 片段 · 更新 {box.lastActiveAt.slice(0, 10)})
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (isEdit) {
+                                    setEditingKey(null);
+                                  } else {
+                                    setEditingKey(`box:${box.id}`);
+                                    setEditTitle(box.title);
+                                    setEditBody(box.summary);
+                                    setEditEntities(box.entities.join("、"));
+                                    setEditStatus(box.status);
+                                  }
+                                }}
+                                className="mp-btn py-0.5 px-2 text-[11px]"
+                              >
+                                <Edit3 className="w-3 h-3" strokeWidth={1.35} />
+                                <span>{isEdit ? "收起" : "编辑盒"}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteBox(box.id)}
+                                className="mp-btn mp-btn-danger py-0.5 px-1.5"
+                              >
+                                <Trash2 className="w-3 h-3" strokeWidth={1.35} />
+                              </button>
+                            </div>
+                          </div>
+
+                          {isEdit ? (
+                            <div className="mp-subcard space-y-1.5">
+                              <input className="mp-input" value={editTitle} onChange={(e) => setEditTitle(e.target.value)} />
+                              <textarea rows={3} className="mp-textarea" value={editBody} onChange={(e) => setEditBody(e.target.value)} />
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                <input className="mp-input" value={editEntities} onChange={(e) => setEditEntities(e.target.value)} placeholder="关联实体（顿号分隔）" />
+                                <select className="mp-select" value={editStatus} onChange={(e) => setEditStatus(e.target.value)}>
+                                  <option value="active">active (活跃)</option>
+                                  <option value="dormant">dormant (休眠)</option>
+                                </select>
+                              </div>
+                              <div className="flex justify-end">
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await handleSaveBox({
+                                      ...box,
+                                      title: editTitle.trim() || box.title,
+                                      summary: editBody.trim() || box.summary,
+                                      entities: splitTokens(editEntities),
+                                      status: editStatus === "dormant" ? "dormant" : "active",
+                                      updatedAt: new Date().toISOString(),
+                                    });
+                                    setEditingKey(null);
+                                  }}
+                                  className="mp-btn mp-btn-primary py-1 px-2.5"
+                                >
+                                  保存并重建向量
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <>
+                              <div className="leading-relaxed">{box.summary}</div>
+                              {box.entities.length > 0 && (
+                                <div className="flex flex-wrap gap-1">
+                                  {box.entities.map((ent) => (
+                                    <span key={ent} className="mp-badge">{ent}</span>
+                                  ))}
+                                </div>
+                              )}
+                            </>
+                          )}
+
+                          {childNodes.length > 0 && (
+                            <div className="space-y-1.5 pt-1" style={{ borderTop: "1px solid var(--mp-border)" }}>
+                              {childNodes.map((cn) => {
+                                const nEdit = editingKey === `node:${cn.id}`;
+                                return (
+                                  <div key={cn.id} className="mp-subcard space-y-1">
+                                    {nEdit ? (
+                                      <div className="space-y-1.5">
+                                        <textarea rows={2} className="mp-textarea" value={editBody} onChange={(e) => setEditBody(e.target.value)} />
+                                        <input className="mp-input" value={editEntities} onChange={(e) => setEditEntities(e.target.value)} placeholder="关联实体（顿号分隔）" />
+                                        <div className="flex justify-end gap-1">
+                                          <button type="button" onClick={() => setEditingKey(null)} className="mp-btn py-0.5 px-2 text-[11px]">取消</button>
+                                          <button
+                                            type="button"
+                                            onClick={async () => {
+                                              await handleSaveNode({
+                                                ...cn,
+                                                content: editBody.trim() || cn.content,
+                                                entities: splitTokens(editEntities),
+                                              });
+                                              setEditingKey(null);
+                                            }}
+                                            className="mp-btn mp-btn-primary py-0.5 px-2 text-[11px]"
+                                          >
+                                            保存片段
+                                          </button>
+                                        </div>
+                                      </div>
+                                    ) : (
+                                      <div className="flex items-start justify-between gap-2">
+                                        <div className="flex-1 leading-relaxed">
+                                          <span style={{ color: "var(--mp-accent)" }}>[{cn.date}] </span>
+                                          {cn.content}
+                                          {cn.links.length > 0 && (
+                                            <span className="ml-2 text-[11px]" style={{ color: "var(--mp-muted)" }}>
+                                              · {cn.links.length} 条深层连线
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div className="flex items-center gap-1 shrink-0">
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setEditingKey(`node:${cn.id}`);
+                                              setEditBody(cn.content);
+                                              setEditEntities(cn.entities.join("、"));
+                                            }}
+                                            className="mp-btn py-0.5 px-1.5"
+                                          >
+                                            <Edit3 className="w-3 h-3" strokeWidth={1.35} />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => handleDeleteNode(cn.id)}
+                                            className="mp-btn mp-btn-danger py-0.5 px-1.5"
+                                          >
+                                            <Trash2 className="w-3 h-3" strokeWidth={1.35} />
+                                          </button>
+                                        </div>
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 3: Emotion, Tensions & Dailies */}
+          {dirTab === "emotion_daily" && (
+            <div className="space-y-3">
+              {/* Tensions (Attic / Windowsill) */}
+              <div className="mp-card space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="mp-kicker">ATTIC &amp; WINDOWSILL · 未落牵挂与美好期盼</div>
+                    <h3 className="mp-serif text-sm">情绪张力清单（共 {tensions.length} 条）</h3>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleRunDailyDigestion}
+                    disabled={busyAction === "daily"}
+                    className="mp-btn mp-btn-primary"
+                  >
+                    <BookOpen className="w-3.5 h-3.5" strokeWidth={1.4} />
+                    <span>{busyAction === "daily" ? "整理中..." : "整理今日日记与睡前消化"}</span>
+                  </button>
+                </div>
+
+                {tensions.filter((t) => matchesQuery(t.content, t.relatedEntities)).length === 0 ? (
+                  <div className="text-xs py-2" style={{ color: "var(--mp-muted)" }}>
+                    暂无牵挂或期盼记录。
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                    {tensions
+                      .filter((t) => matchesQuery(t.content, t.relatedEntities))
+                      .map((tn) => {
+                        const isEdit = editingKey === `tension:${tn.id}`;
+                        return (
+                          <div key={tn.id} className="mp-subcard text-xs space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5">
+                                <span className={`mp-badge ${tn.kind === "windowsill" ? "mp-badge-accent" : "mp-badge-conflict"}`}>
+                                  {tn.kind === "attic" ? "阁楼牵挂" : "窗台期盼"}
+                                </span>
+                                <span className="mp-badge">{tn.status}</span>
+                              </div>
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (isEdit) {
+                                      setEditingKey(null);
+                                    } else {
+                                      setEditingKey(`tension:${tn.id}`);
+                                      setEditBody(tn.content);
+                                      setEditEntities(tn.relatedEntities.join("、"));
+                                      setEditStatus(tn.status);
+                                    }
+                                  }}
+                                  className="mp-btn py-0.5 px-2 text-[11px]"
+                                >
+                                  {isEdit ? "收起" : "编辑"}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteTension(tn.id)}
+                                  className="mp-btn mp-btn-danger py-0.5 px-1.5"
+                                >
+                                  <Trash2 className="w-3 h-3" strokeWidth={1.35} />
+                                </button>
+                              </div>
+                            </div>
+                            {isEdit ? (
+                              <div className="space-y-1.5">
+                                <textarea rows={2} className="mp-textarea" value={editBody} onChange={(e) => setEditBody(e.target.value)} />
+                                <div className="grid grid-cols-2 gap-1.5">
+                                  <input className="mp-input" value={editEntities} onChange={(e) => setEditEntities(e.target.value)} placeholder="关联线索" />
+                                  <select className="mp-select" value={editStatus} onChange={(e) => setEditStatus(e.target.value)}>
+                                    <option value="active">active</option>
+                                    <option value="resolved">resolved</option>
+                                    <option value="fulfilled">fulfilled</option>
+                                    <option value="disappointed">disappointed</option>
+                                    <option value="faded">faded</option>
+                                  </select>
+                                </div>
+                                <div className="flex justify-end">
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      await handleSaveTension({
+                                        ...tn,
+                                        content: editBody.trim() || tn.content,
+                                        relatedEntities: splitTokens(editEntities),
+                                        status: (editStatus as PalaceTensionStatus) || tn.status,
+                                        updatedAt: new Date().toISOString(),
+                                      });
+                                      setEditingKey(null);
+                                    }}
+                                    className="mp-btn mp-btn-primary py-1 px-2.5"
+                                  >
+                                    保存
+                                  </button>
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="leading-relaxed">{tn.content}</div>
+                            )}
+                          </div>
+                        );
+                      })}
+                  </div>
+                )}
+              </div>
+
+              {/* Dailies */}
+              <div className="mp-card space-y-2">
+                <div className="mp-kicker">DAILY CHRONICLE · 每日第一人称日记 ({dailies.length})</div>
+                {dailies.filter((d) => matchesQuery(d.date, d.content)).length === 0 ? (
+                  <div className="text-xs py-2" style={{ color: "var(--mp-muted)" }}>
+                    暂无日记记录。
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {dailies
+                      .filter((d) => matchesQuery(d.date, d.content))
+                      .map((d) => (
+                        <div key={d.id} className="mp-subcard text-xs space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="mp-serif font-medium" style={{ color: "var(--mp-accent)" }}>
+                              {d.date}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteDaily(d.id)}
+                              className="mp-btn mp-btn-danger py-0.5 px-1.5"
+                            >
+                              <Trash2 className="w-3 h-3" strokeWidth={1.35} />
+                            </button>
+                          </div>
+                          <div className="leading-relaxed whitespace-pre-wrap">{d.content}</div>
+                        </div>
+                      ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Digest Reports */}
+              {digestReports.length > 0 && (
+                <div className="mp-card space-y-2">
+                  <div className="mp-kicker">DIGESTION REPORTS · 睡前认知消化记录</div>
+                  <div className="space-y-1.5">
+                    {digestReports.slice(0, 10).map((rep) => (
+                      <div key={rep.id} className="mp-subcard text-xs flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-medium">{rep.date}</span>
+                        <span style={{ color: "var(--mp-muted)" }}>
+                          铭牌更新 {rep.platesUpdated} · 过期状态 {rep.expiredStatesCount} · 休眠盒 {rep.dormantBoxesCount}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 4: Recall Receipts */}
+          {dirTab === "receipts" && (
+            <div className="mp-card space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="mp-kicker">RECALL RECEIPTS · 本轮召回回执</div>
+                  <h3 className="mp-serif text-sm">查看每轮对话往角色脑海里注入了什么</h3>
+                </div>
                 <button
                   type="button"
-                  className="ui-btn ts-12"
-                  onClick={async () => {
-                    await savePalaceTension({
-                      ...t,
-                      status: t.kind === "attic" ? "resolved" : "fulfilled",
-                      updatedAt: new Date().toISOString(),
-                    });
-                    await reload();
-                    onUpdated();
-                    notify("ok", "已标记完成");
+                  onClick={() => {
+                    clearPalaceRecallReceipts(characterId);
+                    setReceipts([]);
                   }}
+                  className="mp-btn mp-btn-danger py-1 px-2.5 text-xs"
                 >
-                  了结
+                  清空回执
                 </button>
-              )}
-              <button
-                type="button"
-                className="ui-bare-btn opacity-60"
-                onClick={async () => {
-                  await deletePalaceTension(t.id);
-                  await reload();
-                  onUpdated();
-                }}
-              >
-                <Trash2 size={13} />
-              </button>
-            </div>
-          </div>
-        ))}
-      </div>
-
-      <div className="p-3 rounded-xl space-y-2" style={{ background: "var(--c-card, rgba(255,255,255,0.04))", border: "1px solid var(--c-border, rgba(255,255,255,0.1))" }}>
-        <div className="font-semibold">🌙 睡前认知消化日志（最近 {reports.length} 次）</div>
-        {reports.length === 0 && <div className="opacity-60">暂无消化记录</div>}
-        {reports.slice(0, 12).map((r) => (
-          <div key={r.id} className="p-2 rounded bg-black/15 space-y-0.5">
-            <div className="font-semibold">{r.date} · {r.summary}</div>
-            {r.moodNote && <div className="opacity-75">睡前心境：{r.moodNote}</div>}
-          </div>
-        ))}
-      </div>
-
-      <div className="p-3 rounded-xl space-y-2" style={{ background: "var(--c-card, rgba(255,255,255,0.04))", border: "1px solid var(--c-border, rgba(255,255,255,0.1))" }}>
-        <div className="font-semibold flex items-center gap-1.5"><BookOpen size={14} /> 每日日记（{dailies.length} 篇）</div>
-        {dailies.slice(0, 15).map((d) => (
-          <div key={d.id} className="p-2 rounded bg-black/15 space-y-1">
-            <div className="font-semibold">{d.date} {d.moodSummary ? `· ${d.moodSummary}` : ""}</div>
-            <div className="opacity-85 whitespace-pre-wrap">{d.content}</div>
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-// ── 4.5 召回回执面板（Phase 3） ──
-function RecallReceiptsPanel({
-  characterId,
-  notify,
-}: {
-  characterId: string;
-  notify: (kind: "ok" | "err", text: string) => void;
-}) {
-  const [receipts, setReceipts] = useState<PalaceRecallReceipt[]>(() => loadPalaceRecallReceipts(characterId));
-
-  useEffect(() => {
-    setReceipts(loadPalaceRecallReceipts(characterId));
-  }, [characterId]);
-
-  return (
-    <div className="space-y-2.5 ts-12">
-      <div className="flex items-center justify-between">
-        <span className="opacity-75">最近 {receipts.length} 轮对话的记忆注入回执</span>
-        <div className="flex gap-2">
-          <button type="button" className="ui-btn ts-12" onClick={() => setReceipts(loadPalaceRecallReceipts(characterId))}>
-            刷新
-          </button>
-          <button
-            type="button"
-            className="ui-btn ui-btn-danger ts-12"
-            onClick={() => {
-              clearPalaceRecallReceipts(characterId);
-              setReceipts([]);
-              notify("ok", "已清空召回回执");
-            }}
-          >
-            清空
-          </button>
-        </div>
-      </div>
-      {receipts.length === 0 && <div className="opacity-60 p-4 text-center">暂无召回回执（切换至记忆宫殿聊天后自动记录）</div>}
-      {receipts.map((rc) => (
-        <details key={rc.id} className="p-2.5 rounded-xl space-y-1.5" style={{ background: "var(--c-card, rgba(255,255,255,0.04))", border: "1px solid var(--c-border, rgba(255,255,255,0.1))" }}>
-          <summary className="cursor-pointer flex items-center justify-between gap-2">
-            <span>💬 “{rc.userQuery || "对话"}” · 召回 {rc.recalledItems.length} 条 · ~{rc.tokenEstimate} tok</span>
-            <span className="opacity-60">{new Date(rc.timestamp).toLocaleTimeString()}</span>
-          </summary>
-          <div className="pt-2 space-y-1.5 opacity-90">
-            <div>常驻注入：门牌 {rc.platesCount} 条 · 有效状态 {rc.activeStates.length} 条 · 牵挂/期盼 {rc.activeTensionsCount} 条 · 最近节点 {rc.recentNodesCount} 条</div>
-            {rc.activeStates.length > 0 && <div className="opacity-75">当前生效状态：{rc.activeStates.join("；")}</div>}
-            {rc.moodNote && <div className="opacity-75">带入心境：{rc.moodNote}</div>}
-            {rc.recalledItems.map((it) => (
-              <div key={it.id} className="p-2 rounded bg-black/15 space-y-0.5">
-                <div className="opacity-70">[{it.kind}] {it.matchedBy} · 分数 {it.score.toFixed(2)}</div>
-                <div>{it.content}</div>
-                {it.suppressedNote && <div style={{ color: "var(--c-warning)" }}>⚠️ {it.suppressedNote}</div>}
               </div>
-            ))}
-          </div>
-        </details>
-      ))}
-    </div>
-  );
-}
-
-// ── 5. 配置与绑定预设通用条目预览 ──
-function ConfigPanel({
-  characterId,
-  notify,
-}: {
-  characterId: string;
-  notify: (kind: "ok" | "err", text: string) => void;
-}) {
-  const [cfg, setCfg] = useState<PalaceConfig>(() => loadPalaceConfig());
-  const ctxPreview = buildPalaceCharacterContext(characterId);
-
-  const handleSave = () => {
-    savePalaceConfig(cfg);
-    notify("ok", "已保存记忆宫殿配置");
-  };
-
-  return (
-    <div className="space-y-3 ts-12">
-      <div className="p-3 rounded-xl space-y-2" style={{ background: "var(--c-card, rgba(255,255,255,0.04))", border: "1px solid var(--c-border, rgba(255,255,255,0.1))" }}>
-        <div className="font-semibold">🧩 自动读取的「绑定预设通用条目」（替代手动规则词）</div>
-        <div className="opacity-75">当前绑定预设：<b>{ctxPreview.presetName || "默认预设"}</b></div>
-        <pre className="p-2 rounded bg-black/20 whitespace-pre-wrap max-h-40 overflow-y-auto opacity-85">
-          {ctxPreview.universalPresetText || "（该预设暂无无标签通用条目，总结时将仅使用角色人设）"}
-        </pre>
-      </div>
-
-      <div className="p-3 rounded-xl space-y-2.5" style={{ background: "var(--c-card, rgba(255,255,255,0.04))", border: "1px solid var(--c-border, rgba(255,255,255,0.1))" }}>
-        <div className="font-semibold">⚙️ 参数设置</div>
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <label className="space-y-1">
-            <span className="opacity-70">触发提取消息数</span>
-            <Input
-              type="number"
-              value={String(cfg.eventTriggerCount)}
-              onChange={(e) => setCfg({ ...cfg, eventTriggerCount: Number(e.target.value) || 24 })}
-            />
-          </label>
-          <label className="space-y-1">
-            <span className="opacity-70">事件盒休眠天数</span>
-            <Input
-              type="number"
-              value={String(cfg.dormantDays)}
-              onChange={(e) => setCfg({ ...cfg, dormantDays: Number(e.target.value) || 14 })}
-            />
-          </label>
-          <label className="space-y-1">
-            <span className="opacity-70">总注入 Token 上限</span>
-            <Input
-              type="number"
-              value={String(cfg.totalInjectTokenBudget)}
-              onChange={(e) => setCfg({ ...cfg, totalInjectTokenBudget: Number(e.target.value) || 24000 })}
-            />
-          </label>
-        </div>
-        <div className="flex flex-wrap gap-4">
-          <label className="flex items-center gap-2 cursor-pointer">
-            <Toggle checked={cfg.autoSummarizeEnabled} onChange={(v) => setCfg({ ...cfg, autoSummarizeEnabled: v })} />
-            <span>聊天自动提取总结</span>
-          </label>
-          <label className="flex items-center gap-2 cursor-pointer">
-            <Toggle checked={cfg.mirrorToFloatEnabled} onChange={(v) => setCfg({ ...cfg, mirrorToFloatEnabled: v })} />
-            <span>启用时镜像写入原生记忆（供其他 App 读取）</span>
-          </label>
-        </div>
-        <label className="space-y-1 block">
-          <span className="opacity-70">可选额外补充规则（一般无需填写，已自动读预设通用条目）</span>
-          <Textarea
-            rows={2}
-            value={cfg.customSupplement}
-            onChange={(e) => setCfg({ ...cfg, customSupplement: e.target.value })}
-          />
-        </label>
-        <div className="flex gap-2">
-          <button type="button" className="ui-btn ui-btn-primary ts-12" onClick={handleSave}>
-            <Save size={14} /> 保存配置
-          </button>
-          <button
-            type="button"
-            className="ui-btn ts-12"
-            onClick={() => {
-              const reset = { ...cfg, prompts: { ...DEFAULT_PALACE_PROMPTS } };
-              setCfg(reset);
-              savePalaceConfig(reset);
-              notify("ok", "已恢复默认提示词模板");
-            }}
-          >
-            恢复默认提示词
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-// ── 6. 投喂审计面板 ──
-function FeedAuditPanel({ notify }: { notify: (kind: "ok" | "err", text: string) => void }) {
-  const [entries, setEntries] = useState<PalaceFeedAuditEntry[]>(() => getPalaceFeedAudit());
-
-  return (
-    <div className="space-y-2.5 ts-12">
-      <div className="flex items-center justify-between">
-        <span className="opacity-75">最近 {entries.length} 条投喂记录（完整 Prompt + 返回）</span>
-        <div className="flex gap-2">
-          <button type="button" className="ui-btn ts-12" onClick={() => setEntries(getPalaceFeedAudit())}>
-            刷新
-          </button>
-          <button
-            type="button"
-            className="ui-btn ui-btn-danger ts-12"
-            onClick={() => {
-              clearPalaceFeedAudit();
-              setEntries([]);
-              notify("ok", "已清空投喂审计");
-            }}
-          >
-            清空
-          </button>
-        </div>
-      </div>
-      {entries.length === 0 && <div className="opacity-60 p-4 text-center">暂无投喂审计记录</div>}
-      {entries.map((item) => (
-        <details key={item.id} className="p-2.5 rounded-xl" style={{ background: "var(--c-card, rgba(255,255,255,0.04))", border: "1px solid var(--c-border, rgba(255,255,255,0.1))" }}>
-          <summary className="cursor-pointer flex items-center justify-between gap-2">
-            <span>
-              {item.ok ? "✅" : "❌"} [{item.kind}] {item.characterName} {item.date || ""} · {item.model || ""}
-            </span>
-            <span className="opacity-60">{new Date(item.timestamp).toLocaleString()}</span>
-          </summary>
-          <div className="mt-2 space-y-2">
-            {item.error && <div style={{ color: "var(--c-danger)" }}>错误：{item.error}</div>}
-            <div>
-              <div className="opacity-70 mb-1">投喂 Prompt：</div>
-              <pre className="p-2 rounded bg-black/20 whitespace-pre-wrap max-h-48 overflow-y-auto">{item.prompt}</pre>
+              {receipts.length === 0 ? (
+                <div className="text-xs py-4 text-center" style={{ color: "var(--mp-muted)" }}>
+                  暂无召回回执。当角色切换至「记忆宫殿」并在主聊天发生对话后，这里将记录每一轮的零延迟召回详情。
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {receipts.map((rc) => (
+                    <div key={rc.id} className="mp-subcard text-xs space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-medium">{formatLocalDateTime(rc.timestamp)}</span>
+                        <span className="mp-badge">估算约 {rc.tokenEstimate} tokens</span>
+                      </div>
+                      <div style={{ color: "var(--mp-muted)" }}>触发词：{rc.userQuery}</div>
+                      <div className="flex flex-wrap gap-1">
+                        <span className="mp-badge">铭牌条目 {rc.platesCount}</span>
+                        <span className="mp-badge mp-badge-accent">活跃状态 {rc.activeStates.length}</span>
+                        <span className="mp-badge">牵挂期盼 {rc.activeTensionsCount}</span>
+                        <span className="mp-badge">最近片段 {rc.recentNodesCount}</span>
+                        <span className="mp-badge">向量召回 {rc.recalledItems.length}</span>
+                      </div>
+                      {rc.activeStates.length > 0 && (
+                        <div className="text-[11px]" style={{ color: "var(--mp-accent)" }}>
+                          时效约束：{rc.activeStates.join("；")}
+                        </div>
+                      )}
+                      {rc.recalledItems.length > 0 && (
+                        <div className="space-y-1 pt-1">
+                          {rc.recalledItems.map((it) => (
+                            <div key={`${it.kind}-${it.id}`} className="text-[11px] leading-snug" style={{ color: "var(--mp-muted)" }}>
+                              [{it.kind} · {it.matchedBy} · {it.score.toFixed(2)}] {it.content}
+                              {it.suppressedNote ? `（约束提示：${it.suppressedNote}）` : ""}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
-            <div>
-              <div className="opacity-70 mb-1">模型返回：</div>
-              <pre className="p-2 rounded bg-black/20 whitespace-pre-wrap max-h-48 overflow-y-auto">{item.response}</pre>
+          )}
+
+          {/* TAB 5: One-Click 180+ Day Background Migration */}
+          {dirTab === "migration" && (
+            <div className="mp-card space-y-3 text-xs">
+              <div>
+                <div className="mp-kicker">OVERNIGHT MIGRATION · 180+ 天历史记忆一键后台整理</div>
+                <h3 className="mp-serif text-sm">按日时间正序重放，支持中途暂停/断点续跑，不启用宫殿也可提前跑</h3>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <div>
+                  <div className="mb-1" style={{ color: "var(--mp-muted)" }}>回溯天数（0 = 全量历史）</div>
+                  <input
+                    type="number"
+                    min="0"
+                    className="mp-input"
+                    value={migDays}
+                    onChange={(e) => setMigDays(Math.max(0, Number(e.target.value) || 0))}
+                  />
+                </div>
+                <div>
+                  <div className="mb-1" style={{ color: "var(--mp-muted)" }}>起始日期（可选）</div>
+                  <input type="date" className="mp-input" value={migStart} onChange={(e) => setMigStart(e.target.value)} />
+                </div>
+                <div>
+                  <div className="mb-1" style={{ color: "var(--mp-muted)" }}>截止日期（可选）</div>
+                  <input type="date" className="mp-input" value={migEnd} onChange={(e) => setMigEnd(e.target.value)} />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 mp-subcard">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input type="checkbox" checked={migWipe} onChange={(e) => setMigWipe(e.target.checked)} />
+                  <span>重跑前清空该角色现有宫殿数据（仅当需要完全重来时勾选）</span>
+                </label>
+                <span style={{ color: "var(--mp-muted)" }}>待整理天数：{plannedMigrationDates.length} 天</span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {migration?.status !== "running" && (
+                  <button type="button" onClick={handleStartMigration} className="mp-btn mp-btn-primary">
+                    <Play className="w-3.5 h-3.5" strokeWidth={1.4} />
+                    <span>{migration ? "重新开始迁移" : "启动夜间迁移"}</span>
+                  </button>
+                )}
+                {migration?.status === "running" && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      pausePalaceMigration(characterId);
+                      setMigration(getPalaceMigrationState(characterId));
+                    }}
+                    className="mp-btn"
+                  >
+                    <Pause className="w-3.5 h-3.5" strokeWidth={1.4} />
+                    <span>暂停</span>
+                  </button>
+                )}
+                {migration?.status === "paused" && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resumePalaceMigration(characterId, characterName);
+                      setMigration(getPalaceMigrationState(characterId));
+                    }}
+                    className="mp-btn mp-btn-primary"
+                  >
+                    <Play className="w-3.5 h-3.5" strokeWidth={1.4} />
+                    <span>继续断点续跑</span>
+                  </button>
+                )}
+                {migration && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      clearPalaceMigrationState(characterId);
+                      setMigration(null);
+                    }}
+                    className="mp-btn"
+                  >
+                    清除状态记录
+                  </button>
+                )}
+              </div>
+
+              {migration && (
+                <div className="mp-subcard space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium">
+                      状态：{migration.status} · 当前日期：{migration.currentDate || "已收尾"}
+                    </span>
+                    <span>
+                      {migration.doneDays} / {migration.totalDays} 天
+                    </span>
+                  </div>
+                  <div className="w-full h-1.5 rounded overflow-hidden" style={{ background: "var(--mp-border)" }}>
+                    <div
+                      className="h-full transition-all"
+                      style={{
+                        width: `${migration.totalDays > 0 ? Math.min(100, (migration.doneDays / migration.totalDays) * 100) : 0}%`,
+                        background: "var(--mp-accent)",
+                      }}
+                    />
+                  </div>
+                  {migration.failedDates.length > 0 && (
+                    <div style={{ color: "var(--mp-conflict)" }}>
+                      跳过失败日期（{migration.failedDates.length}）：{migration.failedDates.join("、")}
+                    </div>
+                  )}
+                  {migration.report && (
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      <span className="mp-badge">片段 {migration.report.nodes}</span>
+                      <span className="mp-badge">事件盒 {migration.report.boxes}</span>
+                      <span className="mp-badge">活跃状态 {migration.report.states}</span>
+                      <span className="mp-badge">日记 {migration.report.dailies}</span>
+                      <span className="mp-badge">牵挂期盼 {migration.report.tensions}</span>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
-          </div>
-        </details>
-      ))}
+          )}
+
+          {/* TAB 6: Config, Prompts & Preset Universal Entries Preview */}
+          {dirTab === "config_preset" && (
+            <div className="space-y-3 text-xs">
+              {/* Universal Preset Preview */}
+              <div className="mp-card space-y-2">
+                <div className="mp-kicker">BOUND PRESET ENTRIES · 角色人设与通用预设条目（总结时同步阅读）</div>
+                {presetContext ? (
+                  <div className="space-y-2">
+                    <div className="mp-subcard max-h-36 overflow-y-auto whitespace-pre-wrap leading-relaxed">
+                      {presetContext.universalPresetText || "该角色当前绑定的预设下无无分组/无标签通用条目。"}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+
+              {/* Thresholds */}
+              <div className="mp-card space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="mp-kicker">PALACE PARAMETERS · 宫殿运行阈值</div>
+                    <h3 className="mp-serif text-sm">窗口大小、静默休眠与注入预算</h3>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      savePalaceConfig(config);
+                      setBanner("已保存记忆宫殿参数与提示词配置。");
+                    }}
+                    className="mp-btn mp-btn-primary"
+                  >
+                    <Check className="w-3.5 h-3.5" strokeWidth={1.4} />
+                    <span>保存全部配置</span>
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {(
+                    [
+                      ["eventTriggerCount", "触发总结条数"],
+                      ["eventWindowMaxEntries", "单批整理条数"],
+                      ["fixedShortTermEntries", "固定短期保留数"],
+                      ["fixedRecentNodeCount", "固定注入最近节点"],
+                      ["totalInjectTokenBudget", "注入 Token 预算"],
+                      ["dormantDays", "事件盒休眠天数"],
+                      ["dailyQuietMinutes", "每日静默消化分钟"],
+                      ["retryCount", "迁移失败重试次数"],
+                    ] as Array<[keyof PalaceConfig, string]>
+                  ).map(([field, label]) => (
+                    <div key={String(field)}>
+                      <div className="mb-1" style={{ color: "var(--mp-muted)" }}>{label}</div>
+                      <input
+                        type="number"
+                        className="mp-input"
+                        value={Number(config[field])}
+                        onChange={(e) =>
+                          setConfig((prev) => ({
+                            ...prev,
+                            [field]: Number(e.target.value) || 0,
+                          }))
+                        }
+                      />
+                    </div>
+                  ))}
+                </div>
+
+                <div className="flex flex-wrap gap-4 pt-1">
+                  {(
+                    [
+                      ["autoSummarizeEnabled", "聊天自动提炼记忆"],
+                      ["mirrorToFloatEnabled", "启用后镜像写入原生库"],
+                      ["vectorRecallEnabled", "启用双向量精确召回"],
+                    ] as Array<[keyof PalaceConfig, string]>
+                  ).map(([field, label]) => (
+                    <label key={String(field)} className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(config[field])}
+                        onChange={(e) =>
+                          setConfig((prev) => ({ ...prev, [field]: e.target.checked }))
+                        }
+                      />
+                      <span>{label}</span>
+                    </label>
+                  ))}
+                </div>
+
+                <div>
+                  <div className="mb-1" style={{ color: "var(--mp-muted)" }}>
+                    附加语气/总结要求（customSupplement）
+                  </div>
+                  <textarea
+                    rows={2}
+                    className="mp-textarea"
+                    value={config.customSupplement}
+                    onChange={(e) =>
+                      setConfig((prev) => ({ ...prev, customSupplement: e.target.value }))
+                    }
+                    placeholder="可选：补充希望总结器额外注意的习惯或称呼规范。"
+                  />
+                </div>
+              </div>
+
+              {/* Prompt Templates */}
+              <div className="mp-card space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="mp-kicker">PROMPT TEMPLATES · 认知链路提示词模板</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfig((prev) => ({ ...prev, prompts: { ...DEFAULT_PALACE_PROMPTS } }));
+                      setBanner("已恢复默认提示词模板，点击「保存全部配置」后生效。");
+                    }}
+                    className="mp-btn py-0.5 px-2 text-[11px]"
+                  >
+                    <RotateCcw className="w-3 h-3" strokeWidth={1.35} />
+                    <span>恢复默认模板</span>
+                  </button>
+                </div>
+
+                {(Object.keys(PROMPT_LABELS) as PalacePromptKey[]).map((key) => (
+                  <div key={key} className="space-y-1">
+                    <div style={{ color: "var(--mp-muted)" }}>{PROMPT_LABELS[key]}</div>
+                    <textarea
+                      rows={4}
+                      className="mp-textarea font-mono text-[11px]"
+                      value={config.prompts[key]}
+                      onChange={(e) =>
+                        setConfig((prev) => ({
+                          ...prev,
+                          prompts: { ...prev.prompts, [key]: e.target.value },
+                        }))
+                      }
+                    />
+                  </div>
+                ))}
+              </div>
+
+              {/* Danger Zone */}
+              <div className="mp-card flex flex-wrap items-center justify-between gap-2">
+                <span style={{ color: "var(--mp-muted)" }}>
+                  危险操作：清空「{characterName}」在记忆宫殿中的所有数据（不影响原复杂记忆与原生库）。
+                </span>
+                {confirmWipeChar ? (
+                  <div className="flex items-center gap-1.5">
+                    <button type="button" onClick={() => setConfirmWipeChar(false)} className="mp-btn py-1 px-2">
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await deletePalaceCharacterAll(characterId);
+                        clearPalaceMigrationState(characterId);
+                        setConfirmWipeChar(false);
+                        await refreshData();
+                        setBanner(`已清空「${characterName}」的记忆宫殿库。`);
+                      }}
+                      className="mp-btn mp-btn-danger py-1 px-2.5"
+                    >
+                      确认永久清空
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmWipeChar(true)}
+                    className="mp-btn mp-btn-danger py-1 px-2.5"
+                  >
+                    清空该角色宫殿库
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 7: Feed Audit */}
+          {dirTab === "audit" && (
+            <div className="mp-card space-y-2.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="mp-kicker">FEED AUDIT · 投喂审计日志</div>
+                  <h3 className="mp-serif text-sm">查看后台模型每一次提炼、压缩、消化与体检的原始输入输出</h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearPalaceFeedAudit();
+                    setAudits([]);
+                  }}
+                  className="mp-btn mp-btn-danger py-1 px-2.5"
+                >
+                  清空日志
+                </button>
+              </div>
+
+              {audits.length === 0 ? (
+                <div className="py-4 text-center" style={{ color: "var(--mp-muted)" }}>
+                  暂无投喂审计记录。
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {audits.map((au) => (
+                    <details key={au.id} className="mp-subcard space-y-1.5">
+                      <summary className="cursor-pointer flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className={`mp-badge ${au.ok ? "mp-badge-accent" : "mp-badge-conflict"}`}>
+                            {au.kind}
+                          </span>
+                          <span>{formatLocalDateTime(au.timestamp)}</span>
+                          <span style={{ color: "var(--mp-muted)" }}>{au.model}</span>
+                        </div>
+                        {au.error && <span style={{ color: "var(--mp-conflict)" }}>{au.error}</span>}
+                      </summary>
+                      <div className="pt-2 space-y-2">
+                        <div>
+                          <div className="mb-1" style={{ color: "var(--mp-muted)" }}>Prompt：</div>
+                          <pre className="p-2 rounded overflow-x-auto max-h-48 whitespace-pre-wrap text-[11px]" style={{ background: "var(--mp-surface-solid)" }}>
+                            {au.prompt}
+                          </pre>
+                        </div>
+                        <div>
+                          <div className="mb-1" style={{ color: "var(--mp-muted)" }}>Response：</div>
+                          <pre className="p-2 rounded overflow-x-auto max-h-48 whitespace-pre-wrap text-[11px]" style={{ background: "var(--mp-surface-solid)" }}>
+                            {au.response}
+                          </pre>
+                        </div>
+                      </div>
+                    </details>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Manual Add Memory Modal */}
+      <AddMemoryModal
+        open={addModalOpen}
+        characterId={characterId}
+        characterName={characterName}
+        boxes={boxes}
+        onClose={() => setAddModalOpen(false)}
+        onSaved={async (msg) => {
+          setBanner(msg);
+          await refreshData();
+        }}
+      />
     </div>
   );
 }
