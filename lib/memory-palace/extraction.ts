@@ -369,23 +369,37 @@ export async function runPalaceExtraction(
       timeline = timeline.slice(anchorIdx + 1);
     }
 
-    // 留出尾部热区供短期直接对话
+    // 留出尾部热区供短期直接对话；若积压超过单窗上限，分批连续切窗直到消化完当前积压（绝不丢弃）
     const keepTail = Math.min(8, Math.floor(cfg.fixedShortTermEntries / 4));
     const processable = timeline.slice(0, Math.max(0, timeline.length - keepTail));
     if (processable.length < 4) {
       return { success: false, error: "新事件不足 4 条，等待更多对话" };
     }
 
-    const batch = processable.slice(0, cfg.eventWindowMaxEntries);
-    const res = await extractPalaceWindow(characterId, name, batch);
-    if (!res.success) return { success: false, error: res.error };
+    const winSize = Math.max(12, cfg.eventWindowMaxEntries);
+    const maxBatches = 10;
+    let cursor = 0;
+    let pendingLeft = ring.pendingCount;
+    let processedAny = false;
 
-    const lastProcessed = batch[batch.length - 1];
-    updatePalaceRingBuffer(characterId, {
-      watermarkEventId: lastProcessed.id,
-      watermarkTimestamp: lastProcessed.timestamp,
-      pendingCount: Math.max(0, ring.pendingCount - batch.length),
-    });
+    for (let b = 0; b < maxBatches && cursor < processable.length; b++) {
+      const remainingSlice = processable.slice(cursor);
+      if (remainingSlice.length < 4) break;
+      const batch = remainingSlice.slice(0, winSize);
+      const res = await extractPalaceWindow(characterId, name, batch);
+      if (!res.success) {
+        return processedAny ? { success: true } : { success: false, error: res.error };
+      }
+      processedAny = true;
+      cursor += batch.length;
+      pendingLeft = Math.max(0, pendingLeft - batch.length);
+      const lastProcessed = batch[batch.length - 1];
+      updatePalaceRingBuffer(characterId, {
+        watermarkEventId: lastProcessed.id,
+        watermarkTimestamp: lastProcessed.timestamp,
+        pendingCount: pendingLeft,
+      });
+    }
     return { success: true };
   } finally {
     releasePalaceLock(characterId);

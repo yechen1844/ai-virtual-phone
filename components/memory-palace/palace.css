@@ -17,15 +17,26 @@
   --mp-emerald: #7FC2AA;
   --mp-serif: Georgia, "Songti SC", "Noto Serif SC", serif;
 
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  overflow-x: hidden;
   background: var(--mp-bg);
   color: var(--mp-ink);
   border: 1px solid var(--mp-border);
   border-radius: 4px;
-  padding: 16px;
+  padding: 14px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
   transition: background-color 0.25s ease, color 0.25s ease, border-color 0.25s ease;
+}
+
+.mp-root *,
+.mp-root *::before,
+.mp-root *::after {
+  box-sizing: border-box;
 }
 
 .mp-root[data-theme="day"] {
@@ -70,6 +81,8 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .mp-btn {
@@ -116,6 +129,8 @@
 
 .mp-seg {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   border: 1px solid var(--mp-border);
   border-radius: 3px;
   overflow: hidden;
@@ -125,12 +140,13 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 5px 10px;
+  padding: 5px 9px;
   font-size: 12px;
   border: none;
   background: transparent;
   color: var(--mp-muted);
   cursor: pointer;
+  white-space: nowrap;
   transition: background-color 0.15s ease, color 0.15s ease;
 }
 
@@ -149,6 +165,9 @@
   border: 1px solid var(--mp-border);
   border-radius: 3px;
   padding: 12px 14px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .mp-subcard {
@@ -156,6 +175,9 @@
   border: 1px solid var(--mp-border);
   border-radius: 2px;
   padding: 9px 11px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .mp-chip {
@@ -246,10 +268,34 @@
 .mp-canvas-wrap {
   position: relative;
   width: 100%;
+  max-width: 100%;
   height: 440px;
   border: 1px solid var(--mp-border);
   border-radius: 4px;
   overflow: hidden;
+}
+
+.mp-canvas-fullscreen {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100dvh !important;
+  max-width: 100vw !important;
+  border-radius: 0 !important;
+  border: none !important;
+  z-index: 90 !important;
+}
+
+.mp-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  margin-top: 6px;
+  border-top: 1px solid var(--mp-border);
+  font-size: 12px;
 }
 
 @media (max-width: 640px) {

@@ -114,9 +114,10 @@ export function PhoneResourcesApp({ onClose, onNotice, initialPage }: { onClose:
             ) : undefined}
         >
             <div
-                className="flex-1 relative"
+                className="flex-1 relative min-w-0 w-full max-w-full"
                 style={{
-                    overflowY: currentPage === "memory" && memoryView === "detail" ? "hidden" : "auto"
+                    overflowY: currentPage === "memory" && memoryView === "detail" ? "hidden" : "auto",
+                    overflowX: "hidden",
                 }}
             >
                 {currentPage === "main" && (
@@ -149,7 +150,7 @@ export function PhoneResourcesApp({ onClose, onNotice, initialPage }: { onClose:
                 )}
 
                 {currentPage === "memory_palace" && (
-                    <div style={{ padding: "16px 20px 32px" }}>
+                    <div className="w-full max-w-full min-w-0" style={{ padding: "12px 12px 32px" }}>
                         <MemoryPalaceExplorer />
                     </div>
                 )}

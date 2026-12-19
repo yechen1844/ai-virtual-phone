@@ -6,9 +6,11 @@ import {
   Compass,
   Edit3,
   Maximize2,
+  Minimize2,
   Minus,
   Navigation,
   Plus,
+  RotateCcw,
   Trash2,
   X,
 } from "lucide-react";
@@ -379,6 +381,7 @@ export function StarSeaCanvas({
   const wrapRef = useRef<HTMLDivElement | null>(null);
 
   const [flyMode, setFlyMode] = useState<boolean>(false);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [activeLayers, setActiveLayers] = useState<Record<StarLayerKey, boolean>>({
     plate: true,
@@ -410,6 +413,15 @@ export function StarSeaCanvas({
   const mouseRef = useRef({ x: -999, y: -999 });
   const dragNodeRef = useRef<CanvasStar | null>(null);
   const panStartRef = useRef<{ sx: number; sy: number; cx: number; cy: number } | null>(null);
+  const pointersRef = useRef<Map<number, { sx: number; sy: number }>>(new Map());
+  const pinchRef = useRef<{
+    dist: number;
+    cx: number;
+    cy: number;
+    startZoom: number;
+    startCamX: number;
+    startCamY: number;
+  } | null>(null);
   const movedRef = useRef(false);
   const sizeRef = useRef({ W: 680, H: 440 });
   const timeRef = useRef(0);
@@ -807,8 +819,42 @@ export function StarSeaCanvas({
   }, []);
 
   const adjustZoom = useCallback((delta: number) => {
-    camRef.current.tzoom = Math.max(0.55, Math.min(2.4, camRef.current.tzoom + delta));
+    camRef.current.tzoom = Math.max(0.45, Math.min(3.0, camRef.current.tzoom + delta));
   }, []);
+
+  const enterFullscreenPanorama = useCallback(() => {
+    clearFocus();
+    setIsFullscreen(true);
+    const el = wrapRef.current;
+    if (el && typeof el.requestFullscreen === "function" && !document.fullscreenElement) {
+      void el.requestFullscreen().catch(() => {});
+    }
+  }, [clearFocus]);
+
+  const exitFullscreenPanorama = useCallback(() => {
+    setIsFullscreen(false);
+    if (typeof document !== "undefined" && document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
+    }
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape" && isFullscreen) exitFullscreenPanorama();
+    };
+    const onFsChange = () => {
+      if (!document.fullscreenElement) {
+        // Keep user in CSS fullscreen if they didn't press ESC cleanly? Wait: if browser exited native FS via ESC, sync exit too
+        setIsFullscreen((prev) => (prev ? false : prev));
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    document.addEventListener("fullscreenchange", onFsChange);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("fullscreenchange", onFsChange);
+    };
+  }, [exitFullscreenPanorama, isFullscreen]);
 
   // Main 60fps Canvas Render & Resize Loop
   useEffect(() => {
@@ -1320,6 +1366,28 @@ export function StarSeaCanvas({
     const rect = e.currentTarget.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
+    pointersRef.current.set(e.pointerId, { sx, sy });
+    e.currentTarget.setPointerCapture(e.pointerId);
+
+    if (pointersRef.current.size >= 2) {
+      const pts = Array.from(pointersRef.current.values());
+      const dist = Math.hypot(pts[1].sx - pts[0].sx, pts[1].sy - pts[0].sy);
+      const cx = (pts[0].sx + pts[1].sx) * 0.5;
+      const cy = (pts[0].sy + pts[1].sy) * 0.5;
+      dragNodeRef.current = null;
+      panStartRef.current = null;
+      movedRef.current = true;
+      pinchRef.current = {
+        dist: Math.max(10, dist),
+        cx,
+        cy,
+        startZoom: camRef.current.zoom,
+        startCamX: camRef.current.x,
+        startCamY: camRef.current.y,
+      };
+      return;
+    }
+
     movedRef.current = false;
     const hit = hitTest(sx, sy);
     if (hit && !flyModeRef.current) {
@@ -1332,7 +1400,6 @@ export function StarSeaCanvas({
         cy: camRef.current.ty,
       };
     }
-    e.currentTarget.setPointerCapture(e.pointerId);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -1340,8 +1407,31 @@ export function StarSeaCanvas({
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
     mouseRef.current = { x: sx, y: sy };
+    if (pointersRef.current.has(e.pointerId)) {
+      pointersRef.current.set(e.pointerId, { sx, sy });
+    }
+
     const { W, H } = sizeRef.current;
     const cam = camRef.current;
+
+    if (pointersRef.current.size >= 2 && pinchRef.current) {
+      const pts = Array.from(pointersRef.current.values());
+      const curDist = Math.hypot(pts[1].sx - pts[0].sx, pts[1].sy - pts[0].sy);
+      const curCx = (pts[0].sx + pts[1].sx) * 0.5;
+      const curCy = (pts[0].sy + pts[1].sy) * 0.5;
+      const scale = curDist / pinchRef.current.dist;
+      const nextZoom = Math.max(0.45, Math.min(3.0, pinchRef.current.startZoom * scale));
+      const panDx = curCx - pinchRef.current.cx;
+      const panDy = curCy - pinchRef.current.cy;
+      cam.tzoom = nextZoom;
+      cam.zoom = nextZoom;
+      cam.tx = pinchRef.current.startCamX - panDx / nextZoom;
+      cam.ty = pinchRef.current.startCamY - panDy / nextZoom;
+      cam.x = cam.tx;
+      cam.y = cam.ty;
+      movedRef.current = true;
+      return;
+    }
 
     if (dragNodeRef.current) {
       movedRef.current = true;
@@ -1362,7 +1452,13 @@ export function StarSeaCanvas({
     const rect = e.currentTarget.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
-    if (!movedRef.current) {
+    const wasPinch = pointersRef.current.size >= 2 || Boolean(pinchRef.current);
+    pointersRef.current.delete(e.pointerId);
+
+    if (pointersRef.current.size < 2) {
+      pinchRef.current = null;
+    }
+    if (!movedRef.current && !wasPinch) {
       const hit = hitTest(sx, sy);
       if (hit) focusStar(hit);
       else clearFocus(); // Empty space click ONLY returns to overview — NEVER adds memory!
@@ -1372,6 +1468,13 @@ export function StarSeaCanvas({
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
+  };
+
+  const handlePointerCancel = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    pointersRef.current.delete(e.pointerId);
+    if (pointersRef.current.size < 2) pinchRef.current = null;
+    dragNodeRef.current = null;
+    panStartRef.current = null;
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
@@ -1507,9 +1610,9 @@ export function StarSeaCanvas({
   };
 
   return (
-    <div className="space-y-2.5">
+    <div className="space-y-2.5 min-w-0 max-w-full">
       {/* Canvas Control Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
         <div className="flex flex-wrap items-center gap-1.5">
           {(
             [
@@ -1566,7 +1669,7 @@ export function StarSeaCanvas({
           <button type="button" onClick={() => adjustZoom(-0.2)} className="mp-btn" title="缩小">
             <Minus className="w-3.5 h-3.5" strokeWidth={1.35} />
           </button>
-          <button type="button" onClick={clearFocus} className="mp-btn">
+          <button type="button" onClick={enterFullscreenPanorama} className="mp-btn">
             <Maximize2 className="w-3.5 h-3.5" strokeWidth={1.35} />
             <span>全景</span>
           </button>
@@ -1574,23 +1677,29 @@ export function StarSeaCanvas({
       </div>
 
       {/* Star Sea / Horology Stage */}
-      <div ref={wrapRef} className="mp-canvas-wrap">
+      <div
+        ref={wrapRef}
+        className={isFullscreen ? "mp-canvas-wrap mp-canvas-fullscreen" : "mp-canvas-wrap"}
+      >
         <canvas
           ref={canvasRef}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerCancel}
           onPointerLeave={() => {
             mouseRef.current = { x: -999, y: -999 };
-            dragNodeRef.current = null;
-            panStartRef.current = null;
+            if (pointersRef.current.size === 0) {
+              dragNodeRef.current = null;
+              panStartRef.current = null;
+            }
           }}
           onWheel={handleWheel}
           className="block w-full h-full select-none touch-none cursor-grab active:cursor-grabbing"
         />
 
         {/* Editorial Top-Left HUD */}
-        <div className="pointer-events-none absolute top-3 left-3.5 space-y-0.5">
+        <div className="pointer-events-none absolute top-3 left-3.5 space-y-0.5 max-w-[60%]">
           <div className="mp-kicker">
             {isDay ? "HOROLOGY SANCTUM · 白昼时计" : "CELESTIAL ABYSS · 黑夜星海"}
           </div>
@@ -1599,11 +1708,32 @@ export function StarSeaCanvas({
           </div>
         </div>
 
-        {/* Top-Right Star Count */}
-        <div className="pointer-events-none absolute top-3 right-3.5 flex items-center gap-1.5">
-          <span className="mp-badge" style={{ background: "var(--mp-surface)" }}>
-            {builtStars.length} 颗星辰 · {builtEdges.length} 条脉络
+        {/* Top-Right Star Count & Fullscreen Controls */}
+        <div className="absolute top-3 right-3.5 flex flex-wrap items-center justify-end gap-1.5">
+          <span className="pointer-events-none mp-badge" style={{ background: "var(--mp-surface)" }}>
+            {builtStars.length} 星 · {builtEdges.length} 脉
           </span>
+          {isFullscreen && (
+            <>
+              <button
+                type="button"
+                onClick={clearFocus}
+                className="mp-btn py-1 px-2 text-[11px]"
+                style={{ background: "var(--mp-surface)" }}
+              >
+                <RotateCcw className="w-3 h-3" strokeWidth={1.35} />
+                <span>复位视角</span>
+              </button>
+              <button
+                type="button"
+                onClick={exitFullscreenPanorama}
+                className="mp-btn mp-btn-primary py-1 px-2 text-[11px]"
+              >
+                <Minimize2 className="w-3 h-3" strokeWidth={1.4} />
+                <span>退出全屏</span>
+              </button>
+            </>
+          )}
         </div>
 
         {/* Empty Constellation Banner */}

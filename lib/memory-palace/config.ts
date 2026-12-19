@@ -24,10 +24,11 @@ registerDynamicPrefix(CONFIG_KEY);
 registerDynamicPrefix(STATE_PREFIX);
 
 export const DEFAULT_PALACE_CONFIG: PalaceConfig = {
+  configSchemaVersion: 2,
   enabledCharacters: {},
-  eventTriggerCount: 24,
-  eventWindowMaxEntries: 40,
-  fixedShortTermEntries: 40,
+  eventTriggerCount: 100,
+  eventWindowMaxEntries: 200,
+  fixedShortTermEntries: 60,
   fixedRecentNodeCount: 5,
   totalInjectTokenBudget: 24000,
   dormantDays: 14,
@@ -50,12 +51,23 @@ export function loadPalaceConfig(): PalaceConfig {
     const num = (v: unknown, fb: number, min = 0, max = 999999) =>
       typeof v === "number" && Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fb;
     const bool = (v: unknown, fb: boolean) => (typeof v === "boolean" ? v : fb);
-    return {
+    const shouldUpgradeV1 =
+      (!p.configSchemaVersion || p.configSchemaVersion < 2) &&
+      p.eventTriggerCount === 24 &&
+      p.eventWindowMaxEntries === 40;
+    const loaded: PalaceConfig = {
+      configSchemaVersion: 2,
       enabledCharacters:
         p.enabledCharacters && typeof p.enabledCharacters === "object" ? p.enabledCharacters : {},
-      eventTriggerCount: num(p.eventTriggerCount, DEFAULT_PALACE_CONFIG.eventTriggerCount, 6, 500),
-      eventWindowMaxEntries: num(p.eventWindowMaxEntries, DEFAULT_PALACE_CONFIG.eventWindowMaxEntries, 12, 200),
-      fixedShortTermEntries: num(p.fixedShortTermEntries, DEFAULT_PALACE_CONFIG.fixedShortTermEntries, 10, 300),
+      eventTriggerCount: shouldUpgradeV1
+        ? DEFAULT_PALACE_CONFIG.eventTriggerCount
+        : num(p.eventTriggerCount, DEFAULT_PALACE_CONFIG.eventTriggerCount, 6, 500),
+      eventWindowMaxEntries: shouldUpgradeV1
+        ? DEFAULT_PALACE_CONFIG.eventWindowMaxEntries
+        : num(p.eventWindowMaxEntries, DEFAULT_PALACE_CONFIG.eventWindowMaxEntries, 12, 500),
+      fixedShortTermEntries: shouldUpgradeV1
+        ? DEFAULT_PALACE_CONFIG.fixedShortTermEntries
+        : num(p.fixedShortTermEntries, DEFAULT_PALACE_CONFIG.fixedShortTermEntries, 10, 300),
       fixedRecentNodeCount: num(p.fixedRecentNodeCount, DEFAULT_PALACE_CONFIG.fixedRecentNodeCount, 0, 30),
       totalInjectTokenBudget: num(p.totalInjectTokenBudget, DEFAULT_PALACE_CONFIG.totalInjectTokenBudget, 2000, 120000),
       dormantDays: num(p.dormantDays, DEFAULT_PALACE_CONFIG.dormantDays, 3, 180),
@@ -75,6 +87,10 @@ export function loadPalaceConfig(): PalaceConfig {
         linter: p.prompts?.linter || DEFAULT_PALACE_PROMPTS.linter,
       },
     };
+    if (shouldUpgradeV1) {
+      kvSet(CONFIG_KEY, JSON.stringify(loaded));
+    }
+    return loaded;
   } catch {
     return { ...DEFAULT_PALACE_CONFIG };
   }

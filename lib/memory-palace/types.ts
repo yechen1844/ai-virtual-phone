@@ -147,6 +147,7 @@ export type PalaceTensionItem = {
 export type PalacePromptKey = "extract" | "boxCompress" | "digestion" | "daily" | "reflection" | "linter";
 
 export type PalaceConfig = {
+  configSchemaVersion?: number;
   enabledCharacters: Record<string, boolean>;
   /** 活动触发与窗口设置 */
   eventTriggerCount: number;
@@ -199,6 +200,8 @@ export type PalaceMigrationState = {
   startedAt: string | null;
   updatedAt: string | null;
   error?: string;
+  failedStep?: "extract" | "daily" | "reflection";
+  llmCalls?: number;
   failedDates: string[];
   report?: PalaceMigrationReport;
 };
