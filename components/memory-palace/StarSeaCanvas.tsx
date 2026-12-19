@@ -8,6 +8,7 @@ import {
   Edit3,
   Eye,
   EyeOff,
+  History,
   Maximize2,
   Minimize2,
   Minus,
@@ -336,6 +337,32 @@ function drawTiltedHorologyDial(
   ctx.restore();
 }
 
+function drawSoftLightBeam(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  radius: number,
+  angle: number,
+  rgb: string,
+  alpha: number,
+) {
+  const beamLen = radius * 3.4;
+  const halfW = radius * 0.52;
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(angle);
+  const g = ctx.createRadialGradient(0, 0, radius * 0.15, 0, 0, beamLen);
+  g.addColorStop(0, `rgba(${rgb}, ${alpha})`);
+  g.addColorStop(0.35, `rgba(${rgb}, ${alpha * 0.42})`);
+  g.addColorStop(0.7, `rgba(${rgb}, ${alpha * 0.12})`);
+  g.addColorStop(1, `rgba(${rgb}, 0)`);
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.ellipse(0, 0, beamLen, halfW, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
 export interface StarSeaCanvasProps {
   theme: PalaceTheme;
   plates: PalacePlate[];
@@ -386,6 +413,7 @@ export function StarSeaCanvas({
   const [flyMode, setFlyMode] = useState<boolean>(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [showLabels, setShowLabels] = useState<boolean>(true);
+  const [showArchived, setShowArchived] = useState<boolean>(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [activeLayers, setActiveLayers] = useState<Record<StarLayerKey, boolean>>({
     plate: true,
@@ -468,10 +496,25 @@ export function StarSeaCanvas({
     const activeOrRecentStates = activeLayers.state
       ? states.filter((s) => s.status === "active").slice(0, 14)
       : [];
-    const visibleBoxes = activeLayers.box ? boxes.slice(0, 26) : [];
+    const sortedBoxes = [...boxes].sort((a, b) => {
+      if (a.status !== b.status) return a.status === "active" ? -1 : 1;
+      return b.lastActiveAt.localeCompare(a.lastActiveAt);
+    });
+    const visibleBoxes = activeLayers.box
+      ? sortedBoxes.filter((b) => showArchived || b.status !== "dormant").slice(0, 36)
+      : [];
     const boxIdSet = new Set(boxes.map((b) => b.id));
     const orphanNodes = activeLayers.box
-      ? nodes.filter((n) => !n.boxId || !boxIdSet.has(n.boxId)).slice(0, 12)
+      ? nodes
+          .filter((n) => {
+            const isArchivedNode = n.tags.includes("核心归档") || (n.boxId ? false : true);
+            if (!n.boxId || !boxIdSet.has(n.boxId)) {
+              if (!showArchived && n.tags.includes("核心归档")) return false;
+              return isArchivedNode;
+            }
+            return false;
+          })
+          .slice(0, showArchived ? 24 : 12)
       : [];
     const visibleTensions = activeLayers.tension
       ? tensions.filter((t) => t.status === "active").slice(0, 14)
@@ -549,11 +592,11 @@ export function StarSeaCanvas({
         layer: "box",
         kind: "box",
         title: `事件盒 · ${b.title}`,
-        subtitle: `主星团（${b.nodeIds.length} 片段 · ${isDormant ? "休眠中" : "活跃"}）`,
+        subtitle: `主星团（${b.nodeIds.length} 片段 · ${isDormant ? "休眠归档" : "活跃"}）`,
         body: b.summary,
         dateLabel: b.lastActiveAt?.slice(0, 10),
         dormant: isDormant,
-        r: isDormant ? 7.0 : Math.min(10.5, 7.8 + Math.sqrt(Math.max(1, b.nodeIds.length)) * 0.7),
+        r: isDormant ? 4.5 : Math.min(10.5, 7.8 + Math.sqrt(Math.max(1, b.nodeIds.length)) * 0.7),
         z: zc.z,
         ox: zc.ox,
         oy: zc.oy,
@@ -568,18 +611,20 @@ export function StarSeaCanvas({
       });
     });
 
-    // 3b. Orphan Nodes (if any exist outside boxes)
+    // 3b. Orphan / Archived Nodes
     orphanNodes.forEach((n, idx) => {
       const zc = computeZoneCoord("orphan_node", idx, orphanNodes.length, n.id);
+      const isArchived = n.tags.includes("核心归档");
       stars.push({
         id: `node:${n.id}`,
         layer: "box",
         kind: "orphan_node",
-        title: `片段 · ${n.entities[0] || n.date}`,
-        subtitle: `独立记忆片段（重要度 ${Math.round(n.importanceScore * 100)}%）`,
+        title: `${isArchived ? "归档" : "片段"} · ${n.entities[0] || n.tags[1] || n.date}`,
+        subtitle: `${isArchived ? "已归档记忆（点击点亮）" : "独立记忆片段"} · 重要度 ${Math.round(n.importanceScore * 100)}%`,
         body: n.content,
         dateLabel: n.date,
-        r: 6.4,
+        dormant: isArchived,
+        r: isArchived ? 4.3 : 6.4,
         z: zc.z,
         ox: zc.ox,
         oy: zc.oy,
@@ -764,7 +809,7 @@ export function StarSeaCanvas({
     }
 
     return { builtStars: stars, builtEdges: edges };
-  }, [activeLayers, boxes, communities, dailies, nodes, plates, states, tensions]);
+  }, [activeLayers, boxes, communities, dailies, nodes, plates, showArchived, states, tensions]);
 
   // Keep live star positions across updates where id matches
   useEffect(() => {
@@ -1250,148 +1295,192 @@ export function StarSeaCanvas({
         const pos = w2s(m.x, m.y, m.z);
         const isSel = selId === m.id;
         const dim = Boolean(selId && !connected.has(m.id));
+        const visualR = m.dormant ? (isSel ? 7.8 : m.r) : (isSel ? m.r * 1.12 : m.r);
+        const breathe = 1 + 0.09 * Math.sin(t * 2.2 + m.seed);
 
-        let fillMain: string;
-        let fillHighlight: string;
-        let rimCol: string;
-        let glowCol: string;
+        ctx.save();
+        ctx.globalAlpha = dim ? 0.14 : m.dormant && !isSel ? (dayNow ? 0.45 : 0.34) : 1;
 
-        if (dayNow) {
-          if (m.kind === "plate" || m.kind === "worry") {
-            fillMain = "#1D4E89";
-            fillHighlight = "#4B86C9";
-            rimCol = "#B68A42";
-            glowCol = "rgba(29,78,137,0.22)";
-          } else if (m.kind === "state") {
-            fillMain = "#B23232";
-            fillHighlight = "#E06A6A";
-            rimCol = "#B68A42";
-            glowCol = "rgba(178,50,50,0.24)";
-          } else if (m.kind === "daily") {
-            fillMain = "#226B5E";
-            fillHighlight = "#4CA393";
-            rimCol = "#B68A42";
-            glowCol = "rgba(34,107,94,0.22)";
-          } else {
-            fillMain = m.dormant ? "#8D7B60" : "#C47D27";
-            fillHighlight = m.dormant ? "#C5B49A" : "#F0BA68";
-            rimCol = "#8F5B1B";
-            glowCol = "rgba(196,125,39,0.24)";
+        if (m.kind === "state") {
+          const beamRgb = dayNow ? "201, 42, 53" : "255, 76, 94";
+          const beamAlpha = isSel ? 0.42 : 0.28;
+
+          const mistR = visualR * (isSel ? 4.8 : 3.8) * breathe;
+          const mist = ctx.createRadialGradient(pos.x, pos.y, 1, pos.x, pos.y, mistR);
+          mist.addColorStop(0, `rgba(${beamRgb}, ${isSel ? 0.38 : 0.24})`);
+          mist.addColorStop(0.45, `rgba(${beamRgb}, 0.09)`);
+          mist.addColorStop(1, `rgba(${beamRgb}, 0)`);
+          ctx.fillStyle = mist;
+          ctx.beginPath();
+          ctx.arc(pos.x, pos.y, mistR, 0, Math.PI * 2);
+          ctx.fill();
+
+          const rot = Math.sin(t * 0.35 + m.seed) * 0.18 + 0.25;
+          drawSoftLightBeam(ctx, pos.x, pos.y, visualR * breathe, rot, beamRgb, beamAlpha);
+          drawSoftLightBeam(ctx, pos.x, pos.y, visualR * breathe, rot + Math.PI * 0.5, beamRgb, beamAlpha * 0.85);
+          drawSoftLightBeam(ctx, pos.x, pos.y, visualR * 0.72 * breathe, rot + Math.PI * 0.25, beamRgb, beamAlpha * 0.45);
+
+          const cr = visualR * 0.74;
+          const cg = ctx.createRadialGradient(pos.x - cr * 0.2, pos.y - cr * 0.2, 0.5, pos.x, pos.y, cr);
+          cg.addColorStop(0, dayNow ? "#FF8E96" : "#FFD6DA");
+          cg.addColorStop(0.45, dayNow ? "#E0434E" : "#FF5163");
+          cg.addColorStop(1, dayNow ? "#A81E29" : "#D92638");
+          ctx.fillStyle = cg;
+          ctx.beginPath();
+          ctx.arc(pos.x, pos.y, cr, 0, Math.PI * 2);
+          ctx.fill();
+
+          if (dayNow) {
+            ctx.strokeStyle = "#A81E29";
+            ctx.lineWidth = 1.1;
+            ctx.stroke();
           }
         } else {
-          if (m.kind === "state") {
-            fillMain = "#FFF2EC";
-            fillHighlight = "#E57F62";
-            rimCol = "#E57F62";
-            glowCol = "rgba(229,127,98,0.55)";
-          } else if (m.kind === "worry" || m.kind === "daily" || m.kind === "plate") {
-            fillMain = "#F4FAFF";
-            fillHighlight = "#90BFE3";
-            rimCol = "#90BFE3";
-            glowCol = "rgba(144,191,227,0.55)";
+          let fillMain: string;
+          let fillHighlight: string;
+          let rimCol: string;
+          let glowCol: string;
+
+          if (dayNow) {
+            if (m.dormant && !isSel) {
+              fillMain = "#7A6F5E";
+              fillHighlight = "#A89B86";
+              rimCol = "#8D7B60";
+              glowCol = "rgba(130,115,92,0.18)";
+            } else if (m.dormant && isSel) {
+              fillMain = "#D68924";
+              fillHighlight = "#FFF4DC";
+              rimCol = "#9C6E27";
+              glowCol = "rgba(214,137,36,0.45)";
+            } else if (m.kind === "plate" || m.kind === "worry") {
+              fillMain = "#1D4E89";
+              fillHighlight = "#4B86C9";
+              rimCol = "#B68A42";
+              glowCol = "rgba(29,78,137,0.22)";
+            } else if (m.kind === "daily") {
+              fillMain = "#226B5E";
+              fillHighlight = "#4CA393";
+              rimCol = "#B68A42";
+              glowCol = "rgba(34,107,94,0.22)";
+            } else {
+              fillMain = "#C47D27";
+              fillHighlight = "#F0BA68";
+              rimCol = "#8F5B1B";
+              glowCol = "rgba(196,125,39,0.24)";
+            }
           } else {
-            fillMain = m.dormant ? "#C7BFA9" : "#FFFDF6";
-            fillHighlight = m.dormant ? "#9C927E" : "#E6C584";
-            rimCol = "#E6C584";
-            glowCol = m.dormant ? "rgba(180,165,130,0.3)" : "rgba(230,197,132,0.65)";
+            if (m.dormant && !isSel) {
+              fillMain = "#7E8AA6";
+              fillHighlight = "#C6CFE2";
+              rimCol = "#9BAFD9";
+              glowCol = "rgba(155,175,215,0.24)";
+            } else if (m.dormant && isSel) {
+              fillMain = "#F3CD80";
+              fillHighlight = "#FFFDF2";
+              rimCol = "#F6D488";
+              glowCol = "rgba(246,212,136,0.68)";
+            } else if (m.kind === "worry" || m.kind === "daily" || m.kind === "plate") {
+              fillMain = "#F4FAFF";
+              fillHighlight = "#90BFE3";
+              rimCol = "#90BFE3";
+              glowCol = "rgba(144,191,227,0.55)";
+            } else {
+              fillMain = "#FFFDF6";
+              fillHighlight = "#E6C584";
+              rimCol = "#E6C584";
+              glowCol = "rgba(230,197,132,0.65)";
+            }
           }
-        }
 
-        const breathe = 1 + 0.09 * Math.sin(t * 2.2 + m.seed);
-        ctx.save();
-        ctx.globalAlpha = dim ? 0.16 : m.dormant && !isSel ? 0.62 : 1;
-
-        const glowR = m.r * (isSel ? 4.4 : 2.9) * breathe;
-        const g = ctx.createRadialGradient(pos.x, pos.y, 1, pos.x, pos.y, glowR);
-        g.addColorStop(0, glowCol);
-        g.addColorStop(1, "rgba(0,0,0,0)");
-        ctx.fillStyle = g;
-        ctx.beginPath();
-        ctx.arc(pos.x, pos.y, glowR, 0, Math.PI * 2);
-        ctx.fill();
-
-        if (m.kind === "plate") {
-          const d = m.r * (isSel ? 1.55 : 1.32);
-          ctx.strokeStyle = rimCol;
-          ctx.lineWidth = 1.4;
+          const glowR = visualR * (isSel ? 4.4 : m.dormant ? 2.1 : 2.9) * breathe;
+          const g = ctx.createRadialGradient(pos.x, pos.y, 1, pos.x, pos.y, glowR);
+          g.addColorStop(0, glowCol);
+          g.addColorStop(1, "rgba(0,0,0,0)");
+          ctx.fillStyle = g;
           ctx.beginPath();
-          ctx.moveTo(pos.x, pos.y - d);
-          ctx.lineTo(pos.x + d, pos.y);
-          ctx.lineTo(pos.x, pos.y + d);
-          ctx.lineTo(pos.x - d, pos.y);
-          ctx.closePath();
-          ctx.stroke();
-        } else if (m.kind === "state") {
-          ctx.save();
-          ctx.translate(pos.x, pos.y);
-          ctx.rotate(t * 0.7);
-          ctx.setLineDash([4, 3]);
-          ctx.strokeStyle = dayNow ? fillMain : rimCol;
-          ctx.lineWidth = 1.5;
-          ctx.beginPath();
-          ctx.arc(0, 0, m.r * 1.8, 0, Math.PI * 2);
-          ctx.stroke();
-          ctx.restore();
-        } else if (m.kind === "box") {
-          const satCount = Math.min(4, Math.max(1, m.rawBoxNodes?.length || 2));
-          for (let k = 0; k < satCount; k += 1) {
-            const ang = t * 0.85 + k * ((Math.PI * 2) / satCount) + m.seed;
-            ctx.fillStyle = rimCol;
+          ctx.arc(pos.x, pos.y, glowR, 0, Math.PI * 2);
+          ctx.fill();
+
+          if (m.kind === "plate") {
+            const d = visualR * (isSel ? 1.55 : 1.32);
+            ctx.strokeStyle = rimCol;
+            ctx.lineWidth = 1.4;
             ctx.beginPath();
-            ctx.arc(
-              pos.x + Math.cos(ang) * m.r * 1.9,
-              pos.y + Math.sin(ang) * m.r * 1.9,
-              1.75,
-              0,
-              Math.PI * 2,
-            );
-            ctx.fill();
+            ctx.moveTo(pos.x, pos.y - d);
+            ctx.lineTo(pos.x + d, pos.y);
+            ctx.lineTo(pos.x, pos.y + d);
+            ctx.lineTo(pos.x - d, pos.y);
+            ctx.closePath();
+            ctx.stroke();
+          } else if (m.kind === "box") {
+            const satCount = Math.min(4, Math.max(1, m.rawBoxNodes?.length || 2));
+            for (let k = 0; k < satCount; k += 1) {
+              const ang = t * 0.85 + k * ((Math.PI * 2) / satCount) + m.seed;
+              ctx.fillStyle = rimCol;
+              ctx.beginPath();
+              ctx.arc(
+                pos.x + Math.cos(ang) * visualR * 1.9,
+                pos.y + Math.sin(ang) * visualR * 1.9,
+                1.75,
+                0,
+                Math.PI * 2,
+              );
+              ctx.fill();
+            }
           }
-        }
 
-        const cr = isSel ? m.r * 0.86 : m.r * 0.68;
-        const cg = ctx.createRadialGradient(
-          pos.x - cr * 0.28,
-          pos.y - cr * 0.28,
-          0.5,
-          pos.x,
-          pos.y,
-          cr,
-        );
-        cg.addColorStop(0, fillHighlight);
-        cg.addColorStop(1, fillMain);
-        ctx.fillStyle = cg;
-        ctx.beginPath();
-        ctx.arc(pos.x, pos.y, cr, 0, Math.PI * 2);
-        ctx.fill();
-
-        if (dayNow) {
-          ctx.strokeStyle = rimCol;
-          ctx.lineWidth = 1.25;
-          ctx.stroke();
-        } else if (isSel || m.r >= 7.2) {
-          const arm = isSel ? m.r * 2.5 : m.r * 1.75;
-          ctx.strokeStyle = "rgba(255, 248, 226, 0.85)";
-          ctx.lineWidth = isSel ? 1.1 : 0.75;
+          const cr = isSel ? visualR * 0.86 : visualR * 0.68;
+          const cg = ctx.createRadialGradient(
+            pos.x - cr * 0.28,
+            pos.y - cr * 0.28,
+            0.5,
+            pos.x,
+            pos.y,
+            cr,
+          );
+          cg.addColorStop(0, fillHighlight);
+          cg.addColorStop(1, fillMain);
+          ctx.fillStyle = cg;
           ctx.beginPath();
-          ctx.moveTo(pos.x - arm, pos.y);
-          ctx.lineTo(pos.x + arm, pos.y);
-          ctx.moveTo(pos.x, pos.y - arm);
-          ctx.lineTo(pos.x, pos.y + arm);
-          ctx.stroke();
+          ctx.arc(pos.x, pos.y, cr, 0, Math.PI * 2);
+          ctx.fill();
+
+          if (dayNow) {
+            ctx.strokeStyle = rimCol;
+            ctx.lineWidth = 1.25;
+            ctx.stroke();
+          } else if (isSel || (!m.dormant && visualR >= 7.2)) {
+            const arm = isSel ? visualR * 2.5 : visualR * 1.75;
+            ctx.strokeStyle = "rgba(255, 248, 226, 0.85)";
+            ctx.lineWidth = isSel ? 1.15 : 0.75;
+            ctx.beginPath();
+            ctx.moveTo(pos.x - arm, pos.y);
+            ctx.lineTo(pos.x + arm, pos.y);
+            ctx.moveTo(pos.x, pos.y - arm);
+            ctx.lineTo(pos.x, pos.y + arm);
+            ctx.stroke();
+          }
         }
 
         if (showLabelsRef.current) {
           const shortLabel = m.title.length > 15 ? `${m.title.slice(0, 15)}…` : m.title;
-          ctx.font = isSel ? "600 12px Georgia, 'Songti SC', serif" : "500 11px sans-serif";
+          ctx.font = isSel
+            ? "600 12px Georgia, 'Songti SC', serif"
+            : m.dormant
+              ? "400 10px sans-serif"
+              : "500 11px sans-serif";
           ctx.fillStyle = isSel
             ? dayNow
               ? "#181512"
               : "#FAF3E4"
-            : dayNow
-              ? "rgba(28, 24, 20, 0.84)"
-              : "rgba(238, 228, 208, 0.76)";
-          ctx.fillText(shortLabel, pos.x + m.r + 9, pos.y + 3.5);
+            : m.dormant
+              ? dayNow
+                ? "rgba(60, 52, 42, 0.56)"
+                : "rgba(200, 212, 232, 0.52)"
+              : dayNow
+                ? "rgba(28, 24, 20, 0.84)"
+                : "rgba(238, 228, 208, 0.76)";
+          ctx.fillText(shortLabel, pos.x + visualR + 9, pos.y + 3.5);
         }
         ctx.restore();
       }
@@ -1749,6 +1838,16 @@ export function StarSeaCanvas({
 
           <button
             type="button"
+            onClick={() => setShowArchived((prev) => !prev)}
+            className={`mp-btn ${showArchived ? "mp-btn-primary" : ""}`}
+            title="切换显示/隐藏已归档与休眠记忆星"
+          >
+            <History className="w-3.5 h-3.5" strokeWidth={1.35} />
+            <span>{showArchived ? "归档星：显" : "归档星：隐"}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setShowLabels((prev) => !prev)}
             className="mp-btn"
           >
@@ -1831,6 +1930,15 @@ export function StarSeaCanvas({
                 style={{ zIndex: 20 }}
               >
                 <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowArchived((prev) => !prev)}
+                    className={`mp-btn py-1.5 px-3 text-xs ${showArchived ? "mp-btn-primary" : ""}`}
+                    style={!showArchived ? { background: "var(--mp-surface-solid)" } : undefined}
+                  >
+                    <History className="w-3.5 h-3.5" strokeWidth={1.35} />
+                    <span>{showArchived ? "归档星：显" : "归档星：隐"}</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => setShowLabels((prev) => !prev)}
