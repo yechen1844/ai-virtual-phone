@@ -1,10 +1,13 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Check,
   Compass,
   Edit3,
+  Eye,
+  EyeOff,
   Maximize2,
   Minimize2,
   Minus,
@@ -382,6 +385,7 @@ export function StarSeaCanvas({
 
   const [flyMode, setFlyMode] = useState<boolean>(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+  const [showLabels, setShowLabels] = useState<boolean>(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [activeLayers, setActiveLayers] = useState<Record<StarLayerKey, boolean>>({
     plate: true,
@@ -410,6 +414,7 @@ export function StarSeaCanvas({
   if (!fieldStarsRef.current) fieldStarsRef.current = createFieldStars();
   const meteorsRef = useRef<Meteor[]>([]);
   const camRef = useRef({ x: 0, y: 0, zoom: 1, tx: 0, ty: 0, tzoom: 1 });
+  const panVelRef = useRef({ vx: 0, vy: 0, lastSx: 0, lastSy: 0, lastTime: 0 });
   const mouseRef = useRef({ x: -999, y: -999 });
   const dragNodeRef = useRef<CanvasStar | null>(null);
   const panStartRef = useRef<{ sx: number; sy: number; cx: number; cy: number } | null>(null);
@@ -426,10 +431,19 @@ export function StarSeaCanvas({
   const sizeRef = useRef({ W: 680, H: 440 });
   const timeRef = useRef(0);
   const starsRef = useRef<CanvasStar[]>([]);
+  const starMapRef = useRef<Map<string, CanvasStar>>(new Map());
   const edgesRef = useRef<CanvasEdge[]>([]);
+  const bgCacheRef = useRef<{
+    canvas: HTMLCanvasElement;
+    W: number;
+    H: number;
+    dpr: number;
+    isDay: boolean;
+  } | null>(null);
   const selectedIdRef = useRef<string | null>(null);
   const flyModeRef = useRef<boolean>(false);
   const isDayRef = useRef<boolean>(isDay);
+  const showLabelsRef = useRef<boolean>(true);
 
   useEffect(() => {
     flyModeRef.current = flyMode;
@@ -438,6 +452,10 @@ export function StarSeaCanvas({
   useEffect(() => {
     isDayRef.current = isDay;
   }, [isDay]);
+
+  useEffect(() => {
+    showLabelsRef.current = showLabels;
+  }, [showLabels]);
 
   // Build real constellation stars & edges from Memory Palace data
   const { builtStars, builtEdges } = useMemo(() => {
@@ -769,6 +787,7 @@ export function StarSeaCanvas({
         y: H * 0.49 + next.oy * H * 0.72,
       };
     });
+    starMapRef.current = new Map(starsRef.current.map((s) => [s.id, s]));
     edgesRef.current = builtEdges;
     if (selectedId && !builtStars.some((s) => s.id === selectedId)) {
       setSelectedId(null);
@@ -825,35 +844,19 @@ export function StarSeaCanvas({
   const enterFullscreenPanorama = useCallback(() => {
     clearFocus();
     setIsFullscreen(true);
-    const el = wrapRef.current;
-    if (el && typeof el.requestFullscreen === "function" && !document.fullscreenElement) {
-      void el.requestFullscreen().catch(() => {});
-    }
   }, [clearFocus]);
 
   const exitFullscreenPanorama = useCallback(() => {
     setIsFullscreen(false);
-    if (typeof document !== "undefined" && document.fullscreenElement) {
-      void document.exitFullscreen().catch(() => {});
-    }
   }, []);
 
   useEffect(() => {
+    if (!isFullscreen) return;
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape" && isFullscreen) exitFullscreenPanorama();
-    };
-    const onFsChange = () => {
-      if (!document.fullscreenElement) {
-        // Keep user in CSS fullscreen if they didn't press ESC cleanly? Wait: if browser exited native FS via ESC, sync exit too
-        setIsFullscreen((prev) => (prev ? false : prev));
-      }
+      if (ev.key === "Escape") exitFullscreenPanorama();
     };
     window.addEventListener("keydown", onKeyDown);
-    document.addEventListener("fullscreenchange", onFsChange);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      document.removeEventListener("fullscreenchange", onFsChange);
-    };
+    return () => window.removeEventListener("keydown", onKeyDown);
   }, [exitFullscreenPanorama, isFullscreen]);
 
   // Main 60fps Canvas Render & Resize Loop
@@ -970,44 +973,119 @@ export function StarSeaCanvas({
         }
       }
 
-      cam.x += (cam.tx - cam.x) * 0.1;
-      cam.y += (cam.ty - cam.y) * 0.1;
-      cam.zoom += (cam.tzoom - cam.zoom) * 0.1;
+      // Inertial coasting after pan release & smooth lerp for programmatic fly-to
+      const isPanningNow = Boolean(panStartRef.current || pinchRef.current);
+      if (!isPanningNow) {
+        const pv = panVelRef.current;
+        if (Math.abs(pv.vx) > 0.08 || Math.abs(pv.vy) > 0.08) {
+          cam.tx += pv.vx;
+          cam.ty += pv.vy;
+          cam.x = cam.tx;
+          cam.y = cam.ty;
+          pv.vx *= 0.9;
+          pv.vy *= 0.9;
+        } else {
+          pv.vx = 0;
+          pv.vy = 0;
+          cam.x += (cam.tx - cam.x) * 0.16;
+          cam.y += (cam.ty - cam.y) * 0.16;
+        }
+      }
+      cam.zoom += (cam.tzoom - cam.zoom) * 0.18;
+
+      // Offscreen static backdrop cache (massive Android WebView FPS boost)
+      const curDpr = Math.min(window.devicePixelRatio || 1, 2);
+      let cache = bgCacheRef.current;
+      if (
+        !cache ||
+        cache.W !== W ||
+        cache.H !== H ||
+        cache.dpr !== curDpr ||
+        cache.isDay !== dayNow
+      ) {
+        const off = cache?.canvas ?? document.createElement("canvas");
+        off.width = W * curDpr;
+        off.height = H * curDpr;
+        const octx = off.getContext("2d");
+        if (octx) {
+          octx.setTransform(curDpr, 0, 0, curDpr, 0, 0);
+          if (dayNow) {
+            const bg = octx.createRadialGradient(
+              W * 0.5,
+              H * 0.48,
+              25,
+              W * 0.5,
+              H * 0.5,
+              Math.max(W, H) * 0.78,
+            );
+            bg.addColorStop(0, "#FFFFFF");
+            bg.addColorStop(0.45, "#F9F4E9");
+            bg.addColorStop(1, "#EAE0CE");
+            octx.fillStyle = bg;
+            octx.fillRect(0, 0, W, H);
+
+            octx.strokeStyle = "rgba(176, 140, 82, 0.08)";
+            octx.lineWidth = 0.8;
+            for (let i = 0; i < 36; i += 1) {
+              const a = (i / 36) * Math.PI * 2;
+              octx.beginPath();
+              octx.moveTo(W * 0.5 + Math.cos(a) * 28, H * 0.49 + Math.sin(a) * 28);
+              octx.lineTo(
+                W * 0.5 + Math.cos(a) * Math.max(W, H) * 0.6,
+                H * 0.49 + Math.sin(a) * Math.max(W, H) * 0.6,
+              );
+              octx.stroke();
+            }
+          } else {
+            const bg = octx.createRadialGradient(
+              W * 0.52,
+              H * 0.45,
+              20,
+              W * 0.5,
+              H * 0.5,
+              Math.max(W, H) * 0.82,
+            );
+            bg.addColorStop(0, "#101933");
+            bg.addColorStop(0.55, "#070B17");
+            bg.addColorStop(1, "#03050B");
+            octx.fillStyle = bg;
+            octx.fillRect(0, 0, W, H);
+
+            const neb1 = octx.createRadialGradient(W * 0.62, H * 0.34, 15, W * 0.62, H * 0.34, W * 0.44);
+            neb1.addColorStop(0, "rgba(222, 174, 102, 0.16)");
+            neb1.addColorStop(0.45, "rgba(84, 130, 180, 0.09)");
+            neb1.addColorStop(1, "rgba(0,0,0,0)");
+            octx.fillStyle = neb1;
+            octx.fillRect(0, 0, W, H);
+
+            const neb2 = octx.createRadialGradient(W * 0.28, H * 0.68, 12, W * 0.28, H * 0.68, W * 0.42);
+            neb2.addColorStop(0, "rgba(92, 158, 188, 0.15)");
+            neb2.addColorStop(0.5, "rgba(56, 78, 136, 0.07)");
+            neb2.addColorStop(1, "rgba(0,0,0,0)");
+            octx.fillStyle = neb2;
+            octx.fillRect(0, 0, W, H);
+
+            // Static faint background Milky Way stars (fast crisp fillRect)
+            for (let i = 110; i < fieldStars.length; i += 1) {
+              const s = fieldStars[i];
+              octx.globalAlpha = s.alpha * 0.78;
+              octx.fillStyle = s.color;
+              const d = s.size * 1.4;
+              octx.fillRect(s.x * W - d * 0.5, s.y * H - d * 0.5, d, d);
+            }
+            octx.globalAlpha = 1;
+          }
+          cache = { canvas: off, W, H, dpr: curDpr, isDay: dayNow };
+          bgCacheRef.current = cache;
+        }
+      }
 
       ctx.clearRect(0, 0, W, H);
+      if (cache) {
+        ctx.drawImage(cache.canvas, 0, 0, W, H);
+      }
 
       if (dayNow) {
-        // White-Jade & Champagne Sunburst Guilloche Horology Sanctum
-        const bg = ctx.createRadialGradient(
-          W * 0.5,
-          H * 0.48,
-          25,
-          W * 0.5,
-          H * 0.5,
-          Math.max(W, H) * 0.78,
-        );
-        bg.addColorStop(0, "#FFFFFF");
-        bg.addColorStop(0.45, "#F9F4E9");
-        bg.addColorStop(1, "#EAE0CE");
-        ctx.fillStyle = bg;
-        ctx.fillRect(0, 0, W, H);
-
-        const c = w2s(W * 0.5, H * 0.49, 0.3);
-        ctx.save();
-        ctx.strokeStyle = "rgba(176, 140, 82, 0.08)";
-        ctx.lineWidth = 0.8;
-        for (let i = 0; i < 36; i += 1) {
-          const a = (i / 36) * Math.PI * 2;
-          ctx.beginPath();
-          ctx.moveTo(c.x + Math.cos(a) * 28, c.y + Math.sin(a) * 28);
-          ctx.lineTo(
-            c.x + Math.cos(a) * Math.max(W, H) * 0.6,
-            c.y + Math.sin(a) * Math.max(W, H) * 0.6,
-          );
-          ctx.stroke();
-        }
-        ctx.restore();
-
         const parX = mouse.x > 0 ? (mouse.x / W - 0.5) * 10 : 0;
         const parY = mouse.y > 0 ? (mouse.y / H - 0.5) * 8 : 0;
         drawTiltedHorologyDial(
@@ -1033,47 +1111,17 @@ export function StarSeaCanvas({
           0.38,
         );
 
-        for (let i = 0; i < 55 && i < fieldStars.length; i += 1) {
+        for (let i = 0; i < 42 && i < fieldStars.length; i += 1) {
           const s = fieldStars[i];
           const sx = (s.x * W + Math.sin(t * 0.4 + i) * 6 + W) % W;
           const sy = (s.y * H - t * 4 * s.z + H * 20) % H;
-          ctx.globalAlpha = 0.25 * (0.5 + 0.5 * Math.sin(t + i));
+          ctx.globalAlpha = 0.28 * (0.5 + 0.5 * Math.sin(t + i));
           ctx.fillStyle = "#C48E3A";
-          ctx.beginPath();
-          ctx.arc(sx, sy, s.size * 0.9, 0, Math.PI * 2);
-          ctx.fill();
+          const d = s.size * 1.4;
+          ctx.fillRect(sx, sy, d, d);
         }
         ctx.globalAlpha = 1;
       } else {
-        // Obsidian Night Galactic Milky Way
-        const bg = ctx.createRadialGradient(
-          W * 0.52,
-          H * 0.45,
-          20,
-          W * 0.5,
-          H * 0.5,
-          Math.max(W, H) * 0.82,
-        );
-        bg.addColorStop(0, "#101933");
-        bg.addColorStop(0.55, "#070B17");
-        bg.addColorStop(1, "#03050B");
-        ctx.fillStyle = bg;
-        ctx.fillRect(0, 0, W, H);
-
-        const neb1 = ctx.createRadialGradient(W * 0.62, H * 0.34, 15, W * 0.62, H * 0.34, W * 0.44);
-        neb1.addColorStop(0, "rgba(222, 174, 102, 0.16)");
-        neb1.addColorStop(0.45, "rgba(84, 130, 180, 0.09)");
-        neb1.addColorStop(1, "rgba(0,0,0,0)");
-        ctx.fillStyle = neb1;
-        ctx.fillRect(0, 0, W, H);
-
-        const neb2 = ctx.createRadialGradient(W * 0.28, H * 0.68, 12, W * 0.28, H * 0.68, W * 0.42);
-        neb2.addColorStop(0, "rgba(92, 158, 188, 0.15)");
-        neb2.addColorStop(0.5, "rgba(56, 78, 136, 0.07)");
-        neb2.addColorStop(1, "rgba(0,0,0,0)");
-        ctx.fillStyle = neb2;
-        ctx.fillRect(0, 0, W, H);
-
         const c = w2s(W * 0.5, H * 0.49, 0.4);
         ctx.save();
         ctx.strokeStyle = "rgba(216, 186, 122, 0.12)";
@@ -1083,17 +1131,19 @@ export function StarSeaCanvas({
         ctx.stroke();
         ctx.restore();
 
-        const parX = mouse.x > 0 ? (mouse.x / W - 0.5) * 20 : 0;
-        const parY = mouse.y > 0 ? (mouse.y / H - 0.5) * 14 : 0;
-        for (const s of fieldStars) {
+        // Only 110 brighter parallax twinkling stars per frame via crisp fillRect
+        const parX = mouse.x > 0 ? (mouse.x / W - 0.5) * 18 : 0;
+        const parY = mouse.y > 0 ? (mouse.y / H - 0.5) * 12 : 0;
+        const twLim = Math.min(110, fieldStars.length);
+        for (let i = 0; i < twLim; i += 1) {
+          const s = fieldStars[i];
           const sx = (s.x * W + parX * s.z - cam.x * 0.35 * s.z + W * 2) % W;
           const sy = (s.y * H + parY * s.z - cam.y * 0.35 * s.z + H * 2) % H;
           const tw = 0.55 + 0.45 * Math.sin(t * 2.1 + s.phase);
           ctx.globalAlpha = s.alpha * tw;
           ctx.fillStyle = s.color;
-          ctx.beginPath();
-          ctx.arc(sx, sy, s.size, 0, Math.PI * 2);
-          ctx.fill();
+          const d = s.size * 1.65;
+          ctx.fillRect(sx - d * 0.5, sy - d * 0.5, d, d);
         }
         ctx.globalAlpha = 1;
 
@@ -1143,7 +1193,7 @@ export function StarSeaCanvas({
         }
       }
 
-      const starMap = new Map(stars.map((s) => [s.id, s]));
+      const starMap = starMapRef.current;
       const gold = dayNow ? "#9C6E27" : "#E6C584";
       const conflictCol = dayNow ? "#B23232" : "#E57F62";
       const silver = dayNow ? "#1D4E89" : "#90BFE3";
@@ -1322,16 +1372,18 @@ export function StarSeaCanvas({
           ctx.stroke();
         }
 
-        const shortLabel = m.title.length > 15 ? `${m.title.slice(0, 15)}…` : m.title;
-        ctx.font = isSel ? "600 12px Georgia, 'Songti SC', serif" : "500 11px sans-serif";
-        ctx.fillStyle = isSel
-          ? dayNow
-            ? "#181512"
-            : "#FAF3E4"
-          : dayNow
-            ? "rgba(28, 24, 20, 0.84)"
-            : "rgba(238, 228, 208, 0.76)";
-        ctx.fillText(shortLabel, pos.x + m.r + 9, pos.y + 3.5);
+        if (showLabelsRef.current) {
+          const shortLabel = m.title.length > 15 ? `${m.title.slice(0, 15)}…` : m.title;
+          ctx.font = isSel ? "600 12px Georgia, 'Songti SC', serif" : "500 11px sans-serif";
+          ctx.fillStyle = isSel
+            ? dayNow
+              ? "#181512"
+              : "#FAF3E4"
+            : dayNow
+              ? "rgba(28, 24, 20, 0.84)"
+              : "rgba(238, 228, 208, 0.76)";
+          ctx.fillText(shortLabel, pos.x + m.r + 9, pos.y + 3.5);
+        }
         ctx.restore();
       }
 
@@ -1344,7 +1396,7 @@ export function StarSeaCanvas({
       cancelAnimationFrame(rafId);
       ro.disconnect();
     };
-  }, []);
+  }, [isFullscreen]);
 
   // Pointer helpers (attached cleanly to canvas)
   const hitTest = useCallback((sx: number, sy: number): CanvasStar | null => {
@@ -1389,6 +1441,10 @@ export function StarSeaCanvas({
     }
 
     movedRef.current = false;
+    panVelRef.current = { vx: 0, vy: 0, lastSx: sx, lastSy: sy, lastTime: performance.now() };
+    if (e.pointerType !== "mouse") {
+      mouseRef.current = { x: -999, y: -999 };
+    }
     const hit = hitTest(sx, sy);
     if (hit && !flyModeRef.current) {
       dragNodeRef.current = hit;
@@ -1396,8 +1452,8 @@ export function StarSeaCanvas({
       panStartRef.current = {
         sx,
         sy,
-        cx: camRef.current.tx,
-        cy: camRef.current.ty,
+        cx: camRef.current.x,
+        cy: camRef.current.y,
       };
     }
   };
@@ -1406,7 +1462,9 @@ export function StarSeaCanvas({
     const rect = e.currentTarget.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
-    mouseRef.current = { x: sx, y: sy };
+    if (e.pointerType === "mouse" && !panStartRef.current && !dragNodeRef.current) {
+      mouseRef.current = { x: sx, y: sy };
+    }
     if (pointersRef.current.has(e.pointerId)) {
       pointersRef.current.set(e.pointerId, { sx, sy });
     }
@@ -1443,8 +1501,25 @@ export function StarSeaCanvas({
       const dx = sx - panStartRef.current.sx;
       const dy = sy - panStartRef.current.sy;
       if (Math.hypot(dx, dy) > 4) movedRef.current = true;
-      cam.tx = panStartRef.current.cx - dx / cam.zoom;
-      cam.ty = panStartRef.current.cy - dy / cam.zoom;
+      // 1:1 direct camera tracking during drag — zero lag!
+      const nx = panStartRef.current.cx - dx / cam.zoom;
+      const ny = panStartRef.current.cy - dy / cam.zoom;
+      const now = performance.now();
+      const dt = Math.max(8, now - panVelRef.current.lastTime);
+      const stepDx = sx - panVelRef.current.lastSx;
+      const stepDy = sy - panVelRef.current.lastSy;
+      const scaleF = 16 / dt / cam.zoom;
+      panVelRef.current = {
+        vx: Math.max(-24, Math.min(24, -stepDx * scaleF)),
+        vy: Math.max(-24, Math.min(24, -stepDy * scaleF)),
+        lastSx: sx,
+        lastSy: sy,
+        lastTime: now,
+      };
+      cam.tx = nx;
+      cam.ty = ny;
+      cam.x = nx;
+      cam.y = ny;
     }
   };
 
@@ -1663,6 +1738,19 @@ export function StarSeaCanvas({
             <span>{flyMode ? "交互：飞跃聚焦" : "交互：引力拖曳"}</span>
           </button>
 
+          <button
+            type="button"
+            onClick={() => setShowLabels((prev) => !prev)}
+            className="mp-btn"
+          >
+            {showLabels ? (
+              <EyeOff className="w-3.5 h-3.5" strokeWidth={1.35} />
+            ) : (
+              <Eye className="w-3.5 h-3.5" strokeWidth={1.35} />
+            )}
+            <span>{showLabels ? "隐藏文字" : "显示文字"}</span>
+          </button>
+
           <button type="button" onClick={() => adjustZoom(0.2)} className="mp-btn" title="放大">
             <Plus className="w-3.5 h-3.5" strokeWidth={1.35} />
           </button>
@@ -1676,65 +1764,90 @@ export function StarSeaCanvas({
         </div>
       </div>
 
-      {/* Star Sea / Horology Stage */}
-      <div
-        ref={wrapRef}
-        className={isFullscreen ? "mp-canvas-wrap mp-canvas-fullscreen" : "mp-canvas-wrap"}
-      >
-        <canvas
-          ref={canvasRef}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          onPointerCancel={handlePointerCancel}
-          onPointerLeave={() => {
-            mouseRef.current = { x: -999, y: -999 };
-            if (pointersRef.current.size === 0) {
-              dragNodeRef.current = null;
-              panStartRef.current = null;
-            }
-          }}
-          onWheel={handleWheel}
-          className="block w-full h-full select-none touch-none cursor-grab active:cursor-grabbing"
-        />
+      {/* Star Sea / Horology Stage (portaled to body in fullscreen to avoid shell transform/status-bar clipping) */}
+      {(() => {
+        const stage = (
+          <div
+            ref={wrapRef}
+            data-theme={theme}
+            className={isFullscreen ? "mp-root mp-canvas-wrap mp-canvas-fullscreen" : "mp-canvas-wrap"}
+            style={isFullscreen ? { padding: 0, border: "none", borderRadius: 0 } : undefined}
+          >
+            <canvas
+              ref={canvasRef}
+              onPointerDown={handlePointerDown}
+              onPointerMove={handlePointerMove}
+              onPointerUp={handlePointerUp}
+              onPointerCancel={handlePointerCancel}
+              onPointerLeave={() => {
+                mouseRef.current = { x: -999, y: -999 };
+                if (pointersRef.current.size === 0) {
+                  dragNodeRef.current = null;
+                  panStartRef.current = null;
+                }
+              }}
+              onWheel={handleWheel}
+              className="block w-full h-full select-none touch-none cursor-grab active:cursor-grabbing"
+            />
 
-        {/* Editorial Top-Left HUD */}
-        <div className="pointer-events-none absolute top-3 left-3.5 space-y-0.5 max-w-[60%]">
-          <div className="mp-kicker">
-            {isDay ? "HOROLOGY SANCTUM · 白昼时计" : "CELESTIAL ABYSS · 黑夜星海"}
-          </div>
-          <div className="mp-serif text-sm" style={{ color: "var(--mp-ink)" }}>
-            {isDay ? "白玉钟表殿 · 宝石时计" : "黑曜银河 · 深空星群"}
-          </div>
-        </div>
+            {/* Editorial Top-Left HUD */}
+            <div
+              className={`pointer-events-none absolute left-3.5 space-y-0.5 max-w-[46%] ${
+                isFullscreen ? "mp-fs-hud-top" : "top-3"
+              }`}
+            >
+              <div className="mp-kicker">
+                {isDay ? "HOROLOGY SANCTUM · 白昼时计" : "CELESTIAL ABYSS · 黑夜星海"}
+              </div>
+              <div className="mp-serif text-sm" style={{ color: "var(--mp-ink)" }}>
+                {isDay ? "白玉钟表殿 · 宝石时计" : "黑曜银河 · 深空星群"}
+              </div>
+            </div>
 
-        {/* Top-Right Star Count & Fullscreen Controls */}
-        <div className="absolute top-3 right-3.5 flex flex-wrap items-center justify-end gap-1.5">
-          <span className="pointer-events-none mp-badge" style={{ background: "var(--mp-surface)" }}>
-            {builtStars.length} 星 · {builtEdges.length} 脉
-          </span>
-          {isFullscreen && (
-            <>
-              <button
-                type="button"
-                onClick={clearFocus}
-                className="mp-btn py-1 px-2 text-[11px]"
-                style={{ background: "var(--mp-surface)" }}
-              >
-                <RotateCcw className="w-3 h-3" strokeWidth={1.35} />
-                <span>复位视角</span>
-              </button>
-              <button
-                type="button"
-                onClick={exitFullscreenPanorama}
-                className="mp-btn mp-btn-primary py-1 px-2 text-[11px]"
-              >
-                <Minimize2 className="w-3 h-3" strokeWidth={1.4} />
-                <span>退出全屏</span>
-              </button>
-            </>
-          )}
-        </div>
+            {/* Top-Right Star Count & Fullscreen Controls */}
+            <div
+              className={`absolute right-3.5 flex flex-wrap items-center justify-end gap-1.5 ${
+                isFullscreen ? "mp-fs-hud-top" : "top-3"
+              }`}
+            >
+              <span className="pointer-events-none mp-badge" style={{ background: "var(--mp-surface)" }}>
+                {builtStars.length} 星 · {builtEdges.length} 脉
+              </span>
+              {isFullscreen && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setShowLabels((prev) => !prev)}
+                    className="mp-btn py-1.5 px-2.5 text-xs"
+                    style={{ background: "var(--mp-surface-solid)" }}
+                  >
+                    {showLabels ? (
+                      <EyeOff className="w-3.5 h-3.5" strokeWidth={1.35} />
+                    ) : (
+                      <Eye className="w-3.5 h-3.5" strokeWidth={1.35} />
+                    )}
+                    <span>{showLabels ? "隐藏文字" : "显示文字"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={clearFocus}
+                    className="mp-btn py-1.5 px-2.5 text-xs"
+                    style={{ background: "var(--mp-surface-solid)" }}
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.35} />
+                    <span>复位视角</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={exitFullscreenPanorama}
+                    className="mp-btn mp-btn-primary py-1.5 px-2.5 text-xs"
+                  >
+                    <Minimize2 className="w-3.5 h-3.5" strokeWidth={1.4} />
+                    <span>退出全屏</span>
+                  </button>
+                </>
+              )}
+            </div>
 
         {/* Empty Constellation Banner */}
         {builtStars.length === 0 && (
@@ -2044,7 +2157,20 @@ export function StarSeaCanvas({
             )}
           </div>
         )}
-      </div>
+          </div>
+        );
+        if (isFullscreen && typeof document !== "undefined") {
+          return (
+            <>
+              <div className="mp-canvas-wrap flex items-center justify-center text-xs" style={{ color: "var(--mp-muted)" }}>
+                <span>正在全屏预览星海图谱…</span>
+              </div>
+              {createPortal(stage, document.body)}
+            </>
+          );
+        }
+        return stage;
+      })()}
 
       {/* Footer Legend Hint */}
       <div className="mp-card flex flex-wrap items-center justify-between gap-2 text-xs py-2">
