@@ -247,6 +247,7 @@ export type PalaceMigrationReport = {
   tensions: number;
   platesUpdated: number;
   failedDates: string[];
+  skippedDates?: string[];
 };
 
 export type PalaceMigrationState = {
@@ -264,6 +265,7 @@ export type PalaceMigrationState = {
   failedStep?: "extract" | "daily" | "reflection";
   llmCalls?: number;
   failedDates: string[];
+  skippedDates?: string[];
   report?: PalaceMigrationReport;
 };
 

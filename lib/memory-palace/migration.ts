@@ -102,6 +102,7 @@ export async function startPalaceMigration(
     updatedAt: nowIso,
     llmCalls: 0,
     failedDates: [],
+    skippedDates: [],
   };
   saveMigrationState(characterId, state);
   void drivePalaceMigration(characterId, characterName);
@@ -157,6 +158,7 @@ export function rewindPalaceMigrationToDate(
     updatedAt: nowIso,
     llmCalls: ms?.llmCalls ?? 0,
     failedDates: (ms?.failedDates ?? []).filter((d) => d < targetDate),
+    skippedDates: (ms?.skippedDates ?? []).filter((d) => d < targetDate),
     error: undefined,
     failedStep: undefined,
   };
@@ -174,7 +176,10 @@ export function skipCurrentFailedDayAndContinue(
   if (!ms) return { success: false, error: "无迁移记录" };
   const curDate = ms.dates[ms.dayIndex];
   const nextIdx = ms.dayIndex + 1;
-  const failed = curDate && !ms.failedDates.includes(curDate) ? [...ms.failedDates, curDate] : ms.failedDates;
+  const skipped = curDate
+    ? Array.from(new Set([...(ms.skippedDates ?? []), curDate]))
+    : (ms.skippedDates ?? []);
+  const remainingFailed = curDate ? ms.failedDates.filter((d) => d !== curDate) : ms.failedDates;
   saveMigrationState(characterId, {
     ...ms,
     status: "running",
@@ -182,13 +187,25 @@ export function skipCurrentFailedDayAndContinue(
     doneDays: nextIdx,
     timelineCursor: 0,
     currentDate: ms.dates[nextIdx] ?? null,
-    failedDates: failed,
+    failedDates: remainingFailed,
+    skippedDates: skipped,
     error: undefined,
     failedStep: undefined,
     updatedAt: new Date().toISOString(),
   });
   void drivePalaceMigration(characterId, characterName);
   return { success: true };
+}
+
+export function clearMigrationFailedDates(characterId: string): void {
+  const ms = getPalaceMigrationState(characterId);
+  if (!ms) return;
+  saveMigrationState(characterId, {
+    ...ms,
+    failedDates: [],
+    ...(ms.report ? { report: { ...ms.report, failedDates: [] } } : {}),
+    updatedAt: new Date().toISOString(),
+  });
 }
 
 export function clearPalaceMigrationState(characterId: string): void {
@@ -231,6 +248,7 @@ export async function runPalaceMigrationStep(
         tensions: counts.activeTensions,
         platesUpdated: counts.plates,
         failedDates: ms.failedDates,
+        skippedDates: ms.skippedDates ?? [],
       },
     });
     return { success: true, done: true };
@@ -360,6 +378,9 @@ export async function runPalaceMigrationStep(
       doneDays: nextIdx,
       timelineCursor: 0,
       currentDate: latest.dates[nextIdx] ?? null,
+      // 本日已完整跑通（含补跑成功），自动消掉该日曾失败/跳过标记
+      failedDates: latest.failedDates.filter((d) => d !== targetDate),
+      skippedDates: (latest.skippedDates ?? []).filter((d) => d !== targetDate),
       llmCalls: callCount,
       failedStep: undefined,
       error: undefined,

@@ -40,6 +40,7 @@ import { resolveAuxiliaryApiConfig, resolveUserIdentity } from "@/lib/settings-s
 import {
   applyPalaceLintFix,
   buildPalaceCharacterContext,
+  clearMigrationFailedDates,
   clearPalaceFeedAudit,
   clearPalaceMigrationState,
   clearPalaceRecallReceipts,
@@ -2399,11 +2400,15 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                     value={rewindDate || migration?.currentDate || migration?.failedDates[0] || plannedMigrationDates[0] || ""}
                     onChange={(e) => setRewindDate(e.target.value)}
                   >
-                    {(migration?.dates?.length ? migration.dates : plannedMigrationDates).map((d) => (
-                      <option key={d} value={d}>
-                        {d}{migration?.failedDates.includes(d) ? "（曾失败）" : ""}
-                      </option>
-                    ))}
+                    {(migration?.dates?.length ? migration.dates : plannedMigrationDates).map((d) => {
+                      const isSkipped = migration?.skippedDates?.includes(d);
+                      const isFailed = migration?.failedDates.includes(d);
+                      return (
+                        <option key={d} value={d}>
+                          {d}{isSkipped ? "（手动跳过）" : isFailed ? "（曾暂停）" : ""}
+                        </option>
+                      );
+                    })}
                   </select>
                 </div>
                 <button
@@ -2460,9 +2465,29 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                       暂停原因（已停在精准断点，未跳过）：{migration.error}
                     </div>
                   )}
-                  {migration.failedDates.length > 0 && (
+                  {(migration.skippedDates?.length ?? 0) > 0 && (
                     <div style={{ color: "var(--mp-conflict)" }}>
-                      曾中断/跳过日期（{migration.failedDates.length}）：{migration.failedDates.join("、")}
+                      手动跳过日期（{migration.skippedDates!.length}，未总结）：{migration.skippedDates!.join("、")}
+                    </div>
+                  )}
+                  {migration.failedDates.length > 0 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2" style={{ color: "var(--mp-conflict)" }}>
+                      <span>
+                        {migration.status === "done"
+                          ? `曾中断日期记录（${migration.failedDates.length} · 若点击继续未跳过则已补跑完成）：`
+                          : `待重跑/暂停日期（${migration.failedDates.length}）：`}
+                        {migration.failedDates.join("、")}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          clearMigrationFailedDates(characterId);
+                          setMigration(getPalaceMigrationState(characterId));
+                        }}
+                        className="mp-btn py-0.5 px-2 text-[11px]"
+                      >
+                        清除已恢复标记
+                      </button>
                     </div>
                   )}
                   {migration.report && (
