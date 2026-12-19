@@ -30,6 +30,16 @@ export type StatusRegionConfig = {
      *  不参与提示词，也不影响渲染。小卷写入契约时一并给出，否则预览会拿默认样例
      *  去套新契约的字段，显示成空白或错乱。缺省为空表示用内置样例。 */
     previewRaw?: string;
+    /** 是否将前几轮 AI 的心声([内心])与状态栏([状态栏])回注进最近对话上下文（位置 A：<shortTermMemory> 内紧贴历史回复） */
+    recallRecentEnabled?: boolean;
+    /** 回注最近几轮助手回复（默认 2 轮，范围 1~5） */
+    recallRecentTurns?: number;
+    /** 回注时是否包含 [内心]（默认 true） */
+    recallIncludeInner?: boolean;
+    /** 回注时是否包含 [状态栏]（默认 true） */
+    recallIncludeStatusPanel?: boolean;
+    /** 状态栏按行排除过滤（逗号或换行分隔关键词，命中这些关键词的行不会回注进上下文，可与小卷共同调教） */
+    recallStatusExcludePatterns?: string;
 };
 
 const STORAGE_KEY = "ai_phone_chat_status_region_v1";
@@ -99,6 +109,11 @@ export const DEFAULT_STATUS_REGION_CONFIG: StatusRegionConfig = {
     contract: "",
     renderHtml: "",
     previewRaw: "",
+    recallRecentEnabled: false,
+    recallRecentTurns: 2,
+    recallIncludeInner: true,
+    recallIncludeStatusPanel: true,
+    recallStatusExcludePatterns: "",
 };
 
 function loadAll(): Record<string, StatusRegionConfig> {
@@ -117,18 +132,34 @@ export function getStatusRegionConfig(sessionId: string): StatusRegionConfig {
     const raw = loadAll()[sessionId];
     if (!raw || typeof raw !== "object") return { ...DEFAULT_STATUS_REGION_CONFIG };
     const mode = raw.mode === "off" || raw.mode === "custom" ? raw.mode : "native";
+    const recallTurns =
+        typeof raw.recallRecentTurns === "number" && Number.isFinite(raw.recallRecentTurns)
+            ? Math.max(1, Math.min(5, Math.round(raw.recallRecentTurns)))
+            : 2;
     return {
         mode,
         contract: typeof raw.contract === "string" ? raw.contract : "",
         renderHtml: typeof raw.renderHtml === "string" ? raw.renderHtml : "",
         previewRaw: typeof raw.previewRaw === "string" ? raw.previewRaw : "",
+        recallRecentEnabled: raw.recallRecentEnabled === true,
+        recallRecentTurns: recallTurns,
+        recallIncludeInner: raw.recallIncludeInner !== false,
+        recallIncludeStatusPanel: raw.recallIncludeStatusPanel !== false,
+        recallStatusExcludePatterns:
+            typeof raw.recallStatusExcludePatterns === "string" ? raw.recallStatusExcludePatterns : "",
     };
 }
 
 export function saveStatusRegionConfig(sessionId: string, config: StatusRegionConfig): void {
     if (typeof window === "undefined") return;
     const all = loadAll();
-    if (config.mode === "native" && !config.contract.trim() && !config.renderHtml.trim()) {
+    const hasRecallCustomization =
+        config.recallRecentEnabled === true ||
+        Boolean(config.recallStatusExcludePatterns?.trim()) ||
+        (typeof config.recallRecentTurns === "number" && config.recallRecentTurns !== 2) ||
+        config.recallIncludeInner === false ||
+        config.recallIncludeStatusPanel === false;
+    if (config.mode === "native" && !config.contract.trim() && !config.renderHtml.trim() && !hasRecallCustomization) {
         delete all[sessionId];
     } else {
         all[sessionId] = config;

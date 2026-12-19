@@ -3,6 +3,7 @@
 import { Character } from "./character-types";
 import { ChatMessage } from "./chat-storage";
 import type { StateValue } from "./chat-storage";
+import type { StatusRegionConfig } from "./chat-status-region";
 import { PresetConfig, Prompt, PromptOrderEntry, WorldBookConfig, RegexConfig, WorldBookEntry } from "./settings-types";
 import type { UserIdentity } from "@/components/settings/user-identity";
 import { MacroEngine, postProcessTrim } from "./macro-engine";
@@ -96,6 +97,7 @@ export interface AssemblerInput {
     statusRegionExampleLine?: string;        // {{statusRegionExampleLine}} — 主动消息输出示例中的状态区行
     statusRegionComposition?: string;        // {{statusRegionComposition}} — 文字聊天模式【输出构成】行
     statusRegionFullExample?: string;        // {{statusRegionFullExample}} — 完整示例中的状态值+内心行
+    statusRegionRecallConfig?: StatusRegionConfig; // 最近几轮心声与状态栏回注开关与过滤配置（位置 A：<shortTermMemory> 内）
     offlineBilingualInstruction?: string;    // offline-mode bilingual output rule for {{offlineBilingualInstruction}}
     offlineSummaryTag?: string;              // XML tag used for offline-mode summary output
     checkPhoneBilingualInstruction?: string; // checkphone bilingual output rule for {{checkPhoneBilingualInstruction}}
@@ -634,6 +636,88 @@ function getMarkerContent(
     }
 }
 
+function filterStatusPanelLines(rawPanel: string, excludePatterns?: string): string {
+    const trimmed = (rawPanel || "").trim();
+    if (!trimmed) return "";
+    const patterns = (excludePatterns || "")
+        .split(/[,，、\n]/u)
+        .map((p) => p.trim().toLowerCase())
+        .filter(Boolean);
+    if (patterns.length === 0) return trimmed;
+    const keptLines = trimmed
+        .split(/\r?\n/)
+        .filter((line) => {
+            const lower = line.toLowerCase();
+            return !patterns.some((pat) => lower.includes(pat));
+        });
+    return keptLines.join("\n").trim();
+}
+
+/** 位置 A：计算最近 N 轮（默认 2 轮）助手回复的心声([内心])与状态栏([状态栏])回注块，挂载到对应轮次的最后一条消息位置。 */
+function buildAssistantTurnRecallMap(
+    history: ChatMessage[],
+    cfg?: StatusRegionConfig,
+): Map<number, string> {
+    const map = new Map<number, string>();
+    if (!cfg?.recallRecentEnabled || history.length === 0) return map;
+
+    const maxTurns = Math.max(1, Math.min(5, cfg.recallRecentTurns ?? 2));
+    const includeInner = cfg.recallIncludeInner !== false;
+    const includePanel = cfg.recallIncludeStatusPanel !== false;
+    if (!includeInner && !includePanel) return map;
+
+    type TurnBucket = { lastIdx: number; panels: string[]; inners: string[] };
+    const buckets: TurnBucket[] = [];
+    let activeKey: string | null = null;
+    let curBucket: TurnBucket | null = null;
+
+    for (let i = history.length - 1; i >= 0; i -= 1) {
+        const msg = history[i];
+        if (msg.role !== "assistant") {
+            if (curBucket) {
+                buckets.push(curBucket);
+                curBucket = null;
+                activeKey = null;
+                if (buckets.length >= maxTurns) break;
+            }
+            continue;
+        }
+        const batchKey = msg.responseBatchId || msg.responseRoundId || "__contiguous__";
+        if (!curBucket || (activeKey !== "__contiguous__" && batchKey !== "__contiguous__" && activeKey !== batchKey)) {
+            if (curBucket) {
+                buckets.push(curBucket);
+                if (buckets.length >= maxTurns) break;
+            }
+            curBucket = { lastIdx: i, panels: [], inners: [] };
+            activeKey = batchKey;
+        }
+        const panel = includePanel ? filterStatusPanelLines(msg.statusPanel || "", cfg.recallStatusExcludePatterns) : "";
+        const inner = includeInner ? (msg.innerMonologue || "").trim() : "";
+        if (panel) curBucket.panels.unshift(panel);
+        if (inner) curBucket.inners.unshift(inner);
+    }
+    if (curBucket && buckets.length < maxTurns) {
+        buckets.push(curBucket);
+    }
+
+    buckets.forEach((b, revIdx) => {
+        const parts: string[] = [];
+        const uniquePanels = Array.from(new Set(b.panels));
+        const uniqueInners = Array.from(new Set(b.inners));
+        if (uniquePanels.length > 0) parts.push(`[当时状态栏]\n${uniquePanels.join("\n")}`);
+        if (uniqueInners.length > 0) parts.push(`[当时未说出口的心声]\n${uniqueInners.join("\n")}`);
+        if (parts.length === 0) return;
+
+        const turnOffset = -(revIdx + 1);
+        map.set(
+            b.lastIdx,
+            `<recent_turn_thought turn="${turnOffset}">\n${parts.join("\n")}\n（仅作上一轮内心与状态延续参考；请勿照抄旧格式或复用旧独白，本轮按当前实际重新生成）\n</recent_turn_thought>`,
+        );
+    });
+
+    return map;
+}
+
 function pushChronologicalShortTermBlocks(params: {
     blocks: PromptBlock[];
     items: UnifiedRecentItem[];
@@ -645,6 +729,7 @@ function pushChronologicalShortTermBlocks(params: {
     visionEnabled: boolean;
     nativeToolHistory?: boolean;
     preset?: PresetConfig | null;
+    turnRecallMap?: Map<number, string>;
 }) {
     const {
         blocks,
@@ -741,7 +826,19 @@ function pushChronologicalShortTermBlocks(params: {
             }
         }
 
-        if (!body.trim() && !imageUrl) return;
+        if (!body.trim() && !imageUrl) {
+            const recallNote = params.turnRecallMap?.get(item.historyIndex);
+            if (recallNote) {
+                blocks.push({
+                    text: recallNote,
+                    role: "system",
+                    depth,
+                    order: 1001,
+                    marker: `RecentTurnStatus [${item.historyIndex}]`,
+                });
+            }
+            return;
+        }
 
         const petPrefix = (msg.mediaData?.fromFloatPet && !msg.mediaData?.petScreenCapture) ? "[桌宠对话] " : "";
         const bodyWithPetTag = petPrefix ? `${petPrefix}${body}` : body;
@@ -771,6 +868,17 @@ function pushChronologicalShortTermBlocks(params: {
                 order: 1000,
                 marker: `History [${item.historyIndex}] (retracted)`,
                 fromHistory: true,
+            });
+        }
+
+        const recallNote = params.turnRecallMap?.get(item.historyIndex);
+        if (recallNote) {
+            blocks.push({
+                text: recallNote,
+                role: "system",
+                depth,
+                order: 1001,
+                marker: `RecentTurnStatus [${item.historyIndex}]`,
             });
         }
     });
@@ -1132,6 +1240,9 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
     const historyInjectionEnabled = !preset
         || (historyMarkerPrompt ? isPromptEnabled(historyMarkerPrompt, preset.prompt_order) : false);
     const useChronologicalShortTerm = Boolean(input.unifiedRecentItems && input.unifiedRecentItems.length > 0);
+    const turnRecallMap = historyInjectionEnabled
+        ? buildAssistantTurnRecallMap(history, input.statusRegionRecallConfig)
+        : new Map<number, string>();
 
     if (!historyInjectionEnabled) {
         // 历史注入被关闭：不输出 <shortTermMemory>、近期动态与聊天记录
@@ -1147,6 +1258,7 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
             visionEnabled: input.enableVision === true,
             nativeToolHistory: input.nativeToolHistory === true,
             preset,
+            turnRecallMap,
         });
     } else if (preset) {
         // Wrap chat history section in XML tags with per-feature recent blocks
@@ -1267,7 +1379,19 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
                 }
             }
 
-            if (!body.trim() && !imageUrl) return;
+            if (!body.trim() && !imageUrl) {
+                const recallNote = turnRecallMap.get(idx);
+                if (recallNote) {
+                    blocks.push({
+                        text: recallNote,
+                        role: "system",
+                        depth: distFromBottom,
+                        order: 1001,
+                        marker: `RecentTurnStatus [${distFromBottom}]`,
+                    });
+                }
+                return;
+            }
             const petPrefix = (msg.mediaData?.fromFloatPet && !msg.mediaData?.petScreenCapture) ? "[桌宠对话] " : "";
             const bodyWithPetTag = petPrefix ? `${petPrefix}${body}` : body;
             const isAssistantImage = imageUrl && msg.role === "assistant" && msg.mediaType === "media_file";
@@ -1297,6 +1421,17 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
                     order: 1000,
                     marker: `History [${distFromBottom}] (retracted)`,
                     fromHistory: true,
+                });
+            }
+
+            const recallNote = turnRecallMap.get(idx);
+            if (recallNote) {
+                blocks.push({
+                    text: recallNote,
+                    role: "system",
+                    depth: distFromBottom,
+                    order: 1001,
+                    marker: `RecentTurnStatus [${distFromBottom}]`,
                 });
             }
         });
@@ -1983,6 +2118,7 @@ export interface GroupAssemblerInput {
     statusRegionExampleLine?: string;
     statusRegionComposition?: string;
     statusRegionFullExample?: string;
+    statusRegionRecallConfig?: StatusRegionConfig;
     offlineBilingualInstruction?: string;
     offlineSummaryTag?: string;
     checkPhoneBilingualInstruction?: string;
@@ -1998,6 +2134,7 @@ function pushGroupChronologicalShortTermBlocks(params: {
     timestampOptions?: PromptTimestampOptions;
     visionEnabled: boolean;
     nativeToolHistory: boolean;
+    turnRecallMap?: Map<number, string>;
 }) {
     const {
         blocks,
@@ -2099,6 +2236,17 @@ function pushGroupChronologicalShortTermBlocks(params: {
             extraImageUrls,
             visionDetail: msg.mediaData?.petScreenCapture ? "auto" : undefined,
         });
+
+        const recallNote = params.turnRecallMap?.get(item.historyIndex);
+        if (recallNote) {
+            blocks.push({
+                text: recallNote,
+                role: "system",
+                depth,
+                order: 1001,
+                marker: `RecentTurnStatus [${item.historyIndex}]`,
+            });
+        }
     });
 
     blocks.push({
@@ -2461,6 +2609,9 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
     // 仅在完全未选择预设时保持注入兜底。
     const historyInjectionEnabled = !preset
         || (groupHistoryMarkerPrompt ? isPromptEnabled(groupHistoryMarkerPrompt, preset.prompt_order) : false);
+    const groupTurnRecallMap = historyInjectionEnabled
+        ? buildAssistantTurnRecallMap(history, input.statusRegionRecallConfig)
+        : new Map<number, string>();
 
     // 4. Short-term memory / chat history
     if (!historyInjectionEnabled) {
@@ -2474,6 +2625,7 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
             timestampOptions: groupPromptTimestampOptions,
             visionEnabled: input.enableVision === true,
             nativeToolHistory: input.nativeToolHistory === true,
+            turnRecallMap: groupTurnRecallMap,
         });
     } else {
         const rb = recentBlocks ?? [];
@@ -2598,6 +2750,17 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
                 extraImageUrls,
                 visionDetail: msg.mediaData?.petScreenCapture ? "auto" : undefined,
             });
+
+            const recallNote = groupTurnRecallMap.get(idx);
+            if (recallNote) {
+                blocks.push({
+                    text: recallNote,
+                    role: "system",
+                    depth: distFromBottom,
+                    order: 1001,
+                    marker: `RecentTurnStatus [${distFromBottom}]`,
+                });
+            }
         });
     }
 

@@ -757,6 +757,20 @@ const PREVIEW_STATUS_BAR_SCHEMA = {
     additionalProperties: false,
 };
 
+const CONFIGURE_STATUS_BAR_RECALL_SCHEMA = {
+    type: "object",
+    properties: {
+        sessionName: { type: "string", description: STATUS_BAR_SESSION_DESC },
+        recallRecentEnabled: { type: "boolean", description: "是否开启前几轮心声与状态栏回注上下文（位置 A：<shortTermMemory> 内紧贴历史回复）" },
+        recallRecentTurns: { type: "number", description: "保留回注最近几轮助手回复，默认 2（允许 1~5）" },
+        recallIncludeInner: { type: "boolean", description: "是否包含原生 [内心] 心声文本" },
+        recallIncludeStatusPanel: { type: "boolean", description: "是否包含 [状态栏]（原生或自定义状态栏）文本" },
+        recallStatusExcludePatterns: { type: "string", description: "按行过滤不想回注进上下文的状态栏字段/关键词，多个用逗号分隔（例如：好感度,穿搭,UI提示）" },
+    },
+    required: [],
+    additionalProperties: false,
+};
+
 const STATUS_BAR_PROMPT = `线上聊天状态栏 = 让 AI 每轮在 [状态栏]...[/状态栏] 里吐一小段数据，
 再由一段固定的 HTML 把它画成卡片（微博主页、心情面板、随身物品……随意）。
 数据每轮变、画法不变，所以比"让 AI 每轮直接吐 HTML"省很多 token，长相也稳定。
@@ -805,7 +819,16 @@ const STATUS_BAR_PROMPT = `线上聊天状态栏 = 让 AI 每轮在 [状态栏].
 · 已写入哪个会话，可在 聊天信息 → 自定义状态栏 里看到并继续手改。
 · **契约里必须保留一行「焦虑值：数字」（0-100）**——追发消息靠这个数值驱动，
   没有它 char 就不会主动追发。好感度等其它数字字段同理保留可让状态连续性不中断。
-· 如果该会话之前用正则渲染过状态栏，两套会互相竞争，让用户二选一。`;
+· 如果该会话之前用正则渲染过状态栏，两套会互相竞争，让用户二选一。
+
+===== 前几轮心声与状态栏回注（位置 A） =====
+· 系统支持把最近 N 轮（默认 2 轮）AI 吐出的 [内心] 与 [状态栏] 内容按轮次紧贴回注到 <shortTermMemory>
+  对应回复旁（位置 A），让角色记住前两轮没说出口的念头和状态连续性，而不影响第 3 轮及更早历史。
+· 和用户讨论“注入哪些、不注入哪些”后，先用「读取线上状态栏」看当前字段，再用「配置状态栏回注」调整：
+  - recallRecentEnabled：开关总控
+  - recallRecentTurns：回注最近几轮（1~5，一般 2）
+  - recallIncludeInner / recallIncludeStatusPanel：分别控制是否带 [内心] 和 [状态栏]
+  - recallStatusExcludePatterns：按关键词/字段名过滤掉不想塞进提示词的噪声行（如纯粹美化装饰、系统提示或频繁跳变的数字字段，避免模型下一轮照抄）`;
 
 
 // ── 独家特调工具 ──
@@ -1119,9 +1142,10 @@ export const MASCOT_TOOL_PACKAGES: MascotToolPackage[] = [
         label: "线上聊天状态栏套件",
         description: "为**线上聊天**（单聊 + 群聊）配置自定义状态栏：写一份输出契约（AI 每轮吐什么数据）+ 一段输出渲染（怎么把数据画成卡片），直接写入指定会话并启用，用户可在聊天信息页继续手改。不适用于线下模式、剧情、通话、朋友圈——那些场景只能用 [状态栏] + 正则的老办法。",
         subTools: [
-            { name: "读取线上状态栏", description: "读取某会话当前的状态栏模式、契约、渲染与示例数据。改之前必读。不传会话名时用当前打开的会话。", parameterSchema: READ_STATUS_BAR_SCHEMA },
+            { name: "读取线上状态栏", description: "读取某会话当前的状态栏模式、契约、渲染、示例数据及心声/状态栏回注配置。改之前必读。不传会话名时用当前打开的会话。", parameterSchema: READ_STATUS_BAR_SCHEMA },
             { name: "写线上状态栏", description: "把契约 + 渲染 + 示例数据写入指定会话并启用（自动置为自定义模式）。契约必须含成对的 [状态栏]/[/状态栏] 且不能用 {{char}}，否则工具会拒绝。", parameterSchema: WRITE_STATUS_BAR_SCHEMA },
             { name: "预览线上状态栏", description: "在对话里弹窗预览该会话已写入的状态栏效果（用示例数据渲染），不离开聊天。", parameterSchema: PREVIEW_STATUS_BAR_SCHEMA },
+            { name: "配置状态栏回注", description: "单独配置前几轮心声([内心])与状态栏([状态栏])回注上下文开关、回注轮数、包含项与排除关键词（不动现有契约与 HTML）。", parameterSchema: CONFIGURE_STATUS_BAR_RECALL_SCHEMA },
         ],
         usageGuide: STATUS_BAR_PROMPT,
     },
@@ -1275,6 +1299,7 @@ const MASCOT_NATIVE_TOOL_NAMES: Record<string, string> = {
     "读取线上状态栏": "mascot_read_status_bar",
     "写线上状态栏": "mascot_write_status_bar",
     "预览线上状态栏": "mascot_preview_status_bar",
+    "配置状态栏回注": "mascot_configure_status_bar_recall",
     "生成图像素材": "mascot_generate_css_asset",
     "列出用户图片": "mascot_list_user_images",
     "导入用户图片为素材": "mascot_import_user_image_asset",
@@ -1621,6 +1646,7 @@ export async function executeMascotToolCall(call: ToolCall, ctx: MascotToolConte
             case "读取线上状态栏": return await handleReadStatusBar(call.args, ctx);
             case "写线上状态栏": return await handleWriteStatusBar(call.args, ctx);
             case "预览线上状态栏": return await handlePreviewStatusBar(call.args, ctx);
+            case "配置状态栏回注": return await handleConfigureStatusBarRecall(call.args, ctx);
 
             // ─── 图像处理 ───
             case "生成图像素材": return await handleGenerateCssAsset(call.args);
@@ -2104,6 +2130,7 @@ async function handleReadStatusBar(args: Record<string, unknown>, ctx: MascotToo
     const lines = [
         `会话：${displayName}`,
         `当前模式：${cfg.mode === "custom" ? (active ? "自定义（已生效）" : "自定义（未生效：契约或渲染为空）") : cfg.mode === "off" ? "已关闭状态区" : "原生状态栏"}`,
+        `心声/状态栏回注上下文：${cfg.recallRecentEnabled ? `已开启（最近 ${cfg.recallRecentTurns ?? 2} 轮 · 心声:${cfg.recallIncludeInner !== false ? "开" : "关"} · 状态栏:${cfg.recallIncludeStatusPanel !== false ? "开" : "关"}${cfg.recallStatusExcludePatterns?.trim() ? ` · 排除:${cfg.recallStatusExcludePatterns.trim()}` : ""}）` : "未开启"}`,
         "",
         "【当前契约】",
         cfg.contract.trim() || "（空）",
@@ -2134,8 +2161,9 @@ async function handleWriteStatusBar(args: Record<string, unknown>, ctx: MascotTo
     const r = await statusBarSession(args.sessionName as string | undefined, ctx, NAME);
     if (r.err) return r.err;
     const { sessionId, displayName } = r.ok;
-    const { saveStatusRegionConfig, STATUS_REGION_UPDATED_EVENT } = await import("./chat-status-region");
-    saveStatusRegionConfig(sessionId, { mode: "custom", contract, renderHtml, previewRaw });
+    const { getStatusRegionConfig, saveStatusRegionConfig, STATUS_REGION_UPDATED_EVENT } = await import("./chat-status-region");
+    const prev = getStatusRegionConfig(sessionId);
+    saveStatusRegionConfig(sessionId, { ...prev, mode: "custom", contract, renderHtml, previewRaw });
     // 广播：聊天信息页开着时同步刷新，用户立刻能在输入框里看到并继续手改
     if (typeof window !== "undefined") {
         window.dispatchEvent(new CustomEvent(STATUS_REGION_UPDATED_EVENT, { detail: { sessionId } }));
@@ -2163,6 +2191,36 @@ async function handlePreviewStatusBar(args: Record<string, unknown>, ctx: Mascot
     });
     if (!handled) return { name: NAME, success: false, error: "预览弹窗当前不可用（桌宠界面未挂载）" };
     return { name: NAME, success: true, data: `已弹出「${displayName}」的状态栏预览，用户可直接查看效果。` };
+}
+
+async function handleConfigureStatusBarRecall(args: Record<string, unknown>, ctx: MascotToolContext): Promise<ToolResult> {
+    const NAME = "配置状态栏回注";
+    const r = await statusBarSession(args.sessionName as string | undefined, ctx, NAME);
+    if (r.err) return r.err;
+    const { sessionId, displayName } = r.ok;
+    const { getStatusRegionConfig, saveStatusRegionConfig, STATUS_REGION_UPDATED_EVENT } = await import("./chat-status-region");
+    const prev = getStatusRegionConfig(sessionId);
+    const next = {
+        ...prev,
+        ...(typeof args.recallRecentEnabled === "boolean" ? { recallRecentEnabled: args.recallRecentEnabled } : {}),
+        ...(typeof args.recallRecentTurns === "number" && Number.isFinite(args.recallRecentTurns)
+            ? { recallRecentTurns: Math.max(1, Math.min(5, Math.round(args.recallRecentTurns))) }
+            : {}),
+        ...(typeof args.recallIncludeInner === "boolean" ? { recallIncludeInner: args.recallIncludeInner } : {}),
+        ...(typeof args.recallIncludeStatusPanel === "boolean" ? { recallIncludeStatusPanel: args.recallIncludeStatusPanel } : {}),
+        ...(typeof args.recallStatusExcludePatterns === "string"
+            ? { recallStatusExcludePatterns: args.recallStatusExcludePatterns }
+            : {}),
+    };
+    saveStatusRegionConfig(sessionId, next);
+    if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent(STATUS_REGION_UPDATED_EVENT, { detail: { sessionId } }));
+    }
+    return {
+        name: NAME,
+        success: true,
+        data: `已更新「${displayName}」的心声/状态栏回注配置：${next.recallRecentEnabled ? "开启" : "关闭"}，保留最近 ${next.recallRecentTurns ?? 2} 轮（心声:${next.recallIncludeInner !== false ? "注" : "略"} / 状态栏:${next.recallIncludeStatusPanel !== false ? "注" : "略"}${next.recallStatusExcludePatterns?.trim() ? ` / 排除:${next.recallStatusExcludePatterns.trim()}` : ""}）。`,
+    };
 }
 
 async function handleOverwriteCss(args: Record<string, unknown>, ctx: MascotToolContext): Promise<ToolResult> {

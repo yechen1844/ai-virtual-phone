@@ -2369,6 +2369,7 @@ export async function buildChatPromptMessages(
         statusRegionExampleLine: resolveStatusRegionExampleLine(statusRegionCfg),
         statusRegionComposition: resolveStatusRegionComposition(statusRegionCfg),
         statusRegionFullExample: resolveStatusRegionFullExample(statusRegionCfg),
+        statusRegionRecallConfig: statusRegionCfg,
         offlineBilingualInstruction,
         offlineSummaryTag: preset?.story_summary_tag?.trim() || "summary",
         nativeToolHistory: usesNativeActions,

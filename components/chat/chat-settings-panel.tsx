@@ -1013,6 +1013,66 @@ export function ChatSettingsPanel({
                                 </div>
                             </div>
                         )}
+                        <div className="menu-item">
+                            <ChatInfoIcon icon={Code} color={BINDING_ACCENTS.preset} />
+                            <div className="menu-label-group">
+                                <span className="menu-label">心声与状态栏回注上下文</span>
+                                <span className="menu-desc">
+                                    将前几轮 AI 的 [内心] 与 [状态栏] 紧贴对应回复注入上下文（位置 A：&lt;shortTermMemory&gt; 内）
+                                </span>
+                            </div>
+                            <div className="menu-right">
+                                <Toggle
+                                    checked={Boolean(statusRegion.recallRecentEnabled)}
+                                    onChange={c => saveStatusRegion({ ...statusRegion, recallRecentEnabled: c })}
+                                />
+                            </div>
+                        </div>
+                        {statusRegion.recallRecentEnabled && (
+                            <div className="px-4 pb-3 pt-1 space-y-2 text-[12px]" style={{ color: "var(--c-text-muted)" }}>
+                                <div className="flex flex-wrap items-center gap-3">
+                                    <label className="flex items-center gap-1.5 cursor-pointer">
+                                        <input
+                                            type="checkbox"
+                                            checked={statusRegion.recallIncludeInner !== false}
+                                            onChange={e => saveStatusRegion({ ...statusRegion, recallIncludeInner: e.target.checked })}
+                                        />
+                                        <span>回注心声 ([内心])</span>
+                                    </label>
+                                    <label className="flex items-center gap-1.5 cursor-pointer">
+                                        <input
+                                            type="checkbox"
+                                            checked={statusRegion.recallIncludeStatusPanel !== false}
+                                            onChange={e => saveStatusRegion({ ...statusRegion, recallIncludeStatusPanel: e.target.checked })}
+                                        />
+                                        <span>回注状态栏 ([状态栏])</span>
+                                    </label>
+                                    <label className="flex items-center gap-1.5">
+                                        <span>最近轮数</span>
+                                        <input
+                                            type="number"
+                                            min={1}
+                                            max={5}
+                                            value={statusRegion.recallRecentTurns ?? 2}
+                                            onChange={e => {
+                                                const v = Math.max(1, Math.min(5, Number(e.target.value) || 2));
+                                                saveStatusRegion({ ...statusRegion, recallRecentTurns: v });
+                                            }}
+                                            className="ui-input w-14 text-center py-0.5 px-1.5"
+                                        />
+                                    </label>
+                                </div>
+                                <div>
+                                    <input
+                                        type="text"
+                                        value={statusRegion.recallStatusExcludePatterns || ""}
+                                        onChange={e => saveStatusRegion({ ...statusRegion, recallStatusExcludePatterns: e.target.value })}
+                                        placeholder="排除回注的状态栏关键词/字段（逗号分隔，可用小卷一起调整）"
+                                        className="ui-input w-full text-[11px] py-1 px-2"
+                                    />
+                                </div>
+                            </div>
+                        )}
                     </div>
                 )}
 
@@ -1852,7 +1912,7 @@ export function ChatSettingsPanel({
                                 onClick={() => {
                                     const contract = draftContract.trim();
                                     const renderHtml = draftRender.trim();
-                                    saveStatusRegion({ mode: contract && renderHtml ? "custom" : "off", contract, renderHtml, previewRaw: statusPreviewRaw });
+                                    saveStatusRegion({ ...statusRegion, mode: contract && renderHtml ? "custom" : "off", contract, renderHtml, previewRaw: statusPreviewRaw });
                                     setShowStatusRegionDialog(false);
                                 }}
                             >
