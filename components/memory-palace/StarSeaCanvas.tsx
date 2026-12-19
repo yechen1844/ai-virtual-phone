@@ -851,12 +851,21 @@ export function StarSeaCanvas({
   }, []);
 
   useEffect(() => {
-    if (!isFullscreen) return;
+    if (typeof document === "undefined") return;
+    const root = document.documentElement;
+    if (isFullscreen) {
+      root.setAttribute("data-palace-fullscreen", "1");
+    } else {
+      root.removeAttribute("data-palace-fullscreen");
+    }
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") exitFullscreenPanorama();
+      if (ev.key === "Escape" && isFullscreen) exitFullscreenPanorama();
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      root.removeAttribute("data-palace-fullscreen");
+    };
   }, [exitFullscreenPanorama, isFullscreen]);
 
   // Main 60fps Canvas Render & Resize Loop
@@ -1804,21 +1813,28 @@ export function StarSeaCanvas({
               </div>
             </div>
 
-            {/* Top-Right Star Count & Fullscreen Controls */}
+            {/* Top-Right Star Count */}
             <div
-              className={`absolute right-3.5 flex flex-wrap items-center justify-end gap-1.5 ${
+              className={`pointer-events-none absolute right-3.5 flex items-center gap-1.5 ${
                 isFullscreen ? "mp-fs-hud-top" : "top-3"
               }`}
             >
-              <span className="pointer-events-none mp-badge" style={{ background: "var(--mp-surface)" }}>
+              <span className="mp-badge" style={{ background: "var(--mp-surface)" }}>
                 {builtStars.length} 星 · {builtEdges.length} 脉
               </span>
-              {isFullscreen && (
-                <>
+            </div>
+
+            {/* Fullscreen Bottom Floating Toolbar (100% clear of top bar & status island) */}
+            {isFullscreen && (
+              <div
+                className="mp-fs-hud-bottom absolute right-3.5 left-3.5 flex flex-wrap items-center justify-end gap-2 pointer-events-none"
+                style={{ zIndex: 20 }}
+              >
+                <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => setShowLabels((prev) => !prev)}
-                    className="mp-btn py-1.5 px-2.5 text-xs"
+                    className="mp-btn py-1.5 px-3 text-xs"
                     style={{ background: "var(--mp-surface-solid)" }}
                   >
                     {showLabels ? (
@@ -1831,7 +1847,7 @@ export function StarSeaCanvas({
                   <button
                     type="button"
                     onClick={clearFocus}
-                    className="mp-btn py-1.5 px-2.5 text-xs"
+                    className="mp-btn py-1.5 px-3 text-xs"
                     style={{ background: "var(--mp-surface-solid)" }}
                   >
                     <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.35} />
@@ -1840,14 +1856,14 @@ export function StarSeaCanvas({
                   <button
                     type="button"
                     onClick={exitFullscreenPanorama}
-                    className="mp-btn mp-btn-primary py-1.5 px-2.5 text-xs"
+                    className="mp-btn mp-btn-primary py-1.5 px-3 text-xs"
                   >
                     <Minimize2 className="w-3.5 h-3.5" strokeWidth={1.4} />
                     <span>退出全屏</span>
                   </button>
-                </>
-              )}
-            </div>
+                </div>
+              </div>
+            )}
 
         {/* Empty Constellation Banner */}
         {builtStars.length === 0 && (

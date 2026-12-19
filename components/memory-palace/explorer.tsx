@@ -5,31 +5,38 @@ import {
   Activity,
   ArrowLeft,
   BookOpen,
+  CalendarHeart,
   Check,
   Clock,
   Cpu,
   Edit3,
   FileSearch,
+  History,
   Layers,
+  Lock,
   Moon,
   Orbit,
   Pause,
+  Pin,
   Play,
   RefreshCw,
   RotateCcw,
   Search,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   Sun,
   TableProperties,
   Terminal,
   Trash2,
 } from "lucide-react";
 import "./palace.css";
+import { MemoryTimeline } from "@/components/memory/memory-timeline";
 import { loadCharacters } from "@/lib/character-storage";
 import type { Character } from "@/lib/character-types";
 import { generateEmbedding, resolveEmbeddingModel } from "@/lib/memory-embedding";
-import { resolveAuxiliaryApiConfig } from "@/lib/settings-storage";
+import { loadNativeTimeline, type NativeTimelineEntry } from "@/lib/short-term-assembler";
+import { resolveAuxiliaryApiConfig, resolveUserIdentity } from "@/lib/settings-storage";
 import {
   applyPalaceLintFix,
   buildPalaceCharacterContext,
@@ -38,22 +45,30 @@ import {
   clearPalaceRecallReceipts,
   computePalaceMigrationDates,
   countPalaceByCharacter,
+  createPalaceCoreSnapshot,
   deletePalaceBox,
+  deletePalaceCalendarAnchor,
   deletePalaceCharacterAll,
   deletePalaceDaily,
+  deletePalaceImpression,
   deletePalaceNode,
   deletePalaceState,
   deletePalaceTension,
   drivePalaceMigration,
+  ensurePalaceImpressionsUpToDate,
   getCharacterMemoryMode,
   getPalaceFeedAudit,
   getPalaceMigrationState,
   loadPalaceBoxes,
+  loadPalaceCalendarAnchors,
+  loadPalaceCharacterState,
   loadPalaceCommunities,
   loadPalaceConfig,
+  loadPalaceCoreSnapshots,
   loadPalaceDailies,
   loadPalaceDigestReports,
   loadPalaceEmotion,
+  loadPalaceImpressions,
   loadPalaceNodes,
   loadPalacePlates,
   loadPalaceRecallReceipts,
@@ -64,12 +79,14 @@ import {
   pausePalaceMigration,
   resumePalaceMigration,
   rewindPalaceMigrationToDate,
+  rollbackPalaceCoreSnapshot,
   runPalaceDailyAndDigestion,
   runPalaceDeepReflection,
   runPalaceMemoryLinter,
   savePalaceBox,
   savePalaceConfig,
   savePalaceEmotion,
+  savePalaceImpression,
   savePalaceNode,
   savePalacePlate,
   savePalaceState,
@@ -77,17 +94,22 @@ import {
   setCharacterMemoryMode,
   skipCurrentFailedDayAndContinue,
   startPalaceMigration,
+  upsertPalaceCalendarAnchor,
 } from "@/lib/memory-palace";
 import { DEFAULT_PALACE_PROMPTS } from "@/lib/memory-palace/prompts";
 import type {
   MemoryEngineMode,
+  PalaceCalendarAnchor,
+  PalaceCharacterState,
   PalaceCommunity,
   PalaceConfig,
+  PalaceCoreSnapshot,
   PalaceDaily,
   PalaceDigestReport,
   PalaceEmotionState,
   PalaceEventBox,
   PalaceFeedAuditEntry,
+  PalaceImpression,
   PalaceLintIssue,
   PalaceMigrationState,
   PalaceNode,
@@ -107,6 +129,8 @@ import { StarSeaCanvas, type PalaceTheme } from "./StarSeaCanvas";
 type ViewMode = "canvas" | "directory";
 type DirectoryTab =
   | "plates_lint"
+  | "impressions_anchors"
+  | "short_term"
   | "boxes_mesh"
   | "emotion_daily"
   | "receipts"
@@ -133,10 +157,11 @@ const ROOM_LABELS: Record<PalacePlateRoom, string> = {
 const PROMPT_LABELS: Record<PalacePromptKey, string> = {
   extract: "对话实时提炼与状态更新",
   boxCompress: "事件盒雪球压缩",
-  digestion: "每日睡前认知消化",
+  digestion: "每日睡前增量消化",
   daily: "第一人称日记生成",
   reflection: "跨记忆深层关联沉思",
   linter: "矛盾记忆体检官",
+  impression: "岁月印象温柔滤镜总结",
 };
 
 function splitTokens(raw: string): string[] {
@@ -236,6 +261,17 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
   const [receipts, setReceipts] = useState<PalaceRecallReceipt[]>([]);
   const [audits, setAudits] = useState<PalaceFeedAuditEntry[]>([]);
   const [migration, setMigration] = useState<PalaceMigrationState | null>(null);
+  const [impressions, setImpressions] = useState<PalaceImpression[]>([]);
+  const [calendarAnchors, setCalendarAnchors] = useState<PalaceCalendarAnchor[]>([]);
+  const [snapshots, setSnapshots] = useState<PalaceCoreSnapshot[]>([]);
+  const [charRunState, setCharRunState] = useState<PalaceCharacterState | null>(null);
+  const [shortEvents, setShortEvents] = useState<NativeTimelineEntry[]>([]);
+  const [sharedEvents, setSharedEvents] = useState<NativeTimelineEntry[]>([]);
+  const [shortSubTab, setShortSubTab] = useState<"short" | "shared">("short");
+  const [newAnchorMd, setNewAnchorMd] = useState("");
+  const [newAnchorTitle, setNewAnchorTitle] = useState("");
+  const [newAnchorSummary, setNewAnchorSummary] = useState("");
+  const [showFoldedImpressions, setShowFoldedImpressions] = useState(false);
   const [config, setConfig] = useState<PalaceConfig>(() => loadPalaceConfig());
   const [counts, setCounts] = useState({
     plates: 0,
@@ -244,6 +280,8 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
     nodes: 0,
     dailies: 0,
     activeTensions: 0,
+    impressions: 0,
+    anchors: 0,
   });
 
   // Linter & pipeline action state
@@ -317,6 +355,9 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
         em,
         commList,
         repList,
+        impList,
+        anchList,
+        snapList,
         cnt,
       ] = await Promise.all([
         loadPalacePlates(characterId),
@@ -328,6 +369,9 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
         loadPalaceEmotion(characterId),
         loadPalaceCommunities(characterId),
         loadPalaceDigestReports(characterId),
+        loadPalaceImpressions(characterId),
+        loadPalaceCalendarAnchors(characterId),
+        loadPalaceCoreSnapshots(characterId),
         countPalaceByCharacter(characterId),
       ]);
       setPlates(pList);
@@ -339,6 +383,26 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
       setEmotion(em);
       setCommunities(commList);
       setDigestReports(repList.slice().sort((a, b) => b.date.localeCompare(a.date)));
+      setImpressions(impList);
+      setCalendarAnchors(anchList);
+      setSnapshots(snapList);
+      setCharRunState(loadPalaceCharacterState(characterId));
+      const timeline = loadNativeTimeline(characterId).slice(-200);
+      setShortEvents(
+        timeline.filter(
+          (e) =>
+            !(e.sourceApp === "moments" && e.postAuthorType === "user") &&
+            !(e.sourceApp === "interview_magazine" && e.sourceDetail === "interview_shared_issue"),
+        ),
+      );
+      setSharedEvents(
+        timeline.filter(
+          (e) =>
+            (e.sourceApp === "moments" && e.postAuthorType === "user") ||
+            (e.sourceApp === "chat" && e.sourceDetail === "group") ||
+            (e.sourceApp === "interview_magazine" && e.sourceDetail === "interview_shared_issue"),
+        ),
+      );
       setCounts(cnt);
       setReceipts(loadPalaceRecallReceipts(characterId));
       setAudits(getPalaceFeedAudit().filter((a) => a.characterId === characterId));
@@ -401,10 +465,11 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
   // Unified CRUD handlers (shared between StarSeaCanvas & Directory)
   const handleSavePlate = useCallback(
     async (plate: PalacePlate) => {
+      await createPalaceCoreSnapshot(characterId, dateString(0), "manual_edit").catch(() => {});
       await savePalacePlate(plate);
       await mirrorPalaceCoreToFloat(characterId).catch(() => {});
       await refreshData();
-      setBanner("已更新铭牌条目。");
+      setBanner("已更新铭牌条目（已自动留存回滚快照）。");
     },
     [characterId, refreshData],
   );
@@ -865,7 +930,9 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
             <div className="mp-tab-strip">
               {(
                 [
-                  ["plates_lint", "门牌与体检", ShieldCheck],
+                  ["plates_lint", "门牌与快照", ShieldCheck],
+                  ["impressions_anchors", "岁月与纪念日", CalendarHeart],
+                  ["short_term", "短期与缓冲", Activity],
                   ["boxes_mesh", "事件盒网", Layers],
                   ["emotion_daily", "情绪与日记", BookOpen],
                   ["receipts", "召回回执", FileSearch],
@@ -1166,12 +1233,50 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                                 ) : (
                                   <div className="flex items-start justify-between gap-2">
                                     <div className="space-y-0.5 flex-1">
-                                      <div className="leading-relaxed">{entry.text}</div>
+                                      <div className="leading-relaxed">
+                                        {entry.locked && <span className="mp-badge mp-badge-accent mr-1">已锁</span>}
+                                        {entry.pinned && <span className="mp-badge mr-1">置顶</span>}
+                                        {entry.text}
+                                      </div>
                                       <div className="text-[11px]" style={{ color: "var(--mp-muted)" }}>
                                         印证 {entry.sourceCount} 次 · 始见 {entry.firstLearnedAt.slice(0, 10)}
                                       </div>
                                     </div>
                                     <div className="flex items-center gap-1 shrink-0">
+                                      <button
+                                        type="button"
+                                        onClick={async () => {
+                                          if (!plate) return;
+                                          await handleSavePlate({
+                                            ...plate,
+                                            entries: plate.entries.map((x) =>
+                                              x.id === entry.id ? { ...x, pinned: !x.pinned } : x,
+                                            ),
+                                            updatedAt: new Date().toISOString(),
+                                          });
+                                        }}
+                                        className={`mp-btn py-0.5 px-1.5 ${entry.pinned ? "mp-btn-primary" : ""}`}
+                                        title={entry.pinned ? "取消置顶（允许自动归档）" : "置顶（防止超容量被自动归档）"}
+                                      >
+                                        <Pin className="w-3 h-3" strokeWidth={1.35} />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={async () => {
+                                          if (!plate) return;
+                                          await handleSavePlate({
+                                            ...plate,
+                                            entries: plate.entries.map((x) =>
+                                              x.id === entry.id ? { ...x, locked: !x.locked } : x,
+                                            ),
+                                            updatedAt: new Date().toISOString(),
+                                          });
+                                        }}
+                                        className={`mp-btn py-0.5 px-1.5 ${entry.locked ? "mp-btn-primary" : ""}`}
+                                        title={entry.locked ? "解锁（允许夜间消化修订）" : "锁定（禁止夜间消化修改或归档）"}
+                                      >
+                                        <Lock className="w-3 h-3" strokeWidth={1.35} />
+                                      </button>
                                       <button
                                         type="button"
                                         onClick={() => {
@@ -1209,6 +1314,410 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                     </div>
                   );
                 })}
+              </div>
+
+              {/* Core Version Snapshots & Rollback */}
+              <div className="mp-card space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="mp-kicker">CORE SNAPSHOTS · 核心记忆版本快照（支持一键回滚）</div>
+                    <h3 className="mp-serif text-sm">每次认知消化、工具写入或手动编辑前自动备份</h3>
+                  </div>
+                  <span className="mp-badge">{snapshots.length} 个快照</span>
+                </div>
+                {snapshots.length === 0 ? (
+                  <div className="text-xs py-2" style={{ color: "var(--mp-muted)" }}>
+                    暂无版本快照。下次发生门牌更新、纪念日增改或手动编辑时会自动留档。
+                  </div>
+                ) : (
+                  <div className="space-y-1.5 max-h-64 overflow-y-auto">
+                    {snapshots.slice(0, 12).map((snap) => {
+                      const totalItems = snap.plates.reduce((s, p) => s + p.entries.length, 0);
+                      const reasonLabel =
+                        snap.reason === "digestion"
+                          ? "夜间消化前"
+                          : snap.reason === "tool_write"
+                            ? "主动写入前"
+                            : snap.reason === "linter_fix"
+                              ? "体检修复前"
+                              : snap.reason === "rollback"
+                                ? "回滚兜底"
+                                : "手动修改前";
+                      return (
+                        <div key={snap.id} className="mp-subcard flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <History className="w-3 h-3" strokeWidth={1.35} />
+                              <span className="font-medium">{formatLocalDateTime(snap.createdAt)}</span>
+                              <span className="mp-badge">{reasonLabel}</span>
+                              <span className="mp-badge">门牌 {totalItems} 条 · 锚点 {snap.anchors.length} 个</span>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              setBusyAction(`rollback:${snap.id}`);
+                              try {
+                                const ok = await rollbackPalaceCoreSnapshot(characterId, snap.id);
+                                await refreshData();
+                                setBanner(ok ? "已回滚到该历史核心版本。" : "未找到目标快照。");
+                              } finally {
+                                setBusyAction("");
+                              }
+                            }}
+                            disabled={busyAction === `rollback:${snap.id}`}
+                            className="mp-btn py-1 px-2.5 text-[11px]"
+                          >
+                            {busyAction === `rollback:${snap.id}` ? "回滚中..." : "回滚到此版本"}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 1.5: Time-Ladder Impressions & Calendar Anchors */}
+          {dirTab === "impressions_anchors" && (
+            <div className="space-y-3 text-xs">
+              <div className="mp-card space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="mp-kicker">TIME-LADDER IMPRESSIONS · 岁月温柔滤镜印象（拼入核心记忆）</div>
+                    <h3 className="mp-serif text-sm">
+                      每月 {config.anchorDay} 日切分：月度 -&gt; 季度(3m) -&gt; 半年度(6m) -&gt; 年度(12m封顶且免算预算)
+                    </h3>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setShowFoldedImpressions((v) => !v)}
+                      className="mp-btn py-1 px-2.5"
+                    >
+                      {showFoldedImpressions ? "仅看当前注入" : "查看已折叠底稿"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setBusyAction("impressions");
+                        try {
+                          const res = await ensurePalaceImpressionsUpToDate(characterId, characterName);
+                          await refreshData();
+                          setBanner(`周期印象梳理完成：新生成 ${res.generated} 份，向上折叠 ${res.folded} 份。`);
+                        } finally {
+                          setBusyAction("");
+                        }
+                      }}
+                      disabled={busyAction === "impressions"}
+                      className="mp-btn mp-btn-primary"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" strokeWidth={1.35} />
+                      <span>{busyAction === "impressions" ? "回望整理中..." : "补全/折叠周期印象"}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {(() => {
+                  const visible = impressions.filter((imp) => {
+                    if (!imp.summary.trim()) return false;
+                    if (!showFoldedImpressions && imp.granularity !== "year" && imp.foldedIntoId) return false;
+                    return matchesQuery(imp.summary, imp.emotionalTone, imp.periodStart, imp.periodEnd);
+                  });
+                  if (visible.length === 0) {
+                    return (
+                      <div className="py-4 text-center" style={{ color: "var(--mp-muted)" }}>
+                        暂无可展示的岁月印象。满一个月周期（每月 {config.anchorDay} 日）后会自动提炼，或点击右上角「补全/折叠周期印象」。
+                      </div>
+                    );
+                  }
+                  const granLabel: Record<PalaceImpression["granularity"], string> = {
+                    year: "年度印象（常驻豁免预算）",
+                    half_year: "半年度印象（6个月）",
+                    quarter: "季度印象（3个月）",
+                    month: "月度印象",
+                  };
+                  return (
+                    <div className="space-y-2">
+                      {visible.map((imp) => {
+                        const eKey = `imp:${imp.id}`;
+                        const isEdit = editingKey === eKey;
+                        const isInjected = imp.granularity === "year" || !imp.foldedIntoId;
+                        return (
+                          <div key={imp.id} className="mp-subcard space-y-1.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className={`mp-badge ${imp.granularity === "year" ? "mp-badge-accent" : ""}`}>
+                                  {granLabel[imp.granularity]}
+                                </span>
+                                <span className="font-medium">{imp.periodStart} ~ {imp.periodEnd}</span>
+                                {imp.emotionalTone && <span className="mp-badge">{imp.emotionalTone}</span>}
+                                {isInjected ? (
+                                  <span className="mp-badge mp-badge-accent">每轮直注核心</span>
+                                ) : (
+                                  <span className="mp-badge">已折叠归档底稿</span>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingKey(eKey);
+                                    setEditBody(imp.summary);
+                                    setEditTitle(imp.emotionalTone);
+                                  }}
+                                  className="mp-btn py-0.5 px-1.5"
+                                  title="修改印象措辞"
+                                >
+                                  <Edit3 className="w-3 h-3" strokeWidth={1.35} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await deletePalaceImpression(imp.id);
+                                    await refreshData();
+                                    setBanner("已删除该印象，如需重生成可再次点击补全。");
+                                  }}
+                                  className="mp-btn mp-btn-danger py-0.5 px-1.5"
+                                  title="删除"
+                                >
+                                  <Trash2 className="w-3 h-3" strokeWidth={1.35} />
+                                </button>
+                              </div>
+                            </div>
+                            {isEdit ? (
+                              <div className="space-y-1.5">
+                                <input
+                                  className="mp-input"
+                                  value={editTitle}
+                                  onChange={(e) => setEditTitle(e.target.value)}
+                                  placeholder="情绪滤镜底色"
+                                />
+                                <textarea
+                                  rows={3}
+                                  className="mp-textarea"
+                                  value={editBody}
+                                  onChange={(e) => setEditBody(e.target.value)}
+                                />
+                                <div className="flex justify-end gap-1">
+                                  <button type="button" onClick={() => setEditingKey(null)} className="mp-btn py-0.5 px-2 text-[11px]">取消</button>
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      await savePalaceImpression({
+                                        ...imp,
+                                        emotionalTone: editTitle.trim() || imp.emotionalTone,
+                                        summary: editBody.trim() || imp.summary,
+                                        updatedAt: new Date().toISOString(),
+                                      });
+                                      setEditingKey(null);
+                                      await refreshData();
+                                      setBanner("已保存修改后的岁月印象。");
+                                    }}
+                                    className="mp-btn mp-btn-primary py-0.5 px-2 text-[11px]"
+                                  >
+                                    保存
+                                  </button>
+                                </div>
+                              </div>
+                            ) : (
+                              <>
+                                <div className="leading-relaxed">{imp.summary}</div>
+                                {imp.majorSwings.length > 0 && (
+                                  <div className="text-[11px]" style={{ color: "var(--mp-muted)" }}>
+                                    关键情绪起伏：{imp.majorSwings.join(" · ")}
+                                  </div>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
+              </div>
+
+              {/* Calendar Anchors (06-15, 07-15, birthdays...) */}
+              <div className="mp-card space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="mp-kicker">CALENDAR ANCHORS · 纪念日与重要月日锚点</div>
+                    <h3 className="mp-serif text-sm">
+                      平时仅以一行短索引常驻核心；前后 ±{config.calendarWindowDays} 天或聊到时连续 {config.stickyMentionTurns} 轮展开完整经过
+                    </h3>
+                  </div>
+                  <span className="mp-badge">{calendarAnchors.length} 个日历锚点</span>
+                </div>
+
+                <div className="mp-subcard grid grid-cols-1 sm:grid-cols-4 gap-2">
+                  <input
+                    className="mp-input"
+                    value={newAnchorMd}
+                    onChange={(e) => setNewAnchorMd(e.target.value)}
+                    placeholder="月日，如 06-15"
+                  />
+                  <input
+                    className="mp-input"
+                    value={newAnchorTitle}
+                    onChange={(e) => setNewAnchorTitle(e.target.value)}
+                    placeholder="名称，如 相识纪念日"
+                  />
+                  <input
+                    className="mp-input sm:col-span-2"
+                    value={newAnchorSummary}
+                    onChange={(e) => setNewAnchorSummary(e.target.value)}
+                    placeholder="展开时显示的详细回忆经过"
+                  />
+                  <div className="sm:col-span-4 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const created = await upsertPalaceCalendarAnchor(characterId, {
+                          monthDay: newAnchorMd,
+                          title: newAnchorTitle,
+                          summary: newAnchorSummary,
+                        });
+                        if (!created) {
+                          setBanner("请填写合法的月日（如 06-15）与纪念日名称。");
+                          return;
+                        }
+                        setNewAnchorMd("");
+                        setNewAnchorTitle("");
+                        setNewAnchorSummary("");
+                        await refreshData();
+                        setBanner(`已登记日历锚点：${created.monthDay} ${created.title}。`);
+                      }}
+                      className="mp-btn mp-btn-primary py-1 px-3"
+                    >
+                      + 添加/合并纪念日
+                    </button>
+                  </div>
+                </div>
+
+                {calendarAnchors.length === 0 ? (
+                  <div className="py-3 text-center" style={{ color: "var(--mp-muted)" }}>
+                    暂无独立登记的纪念日锚点，可在上方手动添加，夜间消化检测到重要日子时也会自动收入。
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {calendarAnchors
+                      .filter((a) => matchesQuery(a.monthDay, a.title, a.summary))
+                      .map((anchor) => (
+                        <div key={anchor.id} className="mp-subcard flex items-start justify-between gap-2">
+                          <div className="space-y-0.5 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="mp-badge mp-badge-accent">{anchor.monthDay}</span>
+                              <span className="font-medium">{anchor.title}</span>
+                              {anchor.stickyTurnsLeft > 0 && (
+                                <span className="mp-badge">对话展开保持中（余 {anchor.stickyTurnsLeft} 轮）</span>
+                              )}
+                            </div>
+                            <div className="leading-relaxed" style={{ color: "var(--mp-muted)" }}>
+                              {anchor.summary}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await deletePalaceCalendarAnchor(anchor.id);
+                              await refreshData();
+                              setBanner(`已移除日历锚点「${anchor.title}」。`);
+                            }}
+                            className="mp-btn mp-btn-danger py-0.5 px-1.5 shrink-0"
+                            title="删除"
+                          >
+                            <Trash2 className="w-3 h-3" strokeWidth={1.35} />
+                          </button>
+                        </div>
+                      ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 1.8: Short-Term Context & Ring Buffer Transparency */}
+          {dirTab === "short_term" && (
+            <div className="space-y-3 text-xs">
+              <div className="mp-card space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="mp-kicker">RING BUFFER &amp; SHORT-TERM · 实时缓冲水位与短期记忆上下文</div>
+                    <h3 className="mp-serif text-sm">
+                      聊天中每轮自动直注最近 {config.fixedShortTermEntries} 条短期消息；缓冲区攒满 {config.eventTriggerCount} 条触发后台事件提取
+                    </h3>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="mp-badge mp-badge-accent">
+                      缓冲进度 {charRunState?.ringBuffer.pendingCount ?? 0} / {config.eventTriggerCount}
+                    </span>
+                    <span className="mp-badge">
+                      上次跨日消化：{charRunState?.lastDailyDate || "尚无"}
+                    </span>
+                  </div>
+                </div>
+                <div className="h-2 rounded-full overflow-hidden" style={{ background: "rgba(255,255,255,0.08)" }}>
+                  <div
+                    className="h-full transition-all"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.round(
+                          ((charRunState?.ringBuffer.pendingCount ?? 0) / Math.max(1, config.eventTriggerCount)) * 100,
+                        ),
+                      )}%`,
+                      background: "var(--mp-accent)",
+                    }}
+                  />
+                </div>
+                <div style={{ color: "var(--mp-muted)" }}>
+                  最近已提炼水位线：{charRunState?.ringBuffer.watermarkTimestamp ? formatLocalDateTime(charRunState.ringBuffer.watermarkTimestamp) : "尚未完成首轮总结（均留在上方短期上下文直注中）"}
+                </div>
+              </div>
+
+              <div className="mp-card space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="mp-kicker">
+                    当前可见时间线 · 短期截取窗 {Math.min(shortEvents.length, config.fixedShortTermEntries)}/{shortEvents.length} 条 · 共享事件 {sharedEvents.length} 条
+                  </span>
+                  <div className="flex gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setShortSubTab("short")}
+                      className={`mp-btn py-1 px-2.5 ${shortSubTab === "short" ? "mp-btn-primary" : ""}`}
+                    >
+                      短期上下文 ({Math.min(shortEvents.length, config.fixedShortTermEntries)})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShortSubTab("shared")}
+                      className={`mp-btn py-1 px-2.5 ${shortSubTab === "shared" ? "mp-btn-primary" : ""}`}
+                    >
+                      跨应用共享 ({sharedEvents.length})
+                    </button>
+                  </div>
+                </div>
+                <div className="max-h-[460px] overflow-y-auto pr-1">
+                  {shortSubTab === "short" ? (
+                    shortEvents.length === 0 ? (
+                      <div className="py-4 text-center" style={{ color: "var(--mp-muted)" }}>暂无短期上下文记录。</div>
+                    ) : (
+                      <MemoryTimeline
+                        events={shortEvents.slice(-Math.max(1, config.fixedShortTermEntries))}
+                        userName={resolveUserIdentity(characterId, "chat")?.name || "用户"}
+                      />
+                    )
+                  ) : sharedEvents.length === 0 ? (
+                    <div className="py-4 text-center" style={{ color: "var(--mp-muted)" }}>暂无共享事件。</div>
+                  ) : (
+                    <MemoryTimeline
+                      events={sharedEvents}
+                      userName={resolveUserIdentity(characterId, "chat")?.name || "用户"}
+                    />
+                  )}
+                </div>
               </div>
             </div>
           )}
@@ -1725,15 +2234,29 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                       <div key={rc.id} className="mp-subcard text-xs space-y-1.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="font-medium">{formatLocalDateTime(rc.timestamp)}</span>
-                          <span className="mp-badge">估算约 {rc.tokenEstimate} tokens</span>
+                          <div className="flex flex-wrap items-center gap-1">
+                            {typeof rc.budgetExemptTokens === "number" && rc.budgetExemptTokens > 0 && (
+                              <span className="mp-badge mp-badge-accent">年度免算 {rc.budgetExemptTokens} tok</span>
+                            )}
+                            <span className="mp-badge">预算内约 {rc.tokenEstimate} tokens</span>
+                          </div>
                         </div>
                         <div style={{ color: "var(--mp-muted)" }}>触发词：{rc.userQuery}</div>
                         <div className="flex flex-wrap gap-1">
+                          {typeof rc.shortTermCount === "number" && (
+                            <span className="mp-badge">短期直注 {rc.shortTermCount} 条</span>
+                          )}
                           <span className="mp-badge">铭牌条目 {rc.platesCount}</span>
+                          {typeof rc.impressionsCount === "number" && (
+                            <span className="mp-badge">岁月印象 {rc.impressionsCount} 份</span>
+                          )}
+                          {typeof rc.anchorsTriggeredCount === "number" && rc.anchorsTriggeredCount > 0 && (
+                            <span className="mp-badge mp-badge-accent">纪念日展开 {rc.anchorsTriggeredCount} 个</span>
+                          )}
                           <span className="mp-badge mp-badge-accent">活跃状态 {rc.activeStates.length}</span>
                           <span className="mp-badge">牵挂期盼 {rc.activeTensionsCount}</span>
                           <span className="mp-badge">最近片段 {rc.recentNodesCount}</span>
-                          <span className="mp-badge">向量召回 {rc.recalledItems.length}</span>
+                          <span className="mp-badge">按需召回 {rc.recalledItems.length}</span>
                         </div>
                         {rc.activeStates.length > 0 && (
                           <div className="text-[11px]" style={{ color: "var(--mp-accent)" }}>
@@ -2004,7 +2527,9 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                       ["fixedRecentNodeCount", "固定注入最近节点"],
                       ["totalInjectTokenBudget", "注入 Token 预算"],
                       ["dormantDays", "事件盒休眠天数"],
-                      ["dailyQuietMinutes", "每日静默消化分钟"],
+                      ["anchorDay", "岁月印象锚点日（默认15号）"],
+                      ["calendarWindowDays", "纪念日提前展开天数"],
+                      ["stickyMentionTurns", "提及纪念日保持轮数"],
                       ["retryCount", "迁移失败重试次数"],
                     ] as Array<[keyof PalaceConfig, string]>
                   ).map(([field, label]) => (
@@ -2130,6 +2655,410 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                     清空该角色宫殿库
                   </button>
                 )}
+              </div>
+
+              {/* Core Version Snapshots & Rollback */}
+              <div className="mp-card space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="mp-kicker">CORE SNAPSHOTS · 核心记忆版本快照（支持一键回滚）</div>
+                    <h3 className="mp-serif text-sm">每次认知消化、工具写入或手动编辑前自动备份</h3>
+                  </div>
+                  <span className="mp-badge">{snapshots.length} 个快照</span>
+                </div>
+                {snapshots.length === 0 ? (
+                  <div className="text-xs py-2" style={{ color: "var(--mp-muted)" }}>
+                    暂无版本快照。下次发生门牌更新、纪念日增改或手动编辑时会自动留档。
+                  </div>
+                ) : (
+                  <div className="space-y-1.5 max-h-64 overflow-y-auto">
+                    {snapshots.slice(0, 12).map((snap) => {
+                      const totalItems = snap.plates.reduce((s, p) => s + p.entries.length, 0);
+                      const reasonLabel =
+                        snap.reason === "digestion"
+                          ? "夜间消化前"
+                          : snap.reason === "tool_write"
+                            ? "主动写入前"
+                            : snap.reason === "linter_fix"
+                              ? "体检修复前"
+                              : snap.reason === "rollback"
+                                ? "回滚兜底"
+                                : "手动修改前";
+                      return (
+                        <div key={snap.id} className="mp-subcard flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <History className="w-3 h-3" strokeWidth={1.35} />
+                              <span className="font-medium">{formatLocalDateTime(snap.createdAt)}</span>
+                              <span className="mp-badge">{reasonLabel}</span>
+                              <span className="mp-badge">门牌 {totalItems} 条 · 锚点 {snap.anchors.length} 个</span>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              setBusyAction(`rollback:${snap.id}`);
+                              try {
+                                const ok = await rollbackPalaceCoreSnapshot(characterId, snap.id);
+                                await refreshData();
+                                setBanner(ok ? "已回滚到该历史核心版本。" : "未找到目标快照。");
+                              } finally {
+                                setBusyAction("");
+                              }
+                            }}
+                            disabled={busyAction === `rollback:${snap.id}`}
+                            className="mp-btn py-1 px-2.5 text-[11px]"
+                          >
+                            {busyAction === `rollback:${snap.id}` ? "回滚中..." : "回滚到此版本"}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 1.5: Time-Ladder Impressions & Calendar Anchors */}
+          {dirTab === "impressions_anchors" && (
+            <div className="space-y-3 text-xs">
+              <div className="mp-card space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="mp-kicker">TIME-LADDER IMPRESSIONS · 岁月温柔滤镜印象（拼入核心记忆）</div>
+                    <h3 className="mp-serif text-sm">
+                      每月 {config.anchorDay} 日切分：月度 -&gt; 季度(3m) -&gt; 半年度(6m) -&gt; 年度(12m封顶且免算预算)
+                    </h3>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setShowFoldedImpressions((v) => !v)}
+                      className="mp-btn py-1 px-2.5"
+                    >
+                      {showFoldedImpressions ? "仅看当前注入" : "查看已折叠底稿"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setBusyAction("impressions");
+                        try {
+                          const res = await ensurePalaceImpressionsUpToDate(characterId, characterName);
+                          await refreshData();
+                          setBanner(`周期印象梳理完成：新生成 ${res.generated} 份，向上折叠 ${res.folded} 份。`);
+                        } finally {
+                          setBusyAction("");
+                        }
+                      }}
+                      disabled={busyAction === "impressions"}
+                      className="mp-btn mp-btn-primary"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" strokeWidth={1.35} />
+                      <span>{busyAction === "impressions" ? "回望整理中..." : "补全/折叠周期印象"}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {(() => {
+                  const visible = impressions.filter((imp) => {
+                    if (!imp.summary.trim()) return false;
+                    if (!showFoldedImpressions && imp.granularity !== "year" && imp.foldedIntoId) return false;
+                    return matchesQuery(imp.summary, imp.emotionalTone, imp.periodStart, imp.periodEnd);
+                  });
+                  if (visible.length === 0) {
+                    return (
+                      <div className="py-4 text-center" style={{ color: "var(--mp-muted)" }}>
+                        暂无可展示的岁月印象。满一个月周期（每月 {config.anchorDay} 日）后会自动提炼，或点击右上角「补全/折叠周期印象」。
+                      </div>
+                    );
+                  }
+                  const granLabel: Record<PalaceImpression["granularity"], string> = {
+                    year: "年度印象（常驻豁免预算）",
+                    half_year: "半年度印象（6个月）",
+                    quarter: "季度印象（3个月）",
+                    month: "月度印象",
+                  };
+                  return (
+                    <div className="space-y-2">
+                      {visible.map((imp) => {
+                        const eKey = `imp:${imp.id}`;
+                        const isEdit = editingKey === eKey;
+                        const isInjected = imp.granularity === "year" || !imp.foldedIntoId;
+                        return (
+                          <div key={imp.id} className="mp-subcard space-y-1.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className={`mp-badge ${imp.granularity === "year" ? "mp-badge-accent" : ""}`}>
+                                  {granLabel[imp.granularity]}
+                                </span>
+                                <span className="font-medium">{imp.periodStart} ~ {imp.periodEnd}</span>
+                                {imp.emotionalTone && <span className="mp-badge">{imp.emotionalTone}</span>}
+                                {isInjected ? (
+                                  <span className="mp-badge mp-badge-accent">每轮直注核心</span>
+                                ) : (
+                                  <span className="mp-badge">已折叠归档底稿</span>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingKey(eKey);
+                                    setEditBody(imp.summary);
+                                    setEditTitle(imp.emotionalTone);
+                                  }}
+                                  className="mp-btn py-0.5 px-1.5"
+                                  title="修改印象措辞"
+                                >
+                                  <Edit3 className="w-3 h-3" strokeWidth={1.35} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await deletePalaceImpression(imp.id);
+                                    await refreshData();
+                                    setBanner("已删除该印象，如需重生成可再次点击补全。");
+                                  }}
+                                  className="mp-btn mp-btn-danger py-0.5 px-1.5"
+                                  title="删除"
+                                >
+                                  <Trash2 className="w-3 h-3" strokeWidth={1.35} />
+                                </button>
+                              </div>
+                            </div>
+                            {isEdit ? (
+                              <div className="space-y-1.5">
+                                <input
+                                  className="mp-input"
+                                  value={editTitle}
+                                  onChange={(e) => setEditTitle(e.target.value)}
+                                  placeholder="情绪滤镜底色"
+                                />
+                                <textarea
+                                  rows={3}
+                                  className="mp-textarea"
+                                  value={editBody}
+                                  onChange={(e) => setEditBody(e.target.value)}
+                                />
+                                <div className="flex justify-end gap-1">
+                                  <button type="button" onClick={() => setEditingKey(null)} className="mp-btn py-0.5 px-2 text-[11px]">取消</button>
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      await savePalaceImpression({
+                                        ...imp,
+                                        emotionalTone: editTitle.trim() || imp.emotionalTone,
+                                        summary: editBody.trim() || imp.summary,
+                                        updatedAt: new Date().toISOString(),
+                                      });
+                                      setEditingKey(null);
+                                      await refreshData();
+                                      setBanner("已保存修改后的岁月印象。");
+                                    }}
+                                    className="mp-btn mp-btn-primary py-0.5 px-2 text-[11px]"
+                                  >
+                                    保存
+                                  </button>
+                                </div>
+                              </div>
+                            ) : (
+                              <>
+                                <div className="leading-relaxed">{imp.summary}</div>
+                                {imp.majorSwings.length > 0 && (
+                                  <div className="text-[11px]" style={{ color: "var(--mp-muted)" }}>
+                                    关键情绪起伏：{imp.majorSwings.join(" · ")}
+                                  </div>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
+              </div>
+
+              {/* Calendar Anchors (06-15, 07-15, birthdays...) */}
+              <div className="mp-card space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="mp-kicker">CALENDAR ANCHORS · 纪念日与重要月日锚点</div>
+                    <h3 className="mp-serif text-sm">
+                      平时仅以一行短索引常驻核心；前后 ±{config.calendarWindowDays} 天或聊到时连续 {config.stickyMentionTurns} 轮展开完整经过
+                    </h3>
+                  </div>
+                  <span className="mp-badge">{calendarAnchors.length} 个日历锚点</span>
+                </div>
+
+                <div className="mp-subcard grid grid-cols-1 sm:grid-cols-4 gap-2">
+                  <input
+                    className="mp-input"
+                    value={newAnchorMd}
+                    onChange={(e) => setNewAnchorMd(e.target.value)}
+                    placeholder="月日，如 06-15"
+                  />
+                  <input
+                    className="mp-input"
+                    value={newAnchorTitle}
+                    onChange={(e) => setNewAnchorTitle(e.target.value)}
+                    placeholder="名称，如 相识纪念日"
+                  />
+                  <input
+                    className="mp-input sm:col-span-2"
+                    value={newAnchorSummary}
+                    onChange={(e) => setNewAnchorSummary(e.target.value)}
+                    placeholder="展开时显示的详细回忆经过"
+                  />
+                  <div className="sm:col-span-4 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const created = await upsertPalaceCalendarAnchor(characterId, {
+                          monthDay: newAnchorMd,
+                          title: newAnchorTitle,
+                          summary: newAnchorSummary,
+                        });
+                        if (!created) {
+                          setBanner("请填写合法的月日（如 06-15）与纪念日名称。");
+                          return;
+                        }
+                        setNewAnchorMd("");
+                        setNewAnchorTitle("");
+                        setNewAnchorSummary("");
+                        await refreshData();
+                        setBanner(`已登记日历锚点：${created.monthDay} ${created.title}。`);
+                      }}
+                      className="mp-btn mp-btn-primary py-1 px-3"
+                    >
+                      + 添加/合并纪念日
+                    </button>
+                  </div>
+                </div>
+
+                {calendarAnchors.length === 0 ? (
+                  <div className="py-3 text-center" style={{ color: "var(--mp-muted)" }}>
+                    暂无独立登记的纪念日锚点，可在上方手动添加，夜间消化检测到重要日子时也会自动收入。
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {calendarAnchors
+                      .filter((a) => matchesQuery(a.monthDay, a.title, a.summary))
+                      .map((anchor) => (
+                        <div key={anchor.id} className="mp-subcard flex items-start justify-between gap-2">
+                          <div className="space-y-0.5 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="mp-badge mp-badge-accent">{anchor.monthDay}</span>
+                              <span className="font-medium">{anchor.title}</span>
+                              {anchor.stickyTurnsLeft > 0 && (
+                                <span className="mp-badge">对话展开保持中（余 {anchor.stickyTurnsLeft} 轮）</span>
+                              )}
+                            </div>
+                            <div className="leading-relaxed" style={{ color: "var(--mp-muted)" }}>
+                              {anchor.summary}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await deletePalaceCalendarAnchor(anchor.id);
+                              await refreshData();
+                              setBanner(`已移除日历锚点「${anchor.title}」。`);
+                            }}
+                            className="mp-btn mp-btn-danger py-0.5 px-1.5 shrink-0"
+                            title="删除"
+                          >
+                            <Trash2 className="w-3 h-3" strokeWidth={1.35} />
+                          </button>
+                        </div>
+                      ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 1.8: Short-Term Context & Ring Buffer Transparency */}
+          {dirTab === "short_term" && (
+            <div className="space-y-3 text-xs">
+              <div className="mp-card space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="mp-kicker">RING BUFFER &amp; SHORT-TERM · 实时缓冲水位与短期记忆上下文</div>
+                    <h3 className="mp-serif text-sm">
+                      聊天中每轮自动直注最近 {config.fixedShortTermEntries} 条短期消息；缓冲区攒满 {config.eventTriggerCount} 条触发后台事件提取
+                    </h3>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="mp-badge mp-badge-accent">
+                      缓冲进度 {charRunState?.ringBuffer.pendingCount ?? 0} / {config.eventTriggerCount}
+                    </span>
+                    <span className="mp-badge">
+                      上次跨日消化：{charRunState?.lastDailyDate || "尚无"}
+                    </span>
+                  </div>
+                </div>
+                <div className="h-2 rounded-full overflow-hidden" style={{ background: "rgba(255,255,255,0.08)" }}>
+                  <div
+                    className="h-full transition-all"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.round(
+                          ((charRunState?.ringBuffer.pendingCount ?? 0) / Math.max(1, config.eventTriggerCount)) * 100,
+                        ),
+                      )}%`,
+                      background: "var(--mp-accent)",
+                    }}
+                  />
+                </div>
+                <div style={{ color: "var(--mp-muted)" }}>
+                  最近已提炼水位线：{charRunState?.ringBuffer.watermarkTimestamp ? formatLocalDateTime(charRunState.ringBuffer.watermarkTimestamp) : "尚未完成首轮总结（均留在上方短期上下文直注中）"}
+                </div>
+              </div>
+
+              <div className="mp-card space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="mp-kicker">
+                    当前可见时间线 · 短期截取窗 {Math.min(shortEvents.length, config.fixedShortTermEntries)}/{shortEvents.length} 条 · 共享事件 {sharedEvents.length} 条
+                  </span>
+                  <div className="flex gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setShortSubTab("short")}
+                      className={`mp-btn py-1 px-2.5 ${shortSubTab === "short" ? "mp-btn-primary" : ""}`}
+                    >
+                      短期上下文 ({Math.min(shortEvents.length, config.fixedShortTermEntries)})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShortSubTab("shared")}
+                      className={`mp-btn py-1 px-2.5 ${shortSubTab === "shared" ? "mp-btn-primary" : ""}`}
+                    >
+                      跨应用共享 ({sharedEvents.length})
+                    </button>
+                  </div>
+                </div>
+                <div className="max-h-[460px] overflow-y-auto pr-1">
+                  {shortSubTab === "short" ? (
+                    shortEvents.length === 0 ? (
+                      <div className="py-4 text-center" style={{ color: "var(--mp-muted)" }}>暂无短期上下文记录。</div>
+                    ) : (
+                      <MemoryTimeline
+                        events={shortEvents.slice(-Math.max(1, config.fixedShortTermEntries))}
+                        userName={resolveUserIdentity(characterId, "chat")?.name || "用户"}
+                      />
+                    )
+                  ) : sharedEvents.length === 0 ? (
+                    <div className="py-4 text-center" style={{ color: "var(--mp-muted)" }}>暂无共享事件。</div>
+                  ) : (
+                    <MemoryTimeline
+                      events={sharedEvents}
+                      userName={resolveUserIdentity(characterId, "chat")?.name || "用户"}
+                    />
+                  )}
+                </div>
               </div>
             </div>
           )}

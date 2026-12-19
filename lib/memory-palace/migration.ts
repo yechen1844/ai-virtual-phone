@@ -15,6 +15,7 @@ import {
 import { countPalaceByCharacter, deletePalaceCharacterAll } from "./db";
 import { runPalaceDailyAndDigestion } from "./digestion";
 import { extractPalaceWindow } from "./extraction";
+import { ensurePalaceImpressionsUpToDate } from "./impressions";
 import { runPalaceDeepReflection } from "./reflection";
 import type { PalaceMigrationState } from "./types";
 import { dateFromTimestamp, dateString } from "./utils";
@@ -203,8 +204,9 @@ export async function runPalaceMigrationStep(
   if (!ms || ms.status !== "running") return { success: true, done: true };
 
   if (ms.dayIndex >= ms.dates.length) {
-    // 迁移收尾：对整套 180 天库跑一次全局关联沉思与主题社区聚类
+    // 迁移收尾：跑全局关联沉思 + 按每月15日周期折叠历史月/季/半年/年度印象
     await runPalaceDeepReflection(characterId, characterName, { recentLimit: 14 }).catch(() => {});
+    await ensurePalaceImpressionsUpToDate(characterId, characterName).catch(() => {});
     const counts = await countPalaceByCharacter(characterId);
     const timeline = loadSourceTimeline(characterId, { full: true });
     const last = timeline[timeline.length - 1];
@@ -235,6 +237,11 @@ export async function runPalaceMigrationStep(
   }
 
   stepBusy = true;
+  const runStartedAt = ms.startedAt;
+  const abortedByUser = (): boolean => {
+    const newest = getPalaceMigrationState(characterId);
+    return !newest || newest.status !== "running" || newest.startedAt !== runStartedAt;
+  };
   try {
     const cfg = loadPalaceConfig();
     const targetDate = ms.dates[ms.dayIndex];
@@ -251,14 +258,14 @@ export async function runPalaceMigrationStep(
       const maxTry = Math.max(1, cfg.retryCount + 1);
       for (let attempt = 0; attempt < maxTry; attempt++) {
         // 竞态检查：等待期间若用户点了暂停或重置，立即终止不发出新请求
-        const live = getPalaceMigrationState(characterId);
-        if (!live || live.status !== "running") return { success: false, error: "已手动暂停" };
+        if (abortedByUser()) return { success: false, error: "已手动暂停或重置" };
         callCount += 1;
         const res = await extractPalaceWindow(characterId, characterName, batch, {
           replayAnchor: anchorTs,
           migrated: true,
           auditKind: "migration",
         });
+        if (abortedByUser()) return { success: false, error: "已手动暂停或重置" };
         if (res.success) {
           ok = true;
           break;
@@ -267,6 +274,8 @@ export async function runPalaceMigrationStep(
         if (isFatalApiError(lastErr)) break;
         if (attempt < maxTry - 1) await sleep(1500 * 2 ** attempt);
       }
+
+      if (abortedByUser()) return { success: false, error: "已手动暂停或重置" };
 
       if (!ok) {
         // 严禁静默跳过：立即置为 paused 并保留精准断点（dayIndex + timelineCursor）等待用户处理或重跑
@@ -287,8 +296,12 @@ export async function runPalaceMigrationStep(
 
       const nextCursor = ms.timelineCursor + batch.length;
       if (nextCursor < dayEntries.length) {
+        const latest = getPalaceMigrationState(characterId);
+        if (!latest || latest.status !== "running" || latest.startedAt !== runStartedAt) {
+          return { success: false, error: "已手动暂停或重置" };
+        }
         saveMigrationState(characterId, {
-          ...ms,
+          ...latest,
           timelineCursor: nextCursor,
           currentDate: targetDate,
           llmCalls: callCount,
@@ -303,11 +316,13 @@ export async function runPalaceMigrationStep(
     // 该日所有窗口已抽取完毕 → 执行当日日记与认知消化（沉淀门牌 / 清理过期状态 / 阁楼窗台流转）
     const today = dateString(0);
     if (targetDate < today) {
+      if (abortedByUser()) return { success: false, error: "已手动暂停或重置" };
       callCount += 2; // daily + digestion
       const digRes = await runPalaceDailyAndDigestion(characterId, characterName, targetDate, {
         migrated: true,
         skipLock: true,
       });
+      if (abortedByUser()) return { success: false, error: "已手动暂停或重置" };
       if (!digRes.success) {
         // 同样禁止跳过：冻结在 daily 断点（timelineCursor 保持 dayEntries.length，恢复时不再重抽当天事件）
         const failed = ms.failedDates.includes(targetDate) ? ms.failedDates : [...ms.failedDates, targetDate];
@@ -330,15 +345,21 @@ export async function runPalaceMigrationStep(
     const nextIdx = ms.dayIndex + 1;
     // 每推进 7 天顺便做一次轻量沉思串联近一周脉络
     if (nextIdx % 7 === 0) {
+      if (abortedByUser()) return { success: false, error: "已手动暂停或重置" };
       callCount += 1;
       await runPalaceDeepReflection(characterId, characterName, { recentLimit: 8 }).catch(() => {});
+      if (abortedByUser()) return { success: false, error: "已手动暂停或重置" };
+    }
+    const latest = getPalaceMigrationState(characterId);
+    if (!latest || latest.status !== "running" || latest.startedAt !== runStartedAt) {
+      return { success: false, error: "已手动暂停或重置" };
     }
     saveMigrationState(characterId, {
-      ...ms,
+      ...latest,
       dayIndex: nextIdx,
       doneDays: nextIdx,
       timelineCursor: 0,
-      currentDate: ms.dates[nextIdx] ?? null,
+      currentDate: latest.dates[nextIdx] ?? null,
       llmCalls: callCount,
       failedStep: undefined,
       error: undefined,

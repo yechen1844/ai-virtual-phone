@@ -5,7 +5,7 @@
 // 只在后台异步运行或迁移/消化后触发，绝不阻塞聊天回复！
 
 import { simpleLLMCall } from "../api-helpers";
-import { cosineSimilarity } from "../memory-embedding";
+import { cosineSimilarity, generateEmbedding, resolveEmbeddingModel } from "../memory-embedding";
 import { resolveAuxiliaryApiConfig } from "../settings-storage";
 import { loadPalaceConfig } from "./config";
 import {
@@ -174,6 +174,8 @@ export async function runPalaceDeepReflection(
   if (Array.isArray(parsed.communities) && parsed.communities.length > 0) {
     const validBoxMap = new Map(boxes.map((b) => [b.id, b]));
     const nowIso = new Date().toISOString();
+    const embConfig = cfg.vectorRecallEnabled ? resolveAuxiliaryApiConfig("embeddingApiConfigId") : null;
+    const canEmb = Boolean(embConfig && resolveEmbeddingModel(embConfig));
     const communities: PalaceCommunity[] = [];
     for (const c of parsed.communities) {
       const title = c.title?.trim();
@@ -184,6 +186,10 @@ export async function runPalaceDeepReflection(
       const ents = Array.from(
         new Set(boxIds.flatMap((id) => validBoxMap.get(id)?.entities ?? [])),
       ).slice(0, 15);
+      const embedding =
+        canEmb && embConfig
+          ? (await generateEmbedding(`${title}：${summary}`, embConfig).catch(() => undefined)) ?? undefined
+          : undefined;
       communities.push({
         id: `pcomm_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         characterId,
@@ -191,6 +197,7 @@ export async function runPalaceDeepReflection(
         summary,
         boxIds,
         entities: ents,
+        embedding,
         updatedAt: nowIso,
       });
     }

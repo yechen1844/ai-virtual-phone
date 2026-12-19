@@ -4,11 +4,14 @@
 
 import { openIndexedDbAtLeast } from "../idb-open";
 import type {
+  PalaceCalendarAnchor,
   PalaceCommunity,
+  PalaceCoreSnapshot,
   PalaceDaily,
   PalaceDigestReport,
   PalaceEmotionState,
   PalaceEventBox,
+  PalaceImpression,
   PalaceNode,
   PalacePlate,
   PalaceStateItem,
@@ -16,7 +19,7 @@ import type {
 } from "./types";
 
 export const MEMORY_PALACE_DB_NAME = "ai_phone_memory_palace_db_v1";
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 
 export const STORE_NODES = "nodes";
 export const STORE_BOXES = "boxes";
@@ -27,6 +30,9 @@ export const STORE_TENSIONS = "tensions";
 export const STORE_EMOTIONS = "emotions";
 export const STORE_DIGEST_REPORTS = "digest_reports";
 export const STORE_COMMUNITIES = "communities";
+export const STORE_IMPRESSIONS = "impressions";
+export const STORE_CORE_SNAPSHOTS = "core_snapshots";
+export const STORE_CALENDAR_ANCHORS = "calendar_anchors";
 
 const ALL_STORES = [
   STORE_NODES,
@@ -38,6 +44,9 @@ const ALL_STORES = [
   STORE_EMOTIONS,
   STORE_DIGEST_REPORTS,
   STORE_COMMUNITIES,
+  STORE_IMPRESSIONS,
+  STORE_CORE_SNAPSHOTS,
+  STORE_CALENDAR_ANCHORS,
 ] as const;
 
 function hasBrowserApi(): boolean {
@@ -204,6 +213,32 @@ export async function replacePalaceCommunities(
   await txDone(tx);
 }
 
+// ── Impressions (V3 时间金字塔印象) ──
+export async function loadPalaceImpressions(characterId: string): Promise<PalaceImpression[]> {
+  const list = await getAllByChar<PalaceImpression>(STORE_IMPRESSIONS, characterId);
+  return list.sort((a, b) => a.periodStart.localeCompare(b.periodStart) || a.periodEnd.localeCompare(b.periodEnd));
+}
+export const savePalaceImpression = (item: PalaceImpression) => putMany(STORE_IMPRESSIONS, [item]);
+export const savePalaceImpressions = (items: PalaceImpression[]) => putMany(STORE_IMPRESSIONS, items);
+export const deletePalaceImpression = (id: string) => deleteOne(STORE_IMPRESSIONS, id);
+
+// ── Core Snapshots (V3 核心版本快照与回滚) ──
+export async function loadPalaceCoreSnapshots(characterId: string): Promise<PalaceCoreSnapshot[]> {
+  const list = await getAllByChar<PalaceCoreSnapshot>(STORE_CORE_SNAPSHOTS, characterId);
+  return list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+export const savePalaceCoreSnapshot = (snap: PalaceCoreSnapshot) => putMany(STORE_CORE_SNAPSHOTS, [snap]);
+export const deletePalaceCoreSnapshot = (id: string) => deleteOne(STORE_CORE_SNAPSHOTS, id);
+
+// ── Calendar Anchors (V3 日历循环锚点/纪念日) ──
+export async function loadPalaceCalendarAnchors(characterId: string): Promise<PalaceCalendarAnchor[]> {
+  const list = await getAllByChar<PalaceCalendarAnchor>(STORE_CALENDAR_ANCHORS, characterId);
+  return list.sort((a, b) => a.monthDay.localeCompare(b.monthDay));
+}
+export const savePalaceCalendarAnchor = (anchor: PalaceCalendarAnchor) => putMany(STORE_CALENDAR_ANCHORS, [anchor]);
+export const savePalaceCalendarAnchors = (anchors: PalaceCalendarAnchor[]) => putMany(STORE_CALENDAR_ANCHORS, anchors);
+export const deletePalaceCalendarAnchor = (id: string) => deleteOne(STORE_CALENDAR_ANCHORS, id);
+
 // ── Aggregate Counts & Wipe ──
 export async function countPalaceByCharacter(characterId: string): Promise<{
   nodes: number;
@@ -212,14 +247,18 @@ export async function countPalaceByCharacter(characterId: string): Promise<{
   plates: number;
   dailies: number;
   activeTensions: number;
+  impressions: number;
+  anchors: number;
 }> {
-  const [nodes, boxes, states, plates, dailies, tensions] = await Promise.all([
+  const [nodes, boxes, states, plates, dailies, tensions, impressions, anchors] = await Promise.all([
     loadPalaceNodes(characterId),
     loadPalaceBoxes(characterId),
     loadPalaceStates(characterId),
     loadPalacePlates(characterId),
     loadPalaceDailies(characterId),
     loadPalaceTensions(characterId),
+    loadPalaceImpressions(characterId),
+    loadPalaceCalendarAnchors(characterId),
   ]);
   return {
     nodes: nodes.length,
@@ -228,13 +267,15 @@ export async function countPalaceByCharacter(characterId: string): Promise<{
     plates: plates.reduce((acc, p) => acc + p.entries.length, 0),
     dailies: dailies.length,
     activeTensions: tensions.filter((t) => t.status === "active").length,
+    impressions: impressions.filter((i) => !i.foldedIntoId).length,
+    anchors: anchors.length,
   };
 }
 
 export async function deletePalaceCharacterAll(characterId: string): Promise<void> {
   const db = await openDb();
   if (!db) return;
-  const [nodes, boxes, states, plates, dailies, tensions, reports, communities] = await Promise.all([
+  const [nodes, boxes, states, plates, dailies, tensions, reports, communities, impressions, snapshots, anchors] = await Promise.all([
     loadPalaceNodes(characterId),
     loadPalaceBoxes(characterId),
     loadPalaceStates(characterId),
@@ -243,6 +284,9 @@ export async function deletePalaceCharacterAll(characterId: string): Promise<voi
     loadPalaceTensions(characterId),
     loadPalaceDigestReports(characterId),
     loadPalaceCommunities(characterId),
+    loadPalaceImpressions(characterId),
+    loadPalaceCoreSnapshots(characterId),
+    loadPalaceCalendarAnchors(characterId),
   ]);
   const tx = db.transaction([...ALL_STORES], "readwrite");
   for (const n of nodes) tx.objectStore(STORE_NODES).delete(n.id);
@@ -253,6 +297,9 @@ export async function deletePalaceCharacterAll(characterId: string): Promise<voi
   for (const t of tensions) tx.objectStore(STORE_TENSIONS).delete(t.id);
   for (const r of reports) tx.objectStore(STORE_DIGEST_REPORTS).delete(r.id);
   for (const c of communities) tx.objectStore(STORE_COMMUNITIES).delete(c.id);
+  for (const i of impressions) tx.objectStore(STORE_IMPRESSIONS).delete(i.id);
+  for (const s of snapshots) tx.objectStore(STORE_CORE_SNAPSHOTS).delete(s.id);
+  for (const a of anchors) tx.objectStore(STORE_CALENDAR_ANCHORS).delete(a.id);
   tx.objectStore(STORE_EMOTIONS).delete(characterId);
   await txDone(tx);
 }

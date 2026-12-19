@@ -12,6 +12,7 @@ import {
   savePalacePlate,
   savePalaceState,
 } from "./db";
+import { archiveDemotedPlateEntry, createPalaceCoreSnapshot } from "./core-evolution";
 import { pushPalaceFeedAudit } from "./feed-audit";
 import { mirrorPalaceCoreToFloat } from "./mirror";
 import { DEFAULT_PALACE_PROMPTS, renderPalacePrompt } from "./prompts";
@@ -136,11 +137,19 @@ export async function applyPalaceLintFix(
     const plates = await loadPalacePlates(characterId);
     const plate = plates.find((p) => p.room === issue.targetRoom);
     if (!plate) return false;
-    const nextEntries = plate.entries.filter(
-      (e) => e.text !== issue.targetText && !e.text.includes(issue.targetText!),
+    const removed = plate.entries.filter(
+      (e) => !e.locked && (e.text === issue.targetText || e.text.includes(issue.targetText!)),
     );
-    if (nextEntries.length === plate.entries.length) return false;
+    if (removed.length === 0) return false;
+    await createPalaceCoreSnapshot(characterId, nowIso.slice(0, 10), "linter_fix");
+    const removedIds = new Set(removed.map((r) => r.id));
+    const nextEntries = plate.entries.filter((e) => !removedIds.has(e.id));
     await savePalacePlate({ ...plate, entries: nextEntries, updatedAt: nowIso });
+    await Promise.all(
+      removed.map((entry) =>
+        archiveDemotedPlateEntry(characterId, plate.room, entry, "矛盾体检降级归档", nowIso).catch(() => null),
+      ),
+    );
     await mirrorPalaceCoreToFloat(characterId).catch(() => {});
     return true;
   }

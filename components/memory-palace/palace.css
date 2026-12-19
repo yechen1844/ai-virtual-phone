@@ -283,12 +283,24 @@
   max-width: 100vw !important;
   border-radius: 0 !important;
   border: none !important;
-  z-index: 10000 !important;
+  z-index: 2147483000 !important;
   margin: 0 !important;
 }
 
+html[data-palace-fullscreen="1"] .phone-status-bar,
+html[data-palace-fullscreen="1"] .page-shell > .page-header,
+html[data-palace-fullscreen="1"] .page-header {
+  display: none !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+
 .mp-fs-hud-top {
-  top: max(56px, calc(var(--page-header-safe-top, 48px) + 10px), calc(env(safe-area-inset-top, 20px) + 14px)) !important;
+  top: max(18px, env(safe-area-inset-top, 14px)) !important;
+}
+
+.mp-fs-hud-bottom {
+  bottom: max(16px, calc(env(safe-area-inset-bottom, 12px) + 8px)) !important;
 }
 
 .mp-pagination {

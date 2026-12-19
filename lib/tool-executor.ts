@@ -3399,14 +3399,18 @@ async function persistMemoryWriteRequest(
 ): Promise<ToolResult> {
     const now = new Date().toISOString();
 
-    // 复杂记忆路由：角色启用复杂记忆 + 明确写了 event / core → 写入复杂记忆系统
+    // 记忆宫殿 / 复杂记忆路由：优先命中当前激活的引擎，防止写入落入旧原生库
     let complexScopeFallback = false;
     if (request.scope === "event" || request.scope === "core") {
+        const { isMemoryPalaceEnabled } = await import("./memory-palace/config");
+        if (isMemoryPalaceEnabled(request.characterId)) {
+            return writeToMemoryPalace(request, now, options);
+        }
         const { isComplexMemoryEnabled } = await import("./complex-memory/config");
         if (isComplexMemoryEnabled(request.characterId)) {
             return writeToComplexMemory(request, now, options);
         }
-        // 角色未启用复杂记忆时不能静默落到长期记忆，否则用户会以为写错了层
+        // 角色未启用复杂记忆/记忆宫殿时不能静默落到长期记忆，否则用户会以为写错了层
         complexScopeFallback = true;
     }
 
@@ -3451,6 +3455,141 @@ async function persistMemoryWriteRequest(
         userNotice: complexScopeFallback
             ? "该角色未启用复杂记忆，已改为写入长期记忆"
             : (options?.approvedByUser ? "已写入长期记忆" : "已自动写入长期记忆"),
+    };
+}
+
+/** 把 char 主动写入路由到记忆宫殿（增量门牌/日历锚点/事件节点），并同步一条 float 镜像。 */
+async function writeToMemoryPalace(
+    request: MemoryWriteRequest,
+    now: string,
+    _options?: { approvedByUser?: boolean },
+): Promise<ToolResult> {
+    const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const today = now.slice(0, 10);
+
+    if (request.scope === "core") {
+        const { applyIncrementalPlateEvolution, upsertPalaceCalendarAnchor } = await import("./memory-palace/core-evolution");
+        const { mirrorPalaceCoreToFloat } = await import("./memory-palace/mirror");
+        const { pushPalaceFeedAudit } = await import("./memory-palace/feed-audit");
+
+        const content = request.content.trim();
+        const room = /纪念|约定|暗语|梗|表白|生日|相识/.test(content)
+            ? "shared_jokes"
+            : /喜欢|讨厌|习惯|家里|忌口|过敏|身份|工作|专业/.test(content)
+                ? "user"
+                : "bond";
+
+        // 若内容里带明确月日，顺便提取写入独立日历锚点
+        const dateHit = /(?<!\d)(\d{1,2})[-/.月](\d{1,2})日?(?!\d)/.exec(content);
+        if (dateHit) {
+            await upsertPalaceCalendarAnchor(
+                request.characterId,
+                {
+                    monthDay: `${dateHit[1]}-${dateHit[2]}`,
+                    title: /生日/.test(content)
+                        ? "重要生日"
+                        : /表白/.test(content)
+                            ? "表白纪念日"
+                            : /相识|认识/.test(content)
+                                ? "相识纪念日"
+                                : "重要纪念日",
+                    summary: content,
+                },
+                now,
+            );
+        }
+
+        await applyIncrementalPlateEvolution({
+            characterId: request.characterId,
+            date: today,
+            nowIso: now,
+            reason: "tool_write",
+            plateOps: [{ action: "add", room, text: content }],
+        });
+        await mirrorPalaceCoreToFloat(request.characterId).catch(() => {});
+        pushPalaceFeedAudit({
+            characterId: request.characterId,
+            characterName: request.characterId,
+            kind: "tool_write",
+            date: today,
+            prompt: `[写入记忆 tool · core -> ${room}]`,
+            response: content,
+            ok: true,
+        });
+
+        return {
+            name: "写入记忆",
+            success: true,
+            data: `已写入记忆宫殿·核心记忆（${room}）：${content}`,
+            continueConversation: false,
+            persistToHistory: false,
+            userNotice: "已写入记忆宫殿核心",
+        };
+    }
+
+    const { loadPalaceConfig } = await import("./memory-palace/config");
+    const { savePalaceNode } = await import("./memory-palace/db");
+    const { mirrorPalaceNodeToFloat } = await import("./memory-palace/mirror");
+    const { pushPalaceFeedAudit } = await import("./memory-palace/feed-audit");
+    const { generateEmbedding, resolveEmbeddingModel } = await import("./memory-embedding");
+    const { resolveAuxiliaryApiConfig } = await import("./settings-storage");
+
+    const cfg = loadPalaceConfig();
+    const embConfig = cfg.vectorRecallEnabled ? resolveAuxiliaryApiConfig("embeddingApiConfigId") : null;
+    const canEmb = Boolean(embConfig && resolveEmbeddingModel(embConfig));
+    const indexText = `主动记住事件 ${today} ${request.content.slice(0, 70)}`;
+
+    let contentEmbedding: number[] | undefined;
+    let indexEmbedding: number[] | undefined;
+    if (canEmb && embConfig) {
+        const [cEmb, iEmb] = await Promise.all([
+            generateEmbedding(request.content, embConfig),
+            generateEmbedding(indexText, embConfig),
+        ]);
+        if (cEmb) contentEmbedding = cEmb;
+        if (iEmb) indexEmbedding = iEmb;
+    }
+
+    const node = {
+        id: `pnode_tool_${suffix}`,
+        characterId: request.characterId,
+        timestamp: now,
+        date: today,
+        boxId: null,
+        content: request.content,
+        indexText,
+        entities: [],
+        tags: ["主动写入"],
+        keywords: [],
+        emotion: { valence: 0.2, arousal: 0.35 },
+        importanceScore: Math.min(1, Math.max(0.45, request.importance || 0.85)),
+        contentEmbedding,
+        indexEmbedding,
+        links: [],
+        accessCount: 1,
+        lastAccessedAt: now,
+        createdAt: now,
+    };
+
+    await savePalaceNode(node);
+    await mirrorPalaceNodeToFloat(node).catch(() => {});
+    pushPalaceFeedAudit({
+        characterId: request.characterId,
+        characterName: request.characterId,
+        kind: "tool_write",
+        date: today,
+        prompt: `[写入记忆 tool · event]`,
+        response: request.content,
+        ok: true,
+    });
+
+    return {
+        name: "写入记忆",
+        success: true,
+        data: `已写入记忆宫殿·事件记忆：${request.content}`,
+        continueConversation: false,
+        persistToHistory: false,
+        userNotice: "已写入记忆宫殿事件",
     };
 }
 

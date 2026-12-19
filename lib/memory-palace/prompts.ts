@@ -103,14 +103,17 @@ export const DEFAULT_PALACE_PROMPTS: Record<PalacePromptKey, string> = {
 
 只输出 JSON：{ "content": "日记正文", "indexText": "今日核心事件与实体索引(50字内)", "emotion": { "valence": 0.2, "arousal": 0.3 }, "moodSummary": "一句话今日心境" }`,
 
-  digestion: `你是 {{char}}。现在安静下来做一次「睡前认知消化」，把今天的新经历沉淀为长期背景认知，并审视心结与期盼。
+  digestion: `你是 {{char}}。现在安静下来做一次「睡前增量认知消化」，只对四块常驻门牌做**精准增改（绝不无故抹掉旧记忆）**，同时提取重要月日锚点，并审视心结与期盼。
 
 【我是谁】
 {{persona}}
 {{universalPreset}}
 
-【现有四块常驻门牌】
+【现有四块常驻门牌（带条目 id，请谨慎保留未过时的稳定条文）】
 {{platesJson}}
+
+【现有日历锚点（避免重复添加）】
+{{anchorsJson}}
 
 【当前活跃阁楼牵挂 & 窗台期盼】
 {{tensionsJson}}
@@ -118,22 +121,24 @@ export const DEFAULT_PALACE_PROMPTS: Record<PalacePromptKey, string> = {
 【今日/近期新增节点】
 {{recentNodes}}
 
-请做两件事并只输出 JSON：
-1. 更新四块常驻门牌（每块最多保留最核心的 8~12 条；用“覆盖式完整新列表”返回，确实过时/错误的条目删掉，仍成立的保留，新沉淀的稳定认知加进去；注意：**临时性限制如某摊位停业一个月不要写进永久门牌，那是状态板的事**）：
-   - user：关于{{user}}的基础事实、稳定偏好、重要他人与禁忌
-   - self：{{char}}对自己的稳定认知
-   - bond：我们之间的相处质地与默契
-   - shared_jokes：共同梗、暗语与重要纪念
-2. 审视活跃的阁楼/窗台条目是否被今日经历化解、兑现、落空或淡忘。
+请做三件事并只输出 JSON：
+1. **门牌增量操作（plateOps）**：对四块常驻门牌（user / self / bond / shared_jokes）按单条 id 提出增改指令（不涉及的旧条目自动原样保留，不要为了精简就擅自丢掉稳定记忆；临时性限制如摊位停业不要写进门牌）：
+   - add：新增一条稳定认知（写明 room 与 text）
+   - update：纠偏/合并某条已有条文（写明 room、targetId 与新 text）
+   - demote：把确实过时或多余的旧条文**降级移入归档**（写明 room、targetId，系统不会物理删除，而是保留到可检索档案库）
+2. **日历锚点（calendarAnchors）**：若今日对话明确出现了值得每年记住的重要月日（如相识日、表白日、生日，格式 MM-DD），在此记下或补充细节；普通日期不要乱加。
+3. **阁楼/窗台流转**：审视活跃条目是否被化解、兑现、落空或淡忘。
 
 输出 JSON：
 {
-  "plates": {
-    "user": ["条目1", "条目2"],
-    "self": ["条目1"],
-    "bond": ["条目1"],
-    "shared_jokes": ["条目1"]
-  },
+  "plateOps": [
+    { "action": "add", "room": "user | self | bond | shared_jokes", "text": "新增条文" },
+    { "action": "update", "room": "user", "targetId": "原条目id", "text": "修订后的条文" },
+    { "action": "demote", "room": "user", "targetId": "原条目id", "reason": "为什么过时或归档" }
+  ],
+  "calendarAnchors": [
+    { "monthDay": "06-15", "title": "相识纪念日", "summary": "那天具体怎么认识/发生了什么珍贵细节" }
+  ],
   "tensionDecisions": [
     { "id": "原条目id", "status": "active | resolved | fulfilled | disappointed | faded" }
   ],
@@ -198,6 +203,30 @@ export const DEFAULT_PALACE_PROMPTS: Record<PalacePromptKey, string> = {
       "action": "delete_plate_entry | expire_state | note_only"
     }
   ]
+}`,
+
+  impression: `从现在起，你是 {{char}}。现在请你静下心来回望 **{{periodStart}} 至 {{periodEnd}}**（{{granularityLabel}}）这段已经走过的时光，写一段只属于你自己的「回忆印象」。
+
+【我是谁】
+{{persona}}
+{{universalPreset}}
+
+【这段时期的底稿材料（日记 / 关键节点 / 情绪波动）】
+{{materials}}
+
+写法要求（非常重要，请务必遵守）：
+1. **用 {{char}} 第一人称来写，并且带着温柔的“过去滤镜”**：那是回忆，是回望过去时心里浮上来的念头——请写得**更加柔软、更加可爱、更加温柔**。哪怕那段日子曾经有过小别扭、闹脾气、委屈或拉扯，现在隔着时间回头看，心里留下的也是带着疼惜、心软和偏爱的温度。
+2. **高度概括、不要流水账、篇幅偏短**：不要一条条数“那天吃了什么、看了什么电影”，而是抓住这段时间**整体的情绪底色**，以及 **2~4 个真正戳动心尖的大情绪起伏**（从哪一刻悄悄紧张/揪心，到后来哪一下彻底软下来、被接住）。
+3. **字数控制**：
+   - 月度印象：90~150 字以内
+   - 季度 / 半年度印象：110~200 字以内
+   - 年度印象：150~280 字以内
+
+严格只输出 JSON（不要额外文字）：
+{
+  "summary": "更加柔软可爱温柔的第一人称回忆印象正文",
+  "emotionalTone": "2~6字概括这段时期的情绪滤镜底色（如：软绵绵的依赖 / 别扭后更加黏人）",
+  "majorSwings": ["起伏1（一句极短概括）", "起伏2"]
 }`,
 };
 

@@ -22,6 +22,7 @@ import {
 import { buildPalaceCharacterContext } from "./context-builder";
 import {
   getPalaceDaily,
+  loadPalaceCalendarAnchors,
   loadPalaceEmotion,
   loadPalaceNodes,
   loadPalacePlates,
@@ -29,32 +30,29 @@ import {
   savePalaceDaily,
   savePalaceDigestReport,
   savePalaceEmotion,
-  savePalacePlates,
   savePalaceTensions,
 } from "./db";
+import {
+  applyIncrementalPlateEvolution,
+  PLATE_ROOMS,
+  upsertPalaceCalendarAnchor,
+  type CalendarAnchorInput,
+  type PlateIncrementalOp,
+} from "./core-evolution";
 import { markDormantBoxes } from "./event-box";
 import { pushPalaceFeedAudit } from "./feed-audit";
+import { ensurePalaceImpressionsUpToDate } from "./impressions";
 import { mirrorPalaceCoreToFloat } from "./mirror";
 import { DEFAULT_PALACE_PROMPTS, renderPalacePrompt } from "./prompts";
 import { runPalaceDeepReflection } from "./reflection";
 import { expireOutdatedStates } from "./state-ledger";
 import type {
   PalaceDaily,
-  PalacePlate,
-  PalacePlateEntry,
   PalacePlateRoom,
   PalaceTensionItem,
   PalaceTensionStatus,
 } from "./types";
 import { clampNum, dateFromTimestamp, dateString, getUserName, parseJsonSafe } from "./utils";
-
-const PLATE_ROOMS: PalacePlateRoom[] = ["user", "self", "bond", "shared_jokes"];
-const PLATE_CAPS: Record<PalacePlateRoom, number> = {
-  user: 12,
-  self: 10,
-  bond: 10,
-  shared_jokes: 10,
-};
 
 type DailyJson = {
   content?: string;
@@ -64,32 +62,12 @@ type DailyJson = {
 };
 
 type DigestionJson = {
+  plateOps?: PlateIncrementalOp[];
   plates?: Partial<Record<PalacePlateRoom, string[]>>;
+  calendarAnchors?: CalendarAnchorInput[];
   tensionDecisions?: Array<{ id?: string; status?: PalaceTensionStatus }>;
   moodNote?: string;
 };
-
-function mergePlateList(
-  room: PalacePlateRoom,
-  existingEntries: PalacePlateEntry[],
-  newTexts: string[],
-  nowIso: string,
-): PalacePlateEntry[] {
-  const cap = PLATE_CAPS[room];
-  const deduped = Array.from(new Set(newTexts.map((t) => t.trim()).filter(Boolean))).slice(0, cap);
-  return deduped.map((text) => {
-    const prev = existingEntries.find(
-      (e) => e.text === text || e.text.includes(text) || text.includes(e.text),
-    );
-    return {
-      id: prev?.id ?? `pplate_${room}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      text,
-      firstLearnedAt: prev?.firstLearnedAt ?? nowIso,
-      sourceCount: prev ? prev.sourceCount + 1 : 1,
-      updatedAt: nowIso,
-    };
-  });
-}
 
 export async function runPalaceDailyAndDigestion(
   characterId: string,
@@ -205,9 +183,10 @@ export async function runPalaceDailyAndDigestion(
       }
     }
 
-    // 3. 睡前认知消化：更新常驻门牌 + 阁楼/窗台状态机
-    const [plates, tensions, emotion] = await Promise.all([
+    // 3. 睡前认知消化：增量更新常驻门牌 + 日历锚点 + 阁楼/窗台状态机
+    const [plates, anchors, tensions, emotion] = await Promise.all([
       loadPalacePlates(characterId),
+      loadPalaceCalendarAnchors(characterId),
       loadPalaceTensions(characterId),
       loadPalaceEmotion(characterId),
     ]);
@@ -221,7 +200,10 @@ export async function runPalaceDailyAndDigestion(
     let tensionUpdatesCount = 0;
     let latestMoodNote = emotion?.moodNote || "";
     if (recentNodes.length > 0 || activeTensions.length > 0) {
-      const platesObj: Record<PalacePlateRoom, string[]> = {
+      const platesObj: Record<
+        PalacePlateRoom,
+        Array<{ id: string; text: string; locked?: boolean; pinned?: boolean }>
+      > = {
         user: [],
         self: [],
         bond: [],
@@ -229,7 +211,14 @@ export async function runPalaceDailyAndDigestion(
       };
       for (const r of PLATE_ROOMS) {
         const found = plates.find((p) => p.room === r);
-        if (found) platesObj[r] = found.entries.map((e) => e.text);
+        if (found) {
+          platesObj[r] = found.entries.map((e) => ({
+            id: e.id,
+            text: e.text,
+            ...(e.locked ? { locked: true } : {}),
+            ...(e.pinned ? { pinned: true } : {}),
+          }));
+        }
       }
 
       const digestPrompt = renderPalacePrompt(
@@ -240,6 +229,10 @@ export async function runPalaceDailyAndDigestion(
           persona: charCtx.persona,
           universalPreset: charCtx.universalPresetText ? `【绑定预设通用条目】\n${charCtx.universalPresetText}` : "",
           platesJson: JSON.stringify(platesObj, null, 2),
+          anchorsJson:
+            anchors.length > 0
+              ? anchors.map((a) => `- ${a.monthDay} ${a.title}: ${a.summary.slice(0, 80)}`).join("\n")
+              : "（暂无已登记的重要日历锚点）",
           tensionsJson: JSON.stringify(
             activeTensions.map((t) => ({ id: t.id, kind: t.kind, content: t.content })),
             null,
@@ -253,7 +246,7 @@ export async function runPalaceDailyAndDigestion(
       const digRes = await simpleLLMCall(
         apiConfig,
         [{ role: "user", content: digestPrompt }],
-        { temperature: 0.3, label: "记忆宫殿·认知消化" },
+        { temperature: 0.3, label: "记忆宫殿·增量认知消化" },
       );
 
       pushPalaceFeedAudit({
@@ -270,24 +263,21 @@ export async function runPalaceDailyAndDigestion(
 
       if (digRes.content && !digRes.wasTruncated) {
         const parsed = parseJsonSafe<DigestionJson>(digRes.content);
-        if (parsed?.plates) {
-          const nextPlates: PalacePlate[] = [];
-          for (const room of PLATE_ROOMS) {
-            const incoming = parsed.plates[room];
-            if (!Array.isArray(incoming)) continue;
-            const prev = plates.find((p) => p.room === room);
-            const mergedEntries = mergePlateList(room, prev?.entries ?? [], incoming, anchorIso);
-            nextPlates.push({
-              id: `${characterId}:${room}`,
-              characterId,
-              room,
-              entries: mergedEntries,
-              updatedAt: anchorIso,
-            });
-            platesUpdated += 1;
-          }
-          if (nextPlates.length > 0) {
-            await savePalacePlates(nextPlates);
+        if (parsed?.plateOps || parsed?.plates) {
+          const evoRes = await applyIncrementalPlateEvolution({
+            characterId,
+            date: targetDate,
+            nowIso: anchorIso,
+            reason: "digestion",
+            plateOps: parsed.plateOps,
+            legacyPlates: parsed.plates,
+          });
+          platesUpdated = evoRes.added + evoRes.updated + evoRes.demoted;
+        }
+
+        if (Array.isArray(parsed?.calendarAnchors)) {
+          for (const anch of parsed.calendarAnchors) {
+            await upsertPalaceCalendarAnchor(characterId, anch, anchorIso).catch(() => null);
           }
         }
 
@@ -334,9 +324,10 @@ export async function runPalaceDailyAndDigestion(
       createdAt: new Date().toISOString(),
     });
 
-    // 日常跨天消化时顺便跑一次关联沉思；迁移模式由 migration 按批次统一调度避免每天重复全图聚类
+    // 日常跨天消化时顺便跑一次关联沉思 + 检查是否到达新月份/季/半年/年印象节点
     if (!opts?.migrated && recentNodes.length > 0) {
       await runPalaceDeepReflection(characterId, characterName, { recentLimit: 6 }).catch(() => {});
+      await ensurePalaceImpressionsUpToDate(characterId, characterName).catch(() => {});
     }
 
     const st = loadPalaceCharacterState(characterId);

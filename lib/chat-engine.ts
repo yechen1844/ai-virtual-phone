@@ -2214,6 +2214,7 @@ export async function buildChatPromptMessages(
             skipVectorRecall: options?.skipMemoryVectorRecall === true,
             skipBoost: options?.skipMemoryBoost === true,
             maxRecallEntries: isChatSession ? undefined : 6,
+            shortTermCount: promptHistory.length + recentBlocks.length,
         }).catch(() => null);
 
         if (pBundle) {
@@ -2221,7 +2222,11 @@ export async function buildChatPromptMessages(
             const sections: string[] = [];
             if (pBundle.activeStatesText) sections.push(`【近期生活状况与现实约束（务必遵守）】\n${pBundle.activeStatesText}`);
             if (pBundle.emotionText) sections.push(pBundle.emotionText);
-            const recentPart = [pBundle.recentNodesText, pBundle.yesterdayDailyText].filter(Boolean).join("\n");
+            const recentPart = [
+                pBundle.triggeredAnchorsText,
+                pBundle.recentNodesText,
+                pBundle.yesterdayDailyText,
+            ].filter(Boolean).join("\n\n");
             if (recentPart) sections.push(`【最近发生的事】\n${recentPart}`);
             if (pBundle.recalledText) sections.push(`【记忆宫殿 · 关联回想】\n${pBundle.recalledText}`);
             longTermMemories = sections.join("\n\n");

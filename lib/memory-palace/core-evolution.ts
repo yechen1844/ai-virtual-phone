@@ -1,0 +1,569 @@
+// lib/memory-palace/core-evolution.ts
+// 记忆宫殿 · 非破坏式核心演进、版本快照回滚、降级归档与日历锚点（纪念日黏性展开）。
+
+import { generateEmbedding, resolveEmbeddingModel } from "../memory-embedding";
+import { resolveAuxiliaryApiConfig } from "../settings-storage";
+import { loadPalaceConfig } from "./config";
+import {
+  deletePalaceCalendarAnchor,
+  deletePalaceCoreSnapshot,
+  loadPalaceCalendarAnchors,
+  loadPalaceCoreSnapshots,
+  loadPalacePlates,
+  savePalaceCalendarAnchor,
+  savePalaceCalendarAnchors,
+  savePalaceCoreSnapshot,
+  savePalaceNode,
+  savePalacePlates,
+} from "./db";
+import { mirrorPalaceCoreToFloat, mirrorPalaceNodeToFloat } from "./mirror";
+import type {
+  PalaceCalendarAnchor,
+  PalaceCoreSnapshot,
+  PalaceNode,
+  PalacePlate,
+  PalacePlateEntry,
+  PalacePlateRoom,
+  PalaceRecallItem,
+} from "./types";
+import { normalizeEntityKey } from "./utils";
+
+export const PLATE_ROOMS: PalacePlateRoom[] = ["user", "self", "bond", "shared_jokes"];
+
+export const PLATE_CAPS: Record<PalacePlateRoom, number> = {
+  user: 12,
+  self: 10,
+  bond: 10,
+  shared_jokes: 10,
+};
+
+const MAX_SNAPSHOTS_PER_CHAR = 40;
+
+export type PlateIncrementalOp = {
+  action?: "add" | "update" | "demote";
+  room?: PalacePlateRoom;
+  targetId?: string;
+  text?: string;
+  reason?: string;
+};
+
+export type CalendarAnchorInput = {
+  monthDay?: string;
+  title?: string;
+  summary?: string;
+};
+
+function clonePlates(plates: PalacePlate[]): PalacePlate[] {
+  return plates.map((p) => ({
+    ...p,
+    entries: p.entries.map((e) => ({ ...e })),
+  }));
+}
+
+function cloneAnchors(anchors: PalaceCalendarAnchor[]): PalaceCalendarAnchor[] {
+  return anchors.map((a) => ({
+    ...a,
+    relatedNodeIds: [...a.relatedNodeIds],
+  }));
+}
+
+/** 修改核心门牌或日历锚点前留一份版本快照（最多保留 40 份）。 */
+export async function createPalaceCoreSnapshot(
+  characterId: string,
+  date: string,
+  reason: PalaceCoreSnapshot["reason"],
+): Promise<PalaceCoreSnapshot> {
+  const [plates, anchors, existing] = await Promise.all([
+    loadPalacePlates(characterId),
+    loadPalaceCalendarAnchors(characterId),
+    loadPalaceCoreSnapshots(characterId),
+  ]);
+
+  const snap: PalaceCoreSnapshot = {
+    id: `psnap_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    characterId,
+    date,
+    reason,
+    plates: clonePlates(plates),
+    anchors: cloneAnchors(anchors),
+    createdAt: new Date().toISOString(),
+  };
+
+  await savePalaceCoreSnapshot(snap);
+
+  if (existing.length >= MAX_SNAPSHOTS_PER_CHAR) {
+    const stale = existing.slice(MAX_SNAPSHOTS_PER_CHAR - 1);
+    await Promise.all(stale.map((s) => deletePalaceCoreSnapshot(s.id)));
+  }
+
+  return snap;
+}
+
+/** 一键回滚到指定的核心记忆快照（回滚前先为当前状态兜底留档）。 */
+export async function rollbackPalaceCoreSnapshot(
+  characterId: string,
+  snapshotId: string,
+): Promise<boolean> {
+  const [snapshots, currentAnchors] = await Promise.all([
+    loadPalaceCoreSnapshots(characterId),
+    loadPalaceCalendarAnchors(characterId),
+  ]);
+  const target = snapshots.find((s) => s.id === snapshotId);
+  if (!target) return false;
+
+  const today = new Date().toISOString().slice(0, 10);
+  await createPalaceCoreSnapshot(characterId, today, "rollback");
+
+  const nowIso = new Date().toISOString();
+  const nextPlates: PalacePlate[] = PLATE_ROOMS.map((room) => {
+    const found = target.plates.find((p) => p.room === room);
+    return {
+      id: `${characterId}:${room}`,
+      characterId,
+      room,
+      entries: found ? found.entries.map((e) => ({ ...e })) : [],
+      updatedAt: nowIso,
+    };
+  });
+  await savePalacePlates(nextPlates);
+
+  const targetAnchorIds = new Set(target.anchors.map((a) => a.id));
+  await Promise.all(
+    currentAnchors.filter((a) => !targetAnchorIds.has(a.id)).map((a) => deletePalaceCalendarAnchor(a.id)),
+  );
+  if (target.anchors.length > 0) {
+    await savePalaceCalendarAnchors(cloneAnchors(target.anchors));
+  }
+
+  await mirrorPalaceCoreToFloat(characterId).catch(() => {});
+  return true;
+}
+
+/** 把从门牌淘汰/降级的条目无损转存到可检索长期节点库，绝不静默丢弃。 */
+export async function archiveDemotedPlateEntry(
+  characterId: string,
+  room: PalacePlateRoom,
+  entry: PalacePlateEntry,
+  reason: string,
+  nowIso: string,
+): Promise<PalaceNode> {
+  const content = `${entry.text}${reason ? `（归档原因：${reason}）` : ""}`;
+  const indexText = `核心归档 ${room} ${entry.text}`;
+  const embConfig = loadPalaceConfig().vectorRecallEnabled
+    ? resolveAuxiliaryApiConfig("embeddingApiConfigId")
+    : null;
+  const canEmb = Boolean(embConfig && resolveEmbeddingModel(embConfig));
+
+  let contentEmbedding: number[] | undefined;
+  let indexEmbedding: number[] | undefined;
+  if (canEmb && embConfig) {
+    const [cEmb, iEmb] = await Promise.all([
+      generateEmbedding(content, embConfig),
+      generateEmbedding(indexText, embConfig),
+    ]);
+    if (cEmb) contentEmbedding = cEmb;
+    if (iEmb) indexEmbedding = iEmb;
+  }
+
+  const node: PalaceNode = {
+    id: `pnode_arch_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    characterId,
+    timestamp: nowIso,
+    date: nowIso.slice(0, 10),
+    boxId: null,
+    content,
+    indexText,
+    entities: [],
+    tags: ["核心归档", room],
+    keywords: [room, "归档"],
+    emotion: { valence: 0, arousal: 0.2 },
+    importanceScore: 0.72,
+    contentEmbedding,
+    indexEmbedding,
+    links: [],
+    accessCount: Math.max(1, entry.sourceCount),
+    lastAccessedAt: nowIso,
+    createdAt: entry.firstLearnedAt || nowIso,
+  };
+  await savePalaceNode(node);
+  await mirrorPalaceNodeToFloat(node).catch(() => {});
+  return node;
+}
+
+/** 非破坏式门牌演进：支持增量 plateOps，并兼容旧式全量返回但绝不静默删掉旧条文。 */
+export async function applyIncrementalPlateEvolution(params: {
+  characterId: string;
+  date: string;
+  nowIso: string;
+  reason: PalaceCoreSnapshot["reason"];
+  plateOps?: PlateIncrementalOp[];
+  legacyPlates?: Partial<Record<PalacePlateRoom, string[]>>;
+}): Promise<{ nextPlates: PalacePlate[]; added: number; updated: number; demoted: number }> {
+  const { characterId, date, nowIso, reason, plateOps, legacyPlates } = params;
+  const existingPlates = await loadPalacePlates(characterId);
+  const hasOps = Array.isArray(plateOps) && plateOps.length > 0;
+  const hasLegacy = Boolean(legacyPlates && Object.keys(legacyPlates).length > 0);
+  if (!hasOps && !hasLegacy) {
+    return { nextPlates: existingPlates, added: 0, updated: 0, demoted: 0 };
+  }
+
+  await createPalaceCoreSnapshot(characterId, date, reason);
+
+  const roomMap = new Map<PalacePlateRoom, PalacePlateEntry[]>();
+  for (const room of PLATE_ROOMS) {
+    const found = existingPlates.find((p) => p.room === room);
+    roomMap.set(room, found ? found.entries.map((e) => ({ ...e })) : []);
+  }
+
+  let added = 0;
+  let updated = 0;
+  let demoted = 0;
+  const toArchive: Array<{ room: PalacePlateRoom; entry: PalacePlateEntry; reason: string }> = [];
+
+  if (hasOps && plateOps) {
+    for (const op of plateOps) {
+      const room = op.room;
+      if (!room || !PLATE_ROOMS.includes(room)) continue;
+      const list = roomMap.get(room) ?? [];
+      const text = op.text?.trim() || "";
+
+      if (op.action === "demote" && op.targetId) {
+        const idx = list.findIndex((e) => e.id === op.targetId);
+        if (idx >= 0 && !list[idx].locked) {
+          const [removed] = list.splice(idx, 1);
+          toArchive.push({ room, entry: removed, reason: op.reason || "睡前认知消化降级归档" });
+          demoted += 1;
+        }
+      } else if (op.action === "update" && op.targetId && text) {
+        const target = list.find((e) => e.id === op.targetId);
+        if (target && !target.locked) {
+          target.text = text;
+          target.sourceCount += 1;
+          target.updatedAt = nowIso;
+          updated += 1;
+        }
+      } else if (op.action === "add" && text) {
+        const dup = list.find(
+          (e) => e.text === text || normalizeEntityKey(e.text) === normalizeEntityKey(text),
+        );
+        if (dup) {
+          dup.sourceCount += 1;
+          dup.updatedAt = nowIso;
+        } else {
+          list.push({
+            id: `pplate_${room}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            text,
+            firstLearnedAt: nowIso,
+            sourceCount: 1,
+            updatedAt: nowIso,
+          });
+          added += 1;
+        }
+      }
+      roomMap.set(room, list);
+    }
+  } else if (hasLegacy && legacyPlates) {
+    // 兼容自定义提示词返回的整表格式：锁定/置顶必留，遗漏条目进档案而非蒸发
+    for (const room of PLATE_ROOMS) {
+      const incoming = legacyPlates[room];
+      if (!Array.isArray(incoming)) continue;
+      const prevList = roomMap.get(room) ?? [];
+      const keptIds = new Set<string>();
+      const merged: PalacePlateEntry[] = [];
+
+      for (const rawText of Array.from(new Set(incoming.map((t) => t.trim()).filter(Boolean)))) {
+        const prev = prevList.find(
+          (e) =>
+            e.text === rawText ||
+            e.text.includes(rawText) ||
+            rawText.includes(e.text),
+        );
+        if (prev) {
+          keptIds.add(prev.id);
+          merged.push({
+            ...prev,
+            text: prev.locked ? prev.text : rawText,
+            sourceCount: prev.sourceCount + 1,
+            updatedAt: nowIso,
+          });
+        } else {
+          merged.push({
+            id: `pplate_${room}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            text: rawText,
+            firstLearnedAt: nowIso,
+            sourceCount: 1,
+            updatedAt: nowIso,
+          });
+          added += 1;
+        }
+      }
+
+      for (const old of prevList) {
+        if (keptIds.has(old.id)) continue;
+        if (old.locked || old.pinned) {
+          merged.push(old);
+        } else {
+          toArchive.push({ room, entry: old, reason: "门牌轮替降级归档" });
+          demoted += 1;
+        }
+      }
+      roomMap.set(room, merged);
+    }
+  }
+
+  // 容量溢出时优先把非置顶/非锁定且印证最少的旧条目降级归档
+  for (const room of PLATE_ROOMS) {
+    const list = roomMap.get(room) ?? [];
+    const cap = PLATE_CAPS[room];
+    while (list.length > cap) {
+      let evictIdx = -1;
+      for (let i = 0; i < list.length; i++) {
+        const e = list[i];
+        if (e.locked || e.pinned) continue;
+        if (
+          evictIdx < 0 ||
+          e.sourceCount < list[evictIdx].sourceCount ||
+          (e.sourceCount === list[evictIdx].sourceCount && e.updatedAt < list[evictIdx].updatedAt)
+        ) {
+          evictIdx = i;
+        }
+      }
+      if (evictIdx < 0) break; // 全员锁定/置顶时保护性放行
+      const [evicted] = list.splice(evictIdx, 1);
+      toArchive.push({ room, entry: evicted, reason: "超出核心门牌容量自动归档" });
+      demoted += 1;
+    }
+    roomMap.set(room, list);
+  }
+
+  const nextPlates: PalacePlate[] = PLATE_ROOMS.map((room) => ({
+    id: `${characterId}:${room}`,
+    characterId,
+    room,
+    entries: roomMap.get(room) ?? [],
+    updatedAt: nowIso,
+  }));
+
+  await savePalacePlates(nextPlates);
+  await Promise.all(
+    toArchive.map((item) =>
+      archiveDemotedPlateEntry(characterId, item.room, item.entry, item.reason, nowIso).catch(() => null),
+    ),
+  );
+
+  return { nextPlates, added, updated, demoted };
+}
+
+/** 把 "6月15", "6.15", "2027-06-15", "06-15" 规范化成 "MM-DD"。 */
+export function normalizeMonthDay(raw: string): string | null {
+  const s = (raw || "").trim();
+  const full = /^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?$/.exec(s);
+  if (full) {
+    const m = Number(full[2]);
+    const d = Number(full[3]);
+    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+    }
+  }
+  const md = /^(\d{1,2})[-/.月](\d{1,2})日?$/.exec(s);
+  if (md) {
+    const m = Number(md[1]);
+    const d = Number(md[2]);
+    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+    }
+  }
+  return null;
+}
+
+/** 写入或增量合并一条月日历循环锚点（生日、相识日、表白日等）。 */
+export async function upsertPalaceCalendarAnchor(
+  characterId: string,
+  input: CalendarAnchorInput,
+  nowIso = new Date().toISOString(),
+): Promise<PalaceCalendarAnchor | null> {
+  const monthDay = normalizeMonthDay(input.monthDay || "");
+  const title = (input.title || "").trim();
+  if (!monthDay || !title) return null;
+
+  const summary = (input.summary || title).trim();
+  const existing = await loadPalaceCalendarAnchors(characterId);
+  const titleKey = normalizeEntityKey(title);
+  const found = existing.find(
+    (a) =>
+      a.monthDay === monthDay &&
+      (normalizeEntityKey(a.title) === titleKey ||
+        normalizeEntityKey(a.title).includes(titleKey) ||
+        titleKey.includes(normalizeEntityKey(a.title))),
+  );
+
+  if (found) {
+    const mergedSummary =
+      summary && !found.summary.includes(summary)
+        ? `${found.summary}；${summary}`
+        : found.summary || summary;
+    const updated: PalaceCalendarAnchor = {
+      ...found,
+      title: found.title.length >= title.length ? found.title : title,
+      summary: mergedSummary,
+      updatedAt: nowIso,
+    };
+    await savePalaceCalendarAnchor(updated);
+    return updated;
+  }
+
+  const created: PalaceCalendarAnchor = {
+    id: `panch_${monthDay.replace("-", "")}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    characterId,
+    monthDay,
+    title,
+    summary,
+    relatedNodeIds: [],
+    stickyTurnsLeft: 0,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  await savePalaceCalendarAnchor(created);
+  return created;
+}
+
+const CN_DIGIT: Record<string, number> = {
+  零: 0, 〇: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5,
+  六: 6, 七: 7, 八: 8, 九: 9, 十: 10,
+};
+
+function parseChineseInt(token: string): number | null {
+  if (/^\d+$/.test(token)) return Number(token);
+  if (token === "十") return 10;
+  if (token.startsWith("十")) {
+    const ones = CN_DIGIT[token.slice(1)];
+    return typeof ones === "number" ? 10 + ones : null;
+  }
+  if (token.includes("十")) {
+    const [tensCh, onesCh] = token.split("十");
+    const tens = CN_DIGIT[tensCh];
+    const ones = onesCh ? CN_DIGIT[onesCh] : 0;
+    if (typeof tens === "number" && typeof ones === "number") return tens * 10 + ones;
+  }
+  if (token.length === 2) {
+    const a = CN_DIGIT[token[0]];
+    const b = CN_DIGIT[token[1]];
+    if (typeof a === "number" && typeof b === "number") return a * 10 + b;
+  }
+  return typeof CN_DIGIT[token] === "number" ? CN_DIGIT[token] : null;
+}
+
+function extractMentionedMonthDays(text: string): Set<string> {
+  const out = new Set<string>();
+  const numMatches = text.matchAll(/(?<!\d)(\d{1,2})[-/.月](\d{1,2})日?(?!\d)/g);
+  for (const m of numMatches) {
+    const norm = normalizeMonthDay(`${m[1]}-${m[2]}`);
+    if (norm) out.add(norm);
+  }
+  const cnMatches = text.matchAll(/([一二三四五六七八九十]{1,2})月([一二三四五六七八九十]{1,3})[日号]?/g);
+  for (const m of cnMatches) {
+    const mo = parseChineseInt(m[1]);
+    const dy = parseChineseInt(m[2]);
+    if (mo && dy && mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31) {
+      out.add(`${String(mo).padStart(2, "0")}-${String(dy).padStart(2, "0")}`);
+    }
+  }
+  return out;
+}
+
+function dayOfYearApprox(mmdd: string): number {
+  const [m, d] = mmdd.split("-").map(Number);
+  const dt = new Date(Date.UTC(2025, (m || 1) - 1, d || 1));
+  const start = Date.UTC(2025, 0, 1);
+  return Math.round((dt.getTime() - start) / 86_400_000);
+}
+
+function daysBetweenCalendarMonthDays(a: string, b: string): number {
+  const diff = Math.abs(dayOfYearApprox(a) - dayOfYearApprox(b));
+  return Math.min(diff, 365 - diff);
+}
+
+/** 生成紧凑的一行日历索引（进 coreMemory）以及按 ±7天/对话多轮黏性触发的详情文本。 */
+export async function resolveTriggeredCalendarAnchors(
+  characterId: string,
+  queryText: string,
+  nowMs: number,
+  options?: { skipBoost?: boolean },
+): Promise<{
+  indexLine: string;
+  expandedText: string;
+  triggeredItems: PalaceRecallItem[];
+}> {
+  const anchors = await loadPalaceCalendarAnchors(characterId);
+  if (anchors.length === 0) {
+    return { indexLine: "", expandedText: "", triggeredItems: [] };
+  }
+
+  const cfg = loadPalaceConfig();
+  const nowDate = new Date(nowMs);
+  const todayMmDd = `${String(nowDate.getMonth() + 1).padStart(2, "0")}-${String(nowDate.getDate()).padStart(2, "0")}`;
+  const nowIso = nowDate.toISOString();
+
+  const indexLine = `【重要日历索引】${anchors.map((a) => `${a.monthDay} ${a.title}`).join(" | ")}`;
+
+  const query = queryText || "";
+  const compactQuery = normalizeEntityKey(query);
+  const mentionedDays = extractMentionedMonthDays(query);
+  const asksGeneralAnniversary = /纪念日|周年|在一起多久|什么时候认识|表白日|几号认识|生日/.test(query);
+
+  const dirtyAnchors: PalaceCalendarAnchor[] = [];
+  const expandedLines: string[] = [];
+  const triggeredItems: PalaceRecallItem[] = [];
+
+  for (const anchor of anchors) {
+    const windowDays = anchor.windowDays ?? cfg.calendarWindowDays;
+    const dist = daysBetweenCalendarMonthDays(todayMmDd, anchor.monthDay);
+    const inCalendarWindow = dist <= windowDays;
+
+    const titleKey = normalizeEntityKey(anchor.title).replace(/纪念日|日/g, "");
+    const mentionedNow =
+      mentionedDays.has(anchor.monthDay) ||
+      (titleKey.length >= 2 && compactQuery.includes(titleKey)) ||
+      (asksGeneralAnniversary && anchors.length <= 8);
+
+    let triggerReason = "";
+    let nextSticky = anchor.stickyTurnsLeft || 0;
+
+    if (mentionedNow) {
+      nextSticky = cfg.stickyMentionTurns;
+      triggerReason = "对话提及（多轮展开保持）";
+      if (!options?.skipBoost) {
+        dirtyAnchors.push({ ...anchor, stickyTurnsLeft: nextSticky, lastTriggeredAt: nowIso });
+      }
+    } else if (nextSticky > 0) {
+      triggerReason = `延续记忆中（余 ${nextSticky} 轮）`;
+      if (!options?.skipBoost) {
+        dirtyAnchors.push({ ...anchor, stickyTurnsLeft: nextSticky - 1 });
+      }
+    } else if (inCalendarWindow) {
+      triggerReason = dist === 0 ? "就是今天" : `临近（距今 ${dist} 天）`;
+    }
+
+    if (triggerReason) {
+      expandedLines.push(`- [${anchor.monthDay} · ${anchor.title} · ${triggerReason}] ${anchor.summary}`);
+      triggeredItems.push({
+        kind: "anchor",
+        id: anchor.id,
+        timestamp: anchor.monthDay,
+        title: `${anchor.monthDay} ${anchor.title}`,
+        content: anchor.summary,
+        score: mentionedNow ? 1 : 0.92,
+        matchedBy: triggerReason,
+      });
+    }
+  }
+
+  if (dirtyAnchors.length > 0 && !options?.skipBoost) {
+    await savePalaceCalendarAnchors(dirtyAnchors).catch(() => {});
+  }
+
+  const expandedText =
+    expandedLines.length > 0 ? `【重要日历与纪念回忆展开】\n${expandedLines.join("\n")}` : "";
+
+  return { indexLine, expandedText, triggeredItems };
+}

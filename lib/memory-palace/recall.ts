@@ -1,8 +1,9 @@
 // lib/memory-palace/recall.ts
 // 记忆宫殿 · 零阻塞检索管线（<10ms 本地 + 单批 Sub-Spike 向量检索，回复前不调大模型）。
 // 流程：
-//   1. 常驻直注（免搜）：4 块门牌 + 有效时效状态板 + 连续心境余温/阁楼/窗台 + 最近 N 条节点
-//   2. Sub-Spike 拆句多路向量 + 双向量取 max + 专有名词硬匹配
+//   1. 常驻直注（免搜）：4 块门牌 + 极简日历索引 + 岁月印象（当年最小覆盖 + 年度印象豁免预算）
+//      + 有效时效状态板 + 连续心境余温/阁楼/窗台 + 最近 N 条节点 + 触发中的纪念日详情
+//   2. 4因子混合打分（相关性 × 重要度 × 时间新鲜度 × 熟悉度）+ 社区话题兜底 + Sub-Spike + 专名硬命中
 //   3. 整盒展开 + 1 跳关联扩散
 //   4. 冲突状态压制标注（把“现状变更”直接挂到对应旧回忆上）
 
@@ -10,8 +11,10 @@ import { cosineSimilarity, generateEmbedding, keywordOverlapRatio, resolveEmbedd
 import { resolveAuxiliaryApiConfig } from "../settings-storage";
 import { estimateTokens } from "../token-counter";
 import { loadPalaceConfig } from "./config";
+import { resolveTriggeredCalendarAnchors } from "./core-evolution";
 import {
   loadPalaceBoxes,
+  loadPalaceCommunities,
   loadPalaceDailies,
   loadPalaceEmotion,
   loadPalaceNodes,
@@ -20,10 +23,11 @@ import {
   loadPalaceTensions,
   savePalaceNodes,
 } from "./db";
-import { DEFAULT_PALACE_PROMPTS } from "./prompts";
+import { selectActiveImpressionsForCore } from "./impressions";
 import { pushPalaceRecallReceipt } from "./receipts";
 import { findAffectingActiveStates, formatActiveStatesText } from "./state-ledger";
 import type {
+  PalaceCommunity,
   PalaceContextBundle,
   PalaceEmotionState,
   PalaceEventBox,
@@ -33,7 +37,7 @@ import type {
   PalaceRecallItem,
   PalaceTensionItem,
 } from "./types";
-import { dateString, formatLocalDateTime, normalizeEntityKey } from "./utils";
+import { clampNum, dateString, formatLocalDateTime, normalizeEntityKey } from "./utils";
 
 const PLATE_TITLES: Record<PalacePlateRoom, string> = {
   user: "关于 TA 的稳定认知",
@@ -170,6 +174,31 @@ function scoreTextAgainstSpikes(
   return { score, matchedBy };
 }
 
+/** 4 因子加权评分：相关性 × 重要度 × 时间新鲜度 × 熟悉度（复用 accessCount & importanceScore）。 */
+function applyFourFactorWeights(params: {
+  relevance: number;
+  timestampIso: string;
+  nowMs: number;
+  importance?: number;
+  accessCount?: number;
+  statusPenalty?: number;
+}): number {
+  const { relevance, timestampIso, nowMs, importance = 0.6, accessCount = 0, statusPenalty = 1 } = params;
+  const ts = new Date(timestampIso).getTime();
+  const daysAgo = Number.isFinite(ts) ? Math.max(0, (nowMs - ts) / 86_400_000) : 30;
+  const imp = clampNum(importance, 0, 1, 0.6);
+
+  // 高重要度（>= 0.85）里程碑几乎不衰减，普通日常平缓衰减
+  const freshness =
+    imp >= 0.85
+      ? 0.95 + 0.05 * Math.exp(-daysAgo / 365)
+      : 0.78 + 0.22 * Math.exp(-daysAgo / 90);
+  const importanceWeight = 0.85 + 0.35 * imp;
+  const familiarity = 1 + Math.min(0.18, Math.log1p(Math.max(0, accessCount)) * 0.06);
+
+  return relevance * importanceWeight * freshness * familiarity * statusPenalty;
+}
+
 export async function buildPalaceContextBundle(
   characterId: string,
   currentContext: string,
@@ -178,13 +207,15 @@ export async function buildPalaceContextBundle(
     skipVectorRecall?: boolean;
     skipBoost?: boolean;
     maxRecallEntries?: number;
+    shortTermCount?: number;
   },
 ): Promise<PalaceContextBundle> {
   const cfg = loadPalaceConfig();
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
+  const queryText = options?.userQuery || currentContext || "";
 
-  const [plates, states, boxes, nodes, dailies, tensions, emotion] = await Promise.all([
+  const [plates, states, boxes, nodes, dailies, tensions, emotion, communities, anchorRes, impRes] = await Promise.all([
     loadPalacePlates(characterId),
     loadPalaceStates(characterId),
     loadPalaceBoxes(characterId),
@@ -192,14 +223,20 @@ export async function buildPalaceContextBundle(
     loadPalaceDailies(characterId),
     loadPalaceTensions(characterId),
     loadPalaceEmotion(characterId),
+    loadPalaceCommunities(characterId),
+    resolveTriggeredCalendarAnchors(characterId, queryText, nowMs, { skipBoost: options?.skipBoost }),
+    selectActiveImpressionsForCore(characterId),
   ]);
 
   const activeStates = states.filter(
     (s) => s.status === "active" && (!s.validUntil || s.validUntil >= nowIso),
   );
 
-  // ① 常驻免搜区
-  const coreMemory = formatPlatesText(plates);
+  // ① 常驻免搜区：门牌 + 极简日历索引 + 拼入核心的岁月印象（年度印象不占 24000 预算）
+  const platesText = formatPlatesText(plates);
+  const coreMemory = [platesText, anchorRes.indexLine, impRes.recentText, impRes.annualText]
+    .filter(Boolean)
+    .join("\n\n");
   const activeStatesText = formatActiveStatesText(activeStates, nowIso);
   const emotionText = formatEmotionAndTensions(emotion, tensions, nowMs);
 
@@ -212,9 +249,12 @@ export async function buildPalaceContextBundle(
   const yesterday = dailies.find((d) => d.date === dateString(-1));
   const yesterdayDailyText = yesterday ? `[昨日日记 ${yesterday.date}] ${yesterday.content}` : "";
 
-  // ② 零大模型快查：Sub-Spike 拆句向量 + 实体硬命中 + 整盒展开 + 1跳扩散
+  // ② 零大模型快查：4 因子混合得分 + Sub-Spike 拆句向量 + 双向量取 max + 专名硬命中 + 社区兜底
   let recalledItems: PalaceRecallItem[] = [];
-  if (!options?.skipVectorRecall && (nodes.length > 0 || boxes.length > 0 || dailies.length > 0)) {
+  if (
+    !options?.skipVectorRecall &&
+    (nodes.length > 0 || boxes.length > 0 || dailies.length > 0 || communities.length > 0)
+  ) {
     const { spikes, contextFallback } = buildSubSpikes(options?.userQuery || "", currentContext);
     if (spikes.length > 0) {
       const embConfig = cfg.vectorRecallEnabled ? resolveAuxiliaryApiConfig("embeddingApiConfigId") : null;
@@ -230,11 +270,17 @@ export async function buildPalaceContextBundle(
 
       const nodeMap = new Map(nodes.map((n) => [n.id, n]));
       const boxMap = new Map<string, PalaceEventBox>(boxes.map((b) => [b.id, b]));
-      const rawScored: Array<{ kind: "node" | "box" | "daily"; id: string; score: number; matchedBy: string }> = [];
+      const commMap = new Map<string, PalaceCommunity>(communities.map((c) => [c.id, c]));
+      const rawScored: Array<{
+        kind: "node" | "box" | "daily" | "community";
+        id: string;
+        score: number;
+        matchedBy: string;
+      }> = [];
 
       for (const n of nodes) {
         if (recentNodeIds.has(n.id)) continue;
-        const { score, matchedBy } = scoreTextAgainstSpikes(
+        const { score: rel, matchedBy } = scoreTextAgainstSpikes(
           spikes,
           spikeEmbeddings,
           contextEmbedding,
@@ -243,11 +289,20 @@ export async function buildPalaceContextBundle(
           n.contentEmbedding,
           n.indexEmbedding,
         );
-        if (score >= 0.28) rawScored.push({ kind: "node", id: n.id, score, matchedBy });
+        if (rel >= 0.25) {
+          const finalScore = applyFourFactorWeights({
+            relevance: rel,
+            timestampIso: n.timestamp,
+            nowMs,
+            importance: n.importanceScore,
+            accessCount: n.accessCount,
+          });
+          rawScored.push({ kind: "node", id: n.id, score: finalScore, matchedBy });
+        }
       }
 
       for (const b of boxes) {
-        const { score, matchedBy } = scoreTextAgainstSpikes(
+        const { score: rel, matchedBy } = scoreTextAgainstSpikes(
           spikes,
           spikeEmbeddings,
           contextEmbedding,
@@ -256,12 +311,22 @@ export async function buildPalaceContextBundle(
           b.summaryEmbedding,
           b.indexEmbedding,
         );
-        if (score >= 0.28) rawScored.push({ kind: "box", id: b.id, score: score * 1.05, matchedBy });
+        if (rel >= 0.25) {
+          const finalScore = applyFourFactorWeights({
+            relevance: rel * 1.05,
+            timestampIso: b.lastActiveAt,
+            nowMs,
+            importance: 0.72,
+            accessCount: b.nodeIds.length,
+            statusPenalty: b.status === "dormant" ? 0.92 : 1,
+          });
+          rawScored.push({ kind: "box", id: b.id, score: finalScore, matchedBy });
+        }
       }
 
       for (const d of dailies) {
         if (yesterday && d.id === yesterday.id) continue;
-        const { score, matchedBy } = scoreTextAgainstSpikes(
+        const { score: rel, matchedBy } = scoreTextAgainstSpikes(
           spikes,
           spikeEmbeddings,
           contextEmbedding,
@@ -270,7 +335,37 @@ export async function buildPalaceContextBundle(
           d.contentEmbedding,
           d.indexEmbedding,
         );
-        if (score >= 0.3) rawScored.push({ kind: "daily", id: d.id, score: score * 0.95, matchedBy });
+        if (rel >= 0.28) {
+          const finalScore = applyFourFactorWeights({
+            relevance: rel * 0.95,
+            timestampIso: d.date,
+            nowMs,
+            importance: 0.65,
+          });
+          rawScored.push({ kind: "daily", id: d.id, score: finalScore, matchedBy });
+        }
+      }
+
+      for (const c of communities) {
+        const { score: rel, matchedBy } = scoreTextAgainstSpikes(
+          spikes,
+          spikeEmbeddings,
+          contextEmbedding,
+          `${c.title} ${c.summary}`,
+          c.entities,
+          c.embedding,
+          undefined,
+        );
+        if (rel >= 0.3) {
+          const finalScore = applyFourFactorWeights({
+            relevance: rel * 0.9,
+            timestampIso: c.updatedAt,
+            nowMs,
+            importance: 0.7,
+            accessCount: c.boxIds.length,
+          });
+          rawScored.push({ kind: "community", id: c.id, score: finalScore, matchedBy: `生活主题·${matchedBy}` });
+        }
       }
 
       rawScored.sort((a, b) => b.score - a.score);
@@ -363,6 +458,20 @@ export async function buildPalaceContextBundle(
             score: cand.score,
             matchedBy: cand.matchedBy,
           });
+        } else if (cand.kind === "community") {
+          const comm = commMap.get(cand.id);
+          if (!comm || pickedIds.has(comm.id)) continue;
+          pickedIds.add(comm.id);
+          expanded.push({
+            kind: "community",
+            id: comm.id,
+            timestamp: comm.updatedAt,
+            title: comm.title,
+            content: comm.summary,
+            score: cand.score,
+            matchedBy: cand.matchedBy,
+            entities: comm.entities,
+          });
         }
       }
 
@@ -370,8 +479,18 @@ export async function buildPalaceContextBundle(
     }
   }
 
-  // ③ 预算裁剪
-  const fixedText = [coreMemory, activeStatesText, emotionText, recentNodesText, yesterdayDailyText]
+  // ③ 预算裁剪：年度印象豁免 token 预算，既不自裁，也不挤占记忆宫殿召回槽位
+  const budgetExemptTokens = estimateTokens(impRes.annualText);
+  const fixedText = [
+    platesText,
+    anchorRes.indexLine,
+    impRes.recentText,
+    activeStatesText,
+    emotionText,
+    recentNodesText,
+    yesterdayDailyText,
+    anchorRes.expandedText,
+  ]
     .filter(Boolean)
     .join("\n\n");
   let usedTokens = estimateTokens(fixedText);
@@ -390,11 +509,15 @@ export async function buildPalaceContextBundle(
           ? `[事件盒·${item.title || "主题"} · ${item.timestamp.slice(0, 10)}]`
           : item.kind === "daily"
             ? `[日记·${item.timestamp.slice(0, 10)}]`
-            : `[回忆·${formatLocalDateTime(item.timestamp)}]`;
+            : item.kind === "community"
+              ? `[生活主题·${item.title || "阶段"}]`
+              : `[回忆·${formatLocalDateTime(item.timestamp)}]`;
       const warn = item.suppressedNote ? `\n  ⚠️ ${item.suppressedNote}` : "";
       return `${head} ${item.content}${warn}`;
     })
     .join("\n\n");
+
+  const receiptItems = [...anchorRes.triggeredItems, ...kept];
 
   if (!options?.skipBoost) {
     if (kept.length > 0) {
@@ -406,25 +529,34 @@ export async function buildPalaceContextBundle(
     }
     pushPalaceRecallReceipt({
       characterId,
-      userQuery: (options?.userQuery || currentContext || "").slice(0, 160),
+      userQuery: queryText.slice(0, 160),
+      shortTermCount: options?.shortTermCount,
       platesCount: plates.reduce((s, p) => s + p.entries.length, 0),
+      impressionsCount: impRes.annual.length + impRes.recent.length,
+      anchorsTriggeredCount: anchorRes.triggeredItems.length,
       activeStates: activeStates.map((s) => `${s.entity}：${s.state}`),
       moodNote: emotion?.moodNote || "",
       activeTensionsCount: tensions.filter((t) => t.status === "active").length,
       recentNodesCount: recentNodes.length,
-      recalledItems: kept,
+      recalledItems: receiptItems,
       tokenEstimate: usedTokens,
+      budgetExemptTokens,
     });
   }
 
   return {
     coreMemory,
+    annualImpressionsText: impRes.annualText,
+    recentImpressionsText: impRes.recentText,
+    triggeredAnchorsText: anchorRes.expandedText,
     activeStatesText,
     emotionText,
     recentNodesText,
     yesterdayDailyText,
     recalledText,
-    recalledItems: kept,
+    recalledItems: receiptItems,
     tokenEstimate: usedTokens,
+    budgetExemptTokens,
+    shortTermCount: options?.shortTermCount,
   };
 }

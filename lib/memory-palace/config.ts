@@ -24,7 +24,7 @@ registerDynamicPrefix(CONFIG_KEY);
 registerDynamicPrefix(STATE_PREFIX);
 
 export const DEFAULT_PALACE_CONFIG: PalaceConfig = {
-  configSchemaVersion: 2,
+  configSchemaVersion: 3,
   enabledCharacters: {},
   eventTriggerCount: 100,
   eventWindowMaxEntries: 200,
@@ -33,6 +33,10 @@ export const DEFAULT_PALACE_CONFIG: PalaceConfig = {
   totalInjectTokenBudget: 24000,
   dormantDays: 14,
   dailyQuietMinutes: 20,
+  anchorDay: 15,
+  calendarWindowDays: 7,
+  stickyMentionTurns: 5,
+  anchorStartDates: {},
   autoSummarizeEnabled: true,
   mirrorToFloatEnabled: true,
   vectorRecallEnabled: true,
@@ -56,7 +60,7 @@ export function loadPalaceConfig(): PalaceConfig {
       p.eventTriggerCount === 24 &&
       p.eventWindowMaxEntries === 40;
     const loaded: PalaceConfig = {
-      configSchemaVersion: 2,
+      configSchemaVersion: 3,
       enabledCharacters:
         p.enabledCharacters && typeof p.enabledCharacters === "object" ? p.enabledCharacters : {},
       eventTriggerCount: shouldUpgradeV1
@@ -72,6 +76,11 @@ export function loadPalaceConfig(): PalaceConfig {
       totalInjectTokenBudget: num(p.totalInjectTokenBudget, DEFAULT_PALACE_CONFIG.totalInjectTokenBudget, 2000, 120000),
       dormantDays: num(p.dormantDays, DEFAULT_PALACE_CONFIG.dormantDays, 3, 180),
       dailyQuietMinutes: num(p.dailyQuietMinutes, DEFAULT_PALACE_CONFIG.dailyQuietMinutes, 1, 1440),
+      anchorDay: num(p.anchorDay, DEFAULT_PALACE_CONFIG.anchorDay, 1, 28),
+      calendarWindowDays: num(p.calendarWindowDays, DEFAULT_PALACE_CONFIG.calendarWindowDays, 1, 30),
+      stickyMentionTurns: num(p.stickyMentionTurns, DEFAULT_PALACE_CONFIG.stickyMentionTurns, 1, 20),
+      anchorStartDates:
+        p.anchorStartDates && typeof p.anchorStartDates === "object" ? p.anchorStartDates : {},
       autoSummarizeEnabled: bool(p.autoSummarizeEnabled, true),
       mirrorToFloatEnabled: bool(p.mirrorToFloatEnabled, true),
       vectorRecallEnabled: bool(p.vectorRecallEnabled, true),
@@ -85,6 +94,7 @@ export function loadPalaceConfig(): PalaceConfig {
         daily: p.prompts?.daily || DEFAULT_PALACE_PROMPTS.daily,
         reflection: p.prompts?.reflection || DEFAULT_PALACE_PROMPTS.reflection,
         linter: p.prompts?.linter || DEFAULT_PALACE_PROMPTS.linter,
+        impression: p.prompts?.impression || DEFAULT_PALACE_PROMPTS.impression,
       },
     };
     if (shouldUpgradeV1) {

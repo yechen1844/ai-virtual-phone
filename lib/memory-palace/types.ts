@@ -28,6 +28,8 @@ export type PalacePlateEntry = {
   firstLearnedAt: string; // ISO
   sourceCount: number;    // 被印证次数
   updatedAt: string;      // ISO
+  pinned?: boolean;       // 手动置顶，防自动降级
+  locked?: boolean;       // 锁定，禁止大模型改写/删减
 };
 
 export type PalacePlate = {
@@ -144,7 +146,60 @@ export type PalaceTensionItem = {
   updatedAt: string;
 };
 
-export type PalacePromptKey = "extract" | "boxCompress" | "digestion" | "daily" | "reflection" | "linter";
+export type PalacePromptKey =
+  | "extract"
+  | "boxCompress"
+  | "digestion"
+  | "daily"
+  | "reflection"
+  | "linter"
+  | "impression";
+
+export type PalaceImpressionGranularity = "month" | "quarter" | "half_year" | "year";
+
+/** 岁月金字塔印象（按每月15日切分：月 -> 季(3m) -> 半年(6m) -> 年(12m封顶)） */
+export type PalaceImpression = {
+  id: string;
+  characterId: string;
+  granularity: PalaceImpressionGranularity;
+  periodStart: string; // YYYY-MM-DD (例如 2027-06-15)
+  periodEnd: string;   // YYYY-MM-DD (例如 2027-07-15)
+  cycleYearIndex: number; // 第几个整年周期（0 表示第1年，1 表示第2年...）
+  summary: string;     // 爱人第一人称主观回忆（短、带着温柔回忆滤镜与情绪起伏）
+  emotionalTone: string;
+  majorSwings: string[];
+  sourceIds: string[];
+  foldedIntoId?: string | null; // 已向上折叠成更大周期后记录父 ID，底稿仍保留
+  budgetExempt?: boolean;       // 年度印象豁免 token 限制
+  createdAt: string;
+  updatedAt: string;
+};
+
+/** 独立月日历循环锚点（生日、相识日、表白日等），常驻仅一行索引，窗口/提及才多轮展开详情 */
+export type PalaceCalendarAnchor = {
+  id: string;
+  characterId: string;
+  monthDay: string;        // "MM-DD"，如 "06-15" / "07-15"
+  title: string;           // 简短标签，如 "相识纪念日"
+  summary: string;         // 展开后注入的详细经过与质感
+  relatedNodeIds: string[];
+  windowDays?: number;     // 默认取配置 calendarWindowDays (7天)
+  stickyTurnsLeft: number; // 对话提及后保持展开的剩余回复轮数
+  lastTriggeredAt?: string;
+  createdAt: string;
+  updatedAt: string;
+};
+
+/** 核心记忆版本快照（每次更新前留存，支持 Diff 对比与一键回滚） */
+export type PalaceCoreSnapshot = {
+  id: string;
+  characterId: string;
+  date: string;
+  reason: "digestion" | "tool_write" | "manual_edit" | "linter_fix" | "rollback";
+  plates: PalacePlate[];
+  anchors: PalaceCalendarAnchor[];
+  createdAt: string;
+};
 
 export type PalaceConfig = {
   configSchemaVersion?: number;
@@ -159,6 +214,12 @@ export type PalaceConfig = {
   dormantDays: number;
   /** 超过多少天未消化自动触发每日整理 */
   dailyQuietMinutes: number;
+  /** V3: 时间印象锚点日（默认每月 15 日）& 纪念日提前展开窗口 & 提及黏性保持轮数 */
+  anchorDay: number;
+  calendarWindowDays: number;
+  stickyMentionTurns: number;
+  /** 可选：指定角色的纪念/周期起始日 YYYY-MM-DD */
+  anchorStartDates: Record<string, string>;
   /** 自动开关 */
   autoSummarizeEnabled: boolean;
   mirrorToFloatEnabled: boolean;
@@ -220,7 +281,7 @@ export type PalaceCharacterState = {
 };
 
 export type PalaceRecallItem = {
-  kind: "box" | "node" | "daily";
+  kind: "box" | "node" | "daily" | "community" | "anchor";
   id: string;
   timestamp: string;
   title?: string;
@@ -234,6 +295,9 @@ export type PalaceRecallItem = {
 
 export type PalaceContextBundle = {
   coreMemory: string;
+  annualImpressionsText: string;
+  recentImpressionsText: string;
+  triggeredAnchorsText: string;
   activeStatesText: string;
   emotionText: string;
   recentNodesText: string;
@@ -241,9 +305,20 @@ export type PalaceContextBundle = {
   recalledText: string;
   recalledItems: PalaceRecallItem[];
   tokenEstimate: number;
+  budgetExemptTokens?: number;
+  shortTermCount?: number;
 };
 
-export type PalaceFeedAuditKind = "extract" | "box" | "digestion" | "daily" | "migration" | "reflection" | "linter";
+export type PalaceFeedAuditKind =
+  | "extract"
+  | "box"
+  | "digestion"
+  | "daily"
+  | "migration"
+  | "reflection"
+  | "linter"
+  | "impression"
+  | "tool_write";
 
 export type PalaceFeedAuditEntry = {
   id: string;
@@ -281,6 +356,7 @@ export type PalaceCommunity = {
   summary: string;
   boxIds: string[];
   entities: string[];
+  embedding?: number[];
   updatedAt: string;
 };
 
@@ -303,11 +379,15 @@ export type PalaceRecallReceipt = {
   characterId: string;
   timestamp: string;
   userQuery: string;
+  shortTermCount?: number;
   platesCount: number;
+  impressionsCount?: number;
+  anchorsTriggeredCount?: number;
   activeStates: string[];
   moodNote: string;
   activeTensionsCount: number;
   recentNodesCount: number;
   recalledItems: PalaceRecallItem[];
   tokenEstimate: number;
+  budgetExemptTokens?: number;
 };
