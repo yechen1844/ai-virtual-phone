@@ -145,19 +145,22 @@ export const DEFAULT_PALACE_PROMPTS: Record<PalacePromptKey, string> = {
   "moodNote": "消化后的睡前心境（50字内）"
 }`,
 
-  reflection: `你是记忆宫殿的「关联沉思引擎」（只负责梳理记忆之间的因果与隐藏联系，不负责对话）。
-请审视下面这些【新近记忆节点】和【候选历史记忆/事件盒】，思考它们彼此之间有没有深层联系、冲突或主题归群。
+  reflection: `从现在起，你是 {{char}}。现在安静下来回味近期的相处记忆，带着你自己的性情和感受，去想一想这些新经历和脑海里的旧记忆之间有什么让人心软、有因果、或暗中呼应的地方。
 
-【新近记忆】
+【我是谁】
+{{persona}}
+{{universalPreset}}
+
+【最近的新记忆】
 {{newNodes}}
 
-【候选旧记忆与事件盒】
+【翻出来的相似旧记忆】
 {{candidates}}
 
 【现有事件盒列表】
 {{boxesList}}
 
-请输出 JSON：
+请严格输出 JSON：
 {
   "deepLinks": [
     {
@@ -165,18 +168,18 @@ export const DEFAULT_PALACE_PROMPTS: Record<PalacePromptKey, string> = {
       "targetId": "旧节点id",
       "type": "causal | metaphor | emotional | conflict",
       "strength": 0.75,
-      "note": "简短说明为什么这两件事彼此相关（如：后者解释了前者停业不能吃）"
+      "note": "用 {{char}} 第一人称写一句简短温柔的联想/感悟（如：突然想起上次下雨他也是这样嘴硬心软）"
     }
   ],
   "communities": [
     {
       "title": "生活主题群名（如 校园饮食与日常 / 家人与牵挂 / 感情里程碑）",
-      "summary": "60~120字概括这几个事件盒共同构成的生活脉络",
+      "summary": "60~120字用第一人称概括这几个事件盒共同组成的生活脉络与心底温度",
       "boxIds": ["boxId1", "boxId2"]
     }
   ]
 }
-注意：只连真正有意义的深层线（宁缺毋滥），communities 把相互关联的事件盒归到 3~6 个主题群即可。`,
+注意：只连真正触动你的深层联系（宁缺毋滥），communities 把相互关联的事件盒归到 3~6 个主题群即可。`,
 
   linter: `你是记忆宫殿的「矛盾体检官」。请仔细比对以下当前【生效中的常驻门牌】【活跃时效状态板】【近期活跃事件盒】，找出彼此打架、已经过时却还有效、或重复冲突的问题。
 

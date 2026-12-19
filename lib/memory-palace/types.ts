@@ -224,6 +224,9 @@ export type PalaceConfig = {
   autoSummarizeEnabled: boolean;
   mirrorToFloatEnabled: boolean;
   vectorRecallEnabled: boolean;
+  /** SullyOS 对齐：是否按轮数自动触发爱人第一人称阶段消化与深度关联沉思（亦可随时手动点击触发） */
+  autoRoundDigestEnabled: boolean;
+  roundDigestInterval: number;
   /** 并发与重试 */
   retryCount: number;
   migrationDefaultDays: number;
@@ -272,6 +275,7 @@ export type PalaceMigrationState = {
 export type PalaceCharacterState = {
   characterId: string;
   ringBuffer: PalaceRingBuffer;
+  digestRoundCount?: number;
   lastDailyDate: string | null;
   lastDailyCheckDate: string | null;
   failedDailyDates: Array<{ date: string; reason: string; at: string }>;
@@ -293,6 +297,7 @@ export type PalaceRecallItem = {
   boxId?: string | null;
   entities?: string[];
   suppressedNote?: string;
+  linkNote?: string;
 };
 
 export type PalaceContextBundle = {

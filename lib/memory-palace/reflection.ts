@@ -8,6 +8,7 @@ import { simpleLLMCall } from "../api-helpers";
 import { cosineSimilarity, generateEmbedding, resolveEmbeddingModel } from "../memory-embedding";
 import { resolveAuxiliaryApiConfig } from "../settings-storage";
 import { loadPalaceConfig } from "./config";
+import { buildPalaceCharacterContext } from "./context-builder";
 import {
   loadPalaceBoxes,
   loadPalaceNodes,
@@ -90,11 +91,14 @@ export async function runPalaceDeepReflection(
 
   const candidates = [...candMap.values()].slice(0, 16);
   const cfg = loadPalaceConfig();
+  const charCtx = buildPalaceCharacterContext(characterId);
   const prompt = renderPalacePrompt(
     cfg.prompts.reflection || DEFAULT_PALACE_PROMPTS.reflection,
     characterName,
     getUserName(characterId),
     {
+      persona: charCtx.persona,
+      universalPreset: charCtx.universalPresetText ? `【绑定预设通用条目】\n${charCtx.universalPresetText}` : "",
       newNodes: newNodes
         .map((n) => `- (id: ${n.id}) [${n.date}] ${n.content.slice(0, 180)}`)
         .join("\n"),

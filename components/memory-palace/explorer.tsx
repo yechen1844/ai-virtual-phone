@@ -84,6 +84,7 @@ import {
   runPalaceDailyAndDigestion,
   runPalaceDeepReflection,
   runPalaceMemoryLinter,
+  runPalaceStageDigestionAndReflection,
   savePalaceBox,
   savePalaceConfig,
   savePalaceEmotion,
@@ -965,15 +966,41 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                     <div className="mp-kicker">MEMORY LINTER · 认知矛盾体检官</div>
                     <h3 className="mp-serif text-sm">检查常驻铭牌、时效状态板与活跃事件盒是否互相打架</h3>
                   </div>
-                  <button
-                    type="button"
-                    onClick={handleRunLint}
-                    disabled={busyAction === "lint"}
-                    className="mp-btn mp-btn-primary"
-                  >
-                    <ShieldCheck className="w-3.5 h-3.5" strokeWidth={1.4} />
-                    <span>{busyAction === "lint" ? "体检中..." : "开始全面体检"}</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setBusyAction("stage_digest");
+                        try {
+                          const res = await runPalaceStageDigestionAndReflection(characterId, characterName);
+                          await refreshData();
+                          if (res.success) {
+                            setBanner(
+                              `已完成阶段消化与第一人称沉思：更新门牌 ${res.platesUpdated} 项，建立深层连线 ${res.linksAdded} 条，主题群落 ${res.communitiesCount} 个。`,
+                            );
+                          } else {
+                            setBanner(res.error || "阶段消化与沉思失败。");
+                          }
+                        } finally {
+                          setBusyAction("");
+                        }
+                      }}
+                      disabled={busyAction === "stage_digest"}
+                      className="mp-btn"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" strokeWidth={1.4} />
+                      <span>{busyAction === "stage_digest" ? "沉思关联中..." : "让 TA 阶段消化与沉思"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleRunLint}
+                      disabled={busyAction === "lint"}
+                      className="mp-btn mp-btn-primary"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" strokeWidth={1.4} />
+                      <span>{busyAction === "lint" ? "体检中..." : "开始全面体检"}</span>
+                    </button>
+                  </div>
                 </div>
 
                 {lintIssues.length > 0 && (
@@ -1653,6 +1680,9 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="mp-badge mp-badge-accent">
                       缓冲进度 {charRunState?.ringBuffer.pendingCount ?? 0} / {config.eventTriggerCount}
+                    </span>
+                    <span className="mp-badge">
+                      阶段消化轮数：{charRunState?.digestRoundCount ?? 0} / {config.roundDigestInterval} 轮
                     </span>
                     <span className="mp-badge">
                       上次跨日消化：{charRunState?.lastDailyDate || "尚无"}
@@ -2555,6 +2585,7 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                       ["anchorDay", "岁月印象锚点日（默认15号）"],
                       ["calendarWindowDays", "纪念日提前展开天数"],
                       ["stickyMentionTurns", "提及纪念日保持轮数"],
+                      ["roundDigestInterval", "阶段消化沉思间隔（Sully默认50轮）"],
                       ["retryCount", "迁移失败重试次数"],
                     ] as Array<[keyof PalaceConfig, string]>
                   ).map(([field, label]) => (
@@ -2579,6 +2610,7 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                   {(
                     [
                       ["autoSummarizeEnabled", "聊天自动提炼记忆"],
+                      ["autoRoundDigestEnabled", "按轮数自动阶段消化与爱人沉思关联"],
                       ["mirrorToFloatEnabled", "启用后镜像写入原生库"],
                       ["vectorRecallEnabled", "启用双向量精确召回"],
                     ] as Array<[keyof PalaceConfig, string]>
@@ -3018,6 +3050,9 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="mp-badge mp-badge-accent">
                       缓冲进度 {charRunState?.ringBuffer.pendingCount ?? 0} / {config.eventTriggerCount}
+                    </span>
+                    <span className="mp-badge">
+                      阶段消化轮数：{charRunState?.digestRoundCount ?? 0} / {config.roundDigestInterval} 轮
                     </span>
                     <span className="mp-badge">
                       上次跨日消化：{charRunState?.lastDailyDate || "尚无"}

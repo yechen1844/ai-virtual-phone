@@ -69,6 +69,174 @@ type DigestionJson = {
   moodNote?: string;
 };
 
+/** 内部共用：执行一次爱人视角的认知消化（更新门牌/日历锚点/阁楼窗台/睡前心境 + 落日志）。 */
+async function executeCognitiveDigestionPass(params: {
+  characterId: string;
+  characterName: string;
+  targetDate: string;
+  anchorIso: string;
+  apiConfig: NonNullable<ReturnType<typeof resolveAuxiliaryApiConfig>>;
+  userName: string;
+  charCtx: ReturnType<typeof buildPalaceCharacterContext>;
+  recentNodes: string[];
+  expiredStatesCount: number;
+  dormantBoxesCount: number;
+  summaryPrefix?: string;
+}): Promise<{ platesUpdated: number; tensionUpdatesCount: number; latestMoodNote: string }> {
+  const {
+    characterId,
+    characterName,
+    targetDate,
+    anchorIso,
+    apiConfig,
+    userName,
+    charCtx,
+    recentNodes,
+    expiredStatesCount,
+    dormantBoxesCount,
+    summaryPrefix = "",
+  } = params;
+  const cfg = loadPalaceConfig();
+  const [plates, anchors, tensions, emotion] = await Promise.all([
+    loadPalacePlates(characterId),
+    loadPalaceCalendarAnchors(characterId),
+    loadPalaceTensions(characterId),
+    loadPalaceEmotion(characterId),
+  ]);
+
+  const activeTensions = tensions.filter((t) => t.status === "active");
+  let platesUpdated = 0;
+  let tensionUpdatesCount = 0;
+  let latestMoodNote = emotion?.moodNote || "";
+
+  if (recentNodes.length > 0 || activeTensions.length > 0) {
+    const platesObj: Record<
+      PalacePlateRoom,
+      Array<{ id: string; text: string; locked?: boolean; pinned?: boolean }>
+    > = {
+      user: [],
+      self: [],
+      bond: [],
+      shared_jokes: [],
+    };
+    for (const r of PLATE_ROOMS) {
+      const found = plates.find((p) => p.room === r);
+      if (found) {
+        platesObj[r] = found.entries.map((e) => ({
+          id: e.id,
+          text: e.text,
+          ...(e.locked ? { locked: true } : {}),
+          ...(e.pinned ? { pinned: true } : {}),
+        }));
+      }
+    }
+
+    const digestPrompt = renderPalacePrompt(
+      cfg.prompts.digestion || DEFAULT_PALACE_PROMPTS.digestion,
+      characterName,
+      userName,
+      {
+        persona: charCtx.persona,
+        universalPreset: charCtx.universalPresetText ? `【绑定预设通用条目】\n${charCtx.universalPresetText}` : "",
+        platesJson: JSON.stringify(platesObj, null, 2),
+        anchorsJson:
+          anchors.length > 0
+            ? anchors.map((a) => `- ${a.monthDay} ${a.title}: ${a.summary.slice(0, 80)}`).join("\n")
+            : "（暂无已登记的重要日历锚点）",
+        tensionsJson: JSON.stringify(
+          activeTensions.map((t) => ({ id: t.id, kind: t.kind, content: t.content })),
+          null,
+          2,
+        ),
+        recentNodes: recentNodes.join("\n"),
+      },
+      anchorIso,
+    );
+
+    const digRes = await simpleLLMCall(
+      apiConfig,
+      [{ role: "user", content: digestPrompt }],
+      { temperature: 0.3, label: "记忆宫殿·增量认知消化" },
+    );
+
+    pushPalaceFeedAudit({
+      characterId,
+      characterName,
+      kind: "digestion",
+      date: targetDate,
+      prompt: digestPrompt,
+      response: digRes.content || digRes.error || "",
+      model: apiConfig.defaultModel,
+      ok: Boolean(digRes.content) && !digRes.wasTruncated,
+      error: digRes.error,
+    });
+
+    if (digRes.content && !digRes.wasTruncated) {
+      const parsed = parseJsonSafe<DigestionJson>(digRes.content);
+      if (parsed?.plateOps || parsed?.plates) {
+        const evoRes = await applyIncrementalPlateEvolution({
+          characterId,
+          date: targetDate,
+          nowIso: anchorIso,
+          reason: "digestion",
+          plateOps: parsed.plateOps,
+          legacyPlates: parsed.plates,
+        });
+        platesUpdated = evoRes.added + evoRes.updated + evoRes.demoted;
+      }
+
+      if (Array.isArray(parsed?.calendarAnchors)) {
+        for (const anch of parsed.calendarAnchors) {
+          await upsertPalaceCalendarAnchor(characterId, anch, anchorIso).catch(() => null);
+        }
+      }
+
+      if (Array.isArray(parsed?.tensionDecisions)) {
+        const updatedTensions: PalaceTensionItem[] = [];
+        for (const dec of parsed.tensionDecisions) {
+          if (!dec.id || !dec.status) continue;
+          const target = activeTensions.find((t) => t.id === dec.id);
+          if (target && target.status !== dec.status) {
+            updatedTensions.push({ ...target, status: dec.status, updatedAt: anchorIso });
+          }
+        }
+        if (updatedTensions.length > 0) {
+          await savePalaceTensions(updatedTensions);
+          tensionUpdatesCount = updatedTensions.length;
+        }
+      }
+
+      if (parsed?.moodNote?.trim()) {
+        latestMoodNote = parsed.moodNote.trim();
+        await savePalaceEmotion({
+          characterId,
+          valence: emotion?.valence ?? 0,
+          arousal: emotion?.arousal ?? 0.3,
+          closeness: emotion?.closeness ?? 0.65,
+          moodNote: latestMoodNote,
+          updatedAt: anchorIso,
+        });
+      }
+    }
+  }
+
+  await savePalaceDigestReport({
+    id: `pdig_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    characterId,
+    date: targetDate,
+    platesUpdated,
+    expiredStatesCount,
+    dormantBoxesCount,
+    tensionUpdatesCount,
+    moodNote: latestMoodNote,
+    summary: `${summaryPrefix}整理门牌 ${platesUpdated} 条 · 状态过期 ${expiredStatesCount} 条 · 休眠盒 ${dormantBoxesCount} 个 · 牵挂/期盼流转 ${tensionUpdatesCount} 条`,
+    createdAt: new Date().toISOString(),
+  });
+
+  await mirrorPalaceCoreToFloat(characterId).catch(() => {});
+  return { platesUpdated, tensionUpdatesCount, latestMoodNote };
+}
+
 export async function runPalaceDailyAndDigestion(
   characterId: string,
   characterName: string,
@@ -183,145 +351,21 @@ export async function runPalaceDailyAndDigestion(
       }
     }
 
-    // 3. 睡前认知消化：增量更新常驻门牌 + 日历锚点 + 阁楼/窗台状态机
-    const [plates, anchors, tensions, emotion] = await Promise.all([
-      loadPalacePlates(characterId),
-      loadPalaceCalendarAnchors(characterId),
-      loadPalaceTensions(characterId),
-      loadPalaceEmotion(characterId),
-    ]);
-
+    // 3. 睡前认知消化：增量更新常驻门牌 + 日历锚点 + 阁楼/窗台状态机 + 报告
     const recentNodes = (dayNodes.length > 0 ? dayNodes : allNodes.slice(-8)).map(
       (n) => `[${n.date}] ${n.content}`,
     );
-    const activeTensions = tensions.filter((t) => t.status === "active");
-
-    let platesUpdated = 0;
-    let tensionUpdatesCount = 0;
-    let latestMoodNote = emotion?.moodNote || "";
-    if (recentNodes.length > 0 || activeTensions.length > 0) {
-      const platesObj: Record<
-        PalacePlateRoom,
-        Array<{ id: string; text: string; locked?: boolean; pinned?: boolean }>
-      > = {
-        user: [],
-        self: [],
-        bond: [],
-        shared_jokes: [],
-      };
-      for (const r of PLATE_ROOMS) {
-        const found = plates.find((p) => p.room === r);
-        if (found) {
-          platesObj[r] = found.entries.map((e) => ({
-            id: e.id,
-            text: e.text,
-            ...(e.locked ? { locked: true } : {}),
-            ...(e.pinned ? { pinned: true } : {}),
-          }));
-        }
-      }
-
-      const digestPrompt = renderPalacePrompt(
-        cfg.prompts.digestion || DEFAULT_PALACE_PROMPTS.digestion,
-        characterName,
-        userName,
-        {
-          persona: charCtx.persona,
-          universalPreset: charCtx.universalPresetText ? `【绑定预设通用条目】\n${charCtx.universalPresetText}` : "",
-          platesJson: JSON.stringify(platesObj, null, 2),
-          anchorsJson:
-            anchors.length > 0
-              ? anchors.map((a) => `- ${a.monthDay} ${a.title}: ${a.summary.slice(0, 80)}`).join("\n")
-              : "（暂无已登记的重要日历锚点）",
-          tensionsJson: JSON.stringify(
-            activeTensions.map((t) => ({ id: t.id, kind: t.kind, content: t.content })),
-            null,
-            2,
-          ),
-          recentNodes: recentNodes.join("\n"),
-        },
-        anchorIso,
-      );
-
-      const digRes = await simpleLLMCall(
-        apiConfig,
-        [{ role: "user", content: digestPrompt }],
-        { temperature: 0.3, label: "记忆宫殿·增量认知消化" },
-      );
-
-      pushPalaceFeedAudit({
-        characterId,
-        characterName,
-        kind: "digestion",
-        date: targetDate,
-        prompt: digestPrompt,
-        response: digRes.content || digRes.error || "",
-        model: apiConfig.defaultModel,
-        ok: Boolean(digRes.content) && !digRes.wasTruncated,
-        error: digRes.error,
-      });
-
-      if (digRes.content && !digRes.wasTruncated) {
-        const parsed = parseJsonSafe<DigestionJson>(digRes.content);
-        if (parsed?.plateOps || parsed?.plates) {
-          const evoRes = await applyIncrementalPlateEvolution({
-            characterId,
-            date: targetDate,
-            nowIso: anchorIso,
-            reason: "digestion",
-            plateOps: parsed.plateOps,
-            legacyPlates: parsed.plates,
-          });
-          platesUpdated = evoRes.added + evoRes.updated + evoRes.demoted;
-        }
-
-        if (Array.isArray(parsed?.calendarAnchors)) {
-          for (const anch of parsed.calendarAnchors) {
-            await upsertPalaceCalendarAnchor(characterId, anch, anchorIso).catch(() => null);
-          }
-        }
-
-        if (Array.isArray(parsed?.tensionDecisions)) {
-          const updatedTensions: PalaceTensionItem[] = [];
-          for (const dec of parsed.tensionDecisions) {
-            if (!dec.id || !dec.status) continue;
-            const target = activeTensions.find((t) => t.id === dec.id);
-            if (target && target.status !== dec.status) {
-              updatedTensions.push({ ...target, status: dec.status, updatedAt: anchorIso });
-            }
-          }
-          if (updatedTensions.length > 0) {
-            await savePalaceTensions(updatedTensions);
-            tensionUpdatesCount = updatedTensions.length;
-          }
-        }
-
-        if (parsed?.moodNote?.trim()) {
-          latestMoodNote = parsed.moodNote.trim();
-          await savePalaceEmotion({
-            characterId,
-            valence: emotion?.valence ?? 0,
-            arousal: emotion?.arousal ?? 0.3,
-            closeness: emotion?.closeness ?? 0.65,
-            moodNote: latestMoodNote,
-            updatedAt: anchorIso,
-          });
-        }
-      }
-    }
-
-    // 4. 落一条消化报告供后台回看
-    await savePalaceDigestReport({
-      id: `pdig_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    const { platesUpdated } = await executeCognitiveDigestionPass({
       characterId,
-      date: targetDate,
-      platesUpdated,
+      characterName,
+      targetDate,
+      anchorIso,
+      apiConfig,
+      userName,
+      charCtx,
+      recentNodes,
       expiredStatesCount,
       dormantBoxesCount,
-      tensionUpdatesCount,
-      moodNote: latestMoodNote,
-      summary: `整理门牌 ${platesUpdated} 块 · 状态过期 ${expiredStatesCount} 条 · 休眠盒 ${dormantBoxesCount} 个 · 牵挂/期盼流转 ${tensionUpdatesCount} 条`,
-      createdAt: new Date().toISOString(),
     });
 
     // 日常跨天消化时顺便跑一次关联沉思 + 检查是否到达新月份/季/半年/年印象节点
@@ -334,10 +378,75 @@ export async function runPalaceDailyAndDigestion(
     st.lastDailyDate = targetDate;
     savePalaceCharacterState(st);
 
-    await mirrorPalaceCoreToFloat(characterId).catch(() => {});
     return { success: true, platesUpdated };
   } finally {
     if (!opts?.skipLock) releasePalaceLock(characterId);
+  }
+}
+
+/**
+ * SullyOS 对齐：按轮数或手动触发「角色视角阶段消化 + 爱人第一人称挨个关联沉思」。
+ * 不重生成当日日记、不覆盖跨日记录；适合每聊 N 轮（默认 50 轮）或手动点按梳理近期经历与连线。
+ */
+export async function runPalaceStageDigestionAndReflection(
+  characterId: string,
+  characterName: string,
+): Promise<{
+  success: boolean;
+  error?: string;
+  platesUpdated: number;
+  linksAdded: number;
+  communitiesCount: number;
+}> {
+  if (!acquirePalaceLock(characterId, "digestion")) {
+    return { success: false, error: "已有消化或沉思任务进行中", platesUpdated: 0, linksAdded: 0, communitiesCount: 0 };
+  }
+  try {
+    const cfg = loadPalaceConfig();
+    const apiConfig = resolveAuxiliaryApiConfig("complexMemoryApiConfigId");
+    if (!apiConfig) {
+      return { success: false, error: "未配置记忆生成 API", platesUpdated: 0, linksAdded: 0, communitiesCount: 0 };
+    }
+
+    const targetDate = dateString(0);
+    const anchorIso = new Date().toISOString();
+    const expiredStatesCount = await expireOutdatedStates(characterId, anchorIso);
+    const dormantBoxesCount = await markDormantBoxes(characterId, cfg.dormantDays, anchorIso);
+
+    const allNodes = await loadPalaceNodes(characterId);
+    const recentNodes = allNodes.slice(-30).map((n) => `[${n.date}] ${n.content}`);
+    const charCtx = buildPalaceCharacterContext(characterId);
+    const userName = getUserName(characterId);
+
+    const { platesUpdated } = await executeCognitiveDigestionPass({
+      characterId,
+      characterName,
+      targetDate,
+      anchorIso,
+      apiConfig,
+      userName,
+      charCtx,
+      recentNodes,
+      expiredStatesCount,
+      dormantBoxesCount,
+      summaryPrefix: "[阶段反刍与沉思] ",
+    });
+
+    const refRes = await runPalaceDeepReflection(characterId, characterName, { recentLimit: 10 });
+
+    const st = loadPalaceCharacterState(characterId);
+    st.digestRoundCount = 0;
+    savePalaceCharacterState(st);
+
+    return {
+      success: refRes.success,
+      error: refRes.error,
+      platesUpdated,
+      linksAdded: refRes.linksAdded,
+      communitiesCount: refRes.communitiesCount,
+    };
+  } finally {
+    releasePalaceLock(characterId);
   }
 }
 

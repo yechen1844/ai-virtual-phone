@@ -374,7 +374,12 @@ export async function buildPalaceContextBundle(
       const maxEntries = options?.maxRecallEntries ?? 10;
       const expanded: PalaceRecallItem[] = [];
 
-      const pushNodeWithConflict = (n: PalaceNode, score: number, matchedBy: string) => {
+      const pushNodeWithConflict = (
+        n: PalaceNode,
+        score: number,
+        matchedBy: string,
+        linkNote?: string,
+      ) => {
         if (pickedIds.has(n.id) || recentNodeIds.has(n.id)) return;
         pickedIds.add(n.id);
         const hits = findAffectingActiveStates(activeStates, `${n.content} ${n.entities.join(" ")}`);
@@ -387,6 +392,7 @@ export async function buildPalaceContextBundle(
           matchedBy,
           boxId: n.boxId,
           entities: n.entities,
+          linkNote: linkNote?.trim() || undefined,
           suppressedNote: hits.length > 0
             ? `现状已变化：${hits.map((h) => `${h.entity}（${h.state}）`).join("；")}`
             : undefined,
@@ -444,7 +450,14 @@ export async function buildPalaceContextBundle(
             if (expanded.length >= maxEntries) break;
             if (link.strength < 0.5) continue;
             const neighbor = nodeMap.get(link.targetId);
-            if (neighbor) pushNodeWithConflict(neighbor, cand.score * link.strength * 0.8, `关联扩散(${link.type})`);
+            if (neighbor) {
+              pushNodeWithConflict(
+                neighbor,
+                cand.score * link.strength * 0.8,
+                `关联扩散(${link.type})`,
+                link.note,
+              );
+            }
           }
         } else if (cand.kind === "daily") {
           const daily = dailies.find((x) => x.id === cand.id);
@@ -512,8 +525,9 @@ export async function buildPalaceContextBundle(
             : item.kind === "community"
               ? `[生活主题·${item.title || "阶段"}]`
               : `[回忆·${formatLocalDateTime(item.timestamp)}]`;
+      const linkLine = item.linkNote ? `\n  ↳ 内心联想：${item.linkNote}` : "";
       const warn = item.suppressedNote ? `\n  ⚠️ ${item.suppressedNote}` : "";
-      return `${head} ${item.content}${warn}`;
+      return `${head} ${item.content}${linkLine}${warn}`;
     })
     .join("\n\n");
 

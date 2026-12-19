@@ -40,6 +40,8 @@ export const DEFAULT_PALACE_CONFIG: PalaceConfig = {
   autoSummarizeEnabled: true,
   mirrorToFloatEnabled: true,
   vectorRecallEnabled: true,
+  autoRoundDigestEnabled: false,
+  roundDigestInterval: 50,
   retryCount: 2,
   migrationDefaultDays: 0, // 0 = 全量（180+ 天一次跑完）
   customSupplement: "",
@@ -84,6 +86,8 @@ export function loadPalaceConfig(): PalaceConfig {
       autoSummarizeEnabled: bool(p.autoSummarizeEnabled, true),
       mirrorToFloatEnabled: bool(p.mirrorToFloatEnabled, true),
       vectorRecallEnabled: bool(p.vectorRecallEnabled, true),
+      autoRoundDigestEnabled: bool(p.autoRoundDigestEnabled, false),
+      roundDigestInterval: num(p.roundDigestInterval, DEFAULT_PALACE_CONFIG.roundDigestInterval, 5, 500),
       retryCount: num(p.retryCount, 2, 0, 8),
       migrationDefaultDays: num(p.migrationDefaultDays, 0, 0, 3650),
       customSupplement: typeof p.customSupplement === "string" ? p.customSupplement : "",
@@ -196,6 +200,7 @@ export function loadPalaceCharacterState(characterId: string): PalaceCharacterSt
     return {
       characterId,
       ringBuffer: { ...EMPTY_RING, ...(parsed.ringBuffer ?? {}) },
+      digestRoundCount: typeof parsed.digestRoundCount === "number" ? Math.max(0, parsed.digestRoundCount) : 0,
       lastDailyDate: parsed.lastDailyDate ?? null,
       lastDailyCheckDate: parsed.lastDailyCheckDate ?? null,
       failedDailyDates: Array.isArray(parsed.failedDailyDates) ? parsed.failedDailyDates : [],
