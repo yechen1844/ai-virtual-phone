@@ -22,6 +22,7 @@ import {
 } from "./chat-storage";
 import type { ChatMessage, StateValue } from "./chat-storage";
 import type { MemoryContextBundle } from "./complex-memory/types";
+import type { PalaceContextBundle } from "./memory-palace/types";
 import {
     buildChatPromptMessages,
     buildNativeChatTools,
@@ -1108,7 +1109,7 @@ let lastSyncedBgBundleSig = "";
 /** 已被合流吸收、等待新 nativeBgBundle 落盘后再清理的 pendingNativeTurns 时间水位 */
 let pendingNativeTurnsClearCutoff = 0;
 /** 当前这一轮原生包重建内共享的记忆召回缓存（syncTimedWakesToNative 串行执行，用完即弃） */
-let syncRoundRecallMemo: Map<string, MemoryContextBundle> | null = null;
+let syncRoundRecallMemo: Map<string, MemoryContextBundle | PalaceContextBundle> | null = null;
 
 /** 将前端待触发的 TimedWake / FollowUp / IdleReconnect / 日程提醒 / 桌宠主动搭话 / 沉溺提醒模板同步给安卓原生后台（带互斥排队与让帧） */
 export async function syncTimedWakesToNative(options?: { skipReconcile?: boolean }): Promise<void> {

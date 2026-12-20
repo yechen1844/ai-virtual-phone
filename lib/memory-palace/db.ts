@@ -154,11 +154,86 @@ export const savePalaceStates = (items: PalaceStateItem[]) => putMany(STORE_STAT
 export const deletePalaceState = (id: string) => deleteOne(STORE_STATES, id);
 
 // ── Room Plates ──
-export async function loadPalacePlates(characterId: string): Promise<PalacePlate[]> {
-  return getAllByChar<PalacePlate>(STORE_PLATES, characterId);
+export function palacePlateId(characterId: string, room: PalacePlate["room"]): string {
+  return `${characterId}:${room}`;
 }
-export const savePalacePlate = (plate: PalacePlate) => putMany(STORE_PLATES, [plate]);
-export const savePalacePlates = (plates: PalacePlate[]) => putMany(STORE_PLATES, plates);
+
+/** 读取角色门牌并自动自愈合并历史上因 `plate_${char}_${room}` 与 `${char}:${room}` 混用产生的重复房间记录。 */
+export async function loadPalacePlates(characterId: string): Promise<PalacePlate[]> {
+  const raw = await getAllByChar<PalacePlate>(STORE_PLATES, characterId);
+  const byRoom = new Map<PalacePlate["room"], PalacePlate[]>();
+  for (const p of raw) {
+    const arr = byRoom.get(p.room) ?? [];
+    arr.push(p);
+    byRoom.set(p.room, arr);
+  }
+
+  const normalized: PalacePlate[] = [];
+  const legacyIdsToDelete: string[] = [];
+  const toPersist: PalacePlate[] = [];
+
+  for (const [room, list] of byRoom.entries()) {
+    const canonicalId = palacePlateId(characterId, room);
+    if (list.length === 1 && list[0].id === canonicalId) {
+      normalized.push(list[0]);
+      continue;
+    }
+    // 合并同房间多条记录（按 text/id 去重，优先保留 locked / pinned 与更高 sourceCount）
+    const entryMap = new Map<string, PalacePlate["entries"][number]>();
+    let latestUpdatedAt = "";
+    for (const plate of list) {
+      if (plate.id !== canonicalId) legacyIdsToDelete.push(plate.id);
+      if (plate.updatedAt > latestUpdatedAt) latestUpdatedAt = plate.updatedAt;
+      for (const e of plate.entries) {
+        const key = e.text.trim();
+        if (!key) continue;
+        const prev = entryMap.get(key);
+        if (!prev) {
+          entryMap.set(key, { ...e });
+        } else {
+          entryMap.set(key, {
+            ...prev,
+            pinned: Boolean(prev.pinned || e.pinned),
+            locked: Boolean(prev.locked || e.locked),
+            sourceCount: Math.max(prev.sourceCount, e.sourceCount),
+            firstLearnedAt: prev.firstLearnedAt < e.firstLearnedAt ? prev.firstLearnedAt : e.firstLearnedAt,
+            updatedAt: prev.updatedAt > e.updatedAt ? prev.updatedAt : e.updatedAt,
+          });
+        }
+      }
+    }
+    const merged: PalacePlate = {
+      id: canonicalId,
+      characterId,
+      room,
+      entries: [...entryMap.values()],
+      updatedAt: latestUpdatedAt || new Date().toISOString(),
+    };
+    normalized.push(merged);
+    toPersist.push(merged);
+  }
+
+  if (toPersist.length > 0 || legacyIdsToDelete.length > 0) {
+    void (async () => {
+      try {
+        if (toPersist.length > 0) await putMany(STORE_PLATES, toPersist);
+        for (const oldId of legacyIdsToDelete) await deleteOne(STORE_PLATES, oldId);
+      } catch {
+        // 静默自愈不阻断读取
+      }
+    })();
+  }
+
+  return normalized;
+}
+export const savePalacePlate = (plate: PalacePlate) =>
+  putMany(STORE_PLATES, [{ ...plate, id: palacePlateId(plate.characterId, plate.room) }]);
+export const savePalacePlates = (plates: PalacePlate[]) =>
+  putMany(
+    STORE_PLATES,
+    plates.map((plate) => ({ ...plate, id: palacePlateId(plate.characterId, plate.room) })),
+  );
+export const deletePalacePlate = (id: string) => deleteOne(STORE_PLATES, id);
 
 // ── Dailies ──
 export async function loadPalaceDailies(characterId: string): Promise<PalaceDaily[]> {

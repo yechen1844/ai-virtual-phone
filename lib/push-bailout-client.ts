@@ -292,6 +292,7 @@ export async function armFollowUpBailout(
                 followUpCount: count,
                 followUpDelay: delaySec,
                 skipMemoryRerank: true,
+                skipMemoryBoost: true,
                 skipVisionImageResolve: true,
             },
         );
@@ -459,6 +460,7 @@ export async function armIdleReconnectBailout(rule: IdleReconnectRule): Promise<
                 appTags: ["chat", "text", "idle_wake"],
                 timedWakeElapsedMinutes: elapsedMinutes,
                 skipMemoryRerank: true,
+                skipMemoryBoost: true,
                 skipVisionImageResolve: true,
             },
         );
@@ -526,7 +528,7 @@ export async function armTimedWakeBailout(schedule: TimedWakeSchedule): Promise<
         const { llmMessages, character, config, preset, regexes, userIdentity } = await buildChatPromptMessages(
             session,
             history,
-            { appTags: ["chat", "text", wakeTag], timedWakeElapsedMinutes: elapsedMinutes, timedWakeIntent: schedule.intent },
+            { appTags: ["chat", "text", wakeTag], timedWakeElapsedMinutes: elapsedMinutes, timedWakeIntent: schedule.intent, skipMemoryBoost: true },
         );
         maybeAppendCallInvite(llmMessages, schedule.characterId);
         maybeAppendShortcutCapability(llmMessages, { continuationAvailable: true });
@@ -584,6 +586,7 @@ export async function armScheduleReminderBailout(note: ScheduleNote): Promise<Ba
                 appTags: ["chat", "text", "schedule_reminder"],
                 // 语境按预定的到点时刻烤入，服务端真在那一刻发时读起来才对
                 scheduleReminderContext: buildReminderContext(note, new Date(fireMs), ownerName),
+                skipMemoryBoost: true,
             },
         );
         maybeAppendShortcutCapability(llmMessages, { continuationAvailable: true });
@@ -652,7 +655,7 @@ export async function armPeriodCareBailouts(): Promise<void> {
                 const { llmMessages, config: apiConfig, preset, regexes, userIdentity } = await buildChatPromptMessages(
                     session,
                     history,
-                    { appTags: ["chat", "text", "period_care"], periodCareContext: event.context },
+                    { appTags: ["chat", "text", "period_care"], periodCareContext: event.context, skipMemoryBoost: true },
                 );
                 maybeAppendShortcutCapability(llmMessages, { continuationAvailable: true });
                 const request = buildProviderRequest(apiConfig, preset, toLlmRequestMessages(llmMessages));

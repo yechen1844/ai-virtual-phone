@@ -7,10 +7,12 @@ import { resolveAuxiliaryApiConfig } from "@/lib/settings-storage";
 import {
   applyPalaceStateUpdates,
   assignNodeToBoxAndMaybeCompress,
+  createPalaceCoreSnapshot,
   loadPalaceNodes,
   loadPalacePlates,
   mirrorPalaceCoreToFloat,
   mirrorPalaceNodeToFloat,
+  palacePlateId,
   savePalaceNode,
   savePalacePlate,
   savePalaceTension,
@@ -212,8 +214,9 @@ export function AddMemoryModal({
           sourceCount: 1,
           updatedAt: nowIso,
         };
+        await createPalaceCoreSnapshot(characterId, dateString(0), "manual_edit").catch(() => {});
         await savePalacePlate({
-          id: existing?.id ?? `plate_${characterId}_${plateRoom}`,
+          id: palacePlateId(characterId, plateRoom),
           characterId,
           room: plateRoom,
           entries: existing ? [...existing.entries, entry] : [entry],

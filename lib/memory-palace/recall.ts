@@ -24,8 +24,9 @@ import {
   savePalaceNodes,
 } from "./db";
 import { selectActiveImpressionsForCore } from "./impressions";
+import { mirrorPalaceCoreToFloat } from "./mirror";
 import { pushPalaceRecallReceipt } from "./receipts";
-import { findAffectingActiveStates, formatActiveStatesText } from "./state-ledger";
+import { expireOutdatedStates, findAffectingActiveStates, formatActiveStatesText } from "./state-ledger";
 import type {
   PalaceCommunity,
   PalaceContextBundle,
@@ -48,6 +49,37 @@ const PLATE_TITLES: Record<PalacePlateRoom, string> = {
 
 const SPLIT_RE = /[\n\r，。！？、；;!?…]+/u;
 const URL_RE = /https?:\/\/\S+|data:[^\s]+/gi;
+
+// 短句查询 Embedding 轻量内存 LRU 缓存（避免同轮多模板/预览/追问重复请求 Embedding）
+const MAX_EMB_CACHE = 64;
+const queryEmbCache = new Map<string, number[]>();
+
+async function getCachedQueryEmbedding(
+  text: string,
+  embConfig: NonNullable<ReturnType<typeof resolveAuxiliaryApiConfig>>,
+): Promise<number[] | null> {
+  const model = resolveEmbeddingModel(embConfig) || "default";
+  const key = `${model}\u0000${text}`;
+  const hit = queryEmbCache.get(key);
+  if (hit) {
+    // 刷新 LRU 顺序
+    queryEmbCache.delete(key);
+    queryEmbCache.set(key, hit);
+    return hit;
+  }
+  const emb = await generateEmbedding(text, embConfig);
+  if (emb && emb.length > 0) {
+    queryEmbCache.set(key, emb);
+    if (queryEmbCache.size > MAX_EMB_CACHE) {
+      const oldest = queryEmbCache.keys().next().value;
+      if (oldest !== undefined) queryEmbCache.delete(oldest);
+    }
+  }
+  return emb;
+}
+
+// 到期状态自动同步原生镜像节流锁（防止并发重复触发）
+const expiringStatesInFlight = new Set<string>();
 
 /** 把当前对话拆成专注的 Sub-Spike 子弹，避免长句互相稀释。 */
 function buildSubSpikes(
@@ -204,6 +236,7 @@ export async function buildPalaceContextBundle(
   currentContext: string,
   options?: {
     userQuery?: string;
+    userOnlyQuery?: string;
     skipVectorRecall?: boolean;
     skipBoost?: boolean;
     maxRecallEntries?: number;
@@ -224,9 +257,25 @@ export async function buildPalaceContextBundle(
     loadPalaceTensions(characterId),
     loadPalaceEmotion(characterId),
     loadPalaceCommunities(characterId),
-    resolveTriggeredCalendarAnchors(characterId, queryText, nowMs, { skipBoost: options?.skipBoost }),
+    resolveTriggeredCalendarAnchors(characterId, queryText, nowMs, {
+      skipBoost: options?.skipBoost,
+      userOnlyQuery: options?.userOnlyQuery,
+    }),
     selectActiveImpressionsForCore(characterId),
   ]);
+
+  const newlyExpired = states.some(
+    (s) => s.status === "active" && Boolean(s.validUntil && s.validUntil < nowIso),
+  );
+  if (newlyExpired && !expiringStatesInFlight.has(characterId)) {
+    expiringStatesInFlight.add(characterId);
+    void expireOutdatedStates(characterId, nowIso)
+      .then((count) => {
+        if (count > 0) return mirrorPalaceCoreToFloat(characterId);
+      })
+      .catch(() => {})
+      .finally(() => expiringStatesInFlight.delete(characterId));
+  }
 
   const activeStates = states.filter(
     (s) => s.status === "active" && (!s.validUntil || s.validUntil >= nowIso),
@@ -261,11 +310,11 @@ export async function buildPalaceContextBundle(
       const canEmb = Boolean(embConfig && resolveEmbeddingModel(embConfig));
 
       const spikeEmbeddings: Array<number[] | null> = canEmb && embConfig
-        ? await Promise.all(spikes.map((s) => generateEmbedding(s, embConfig)))
+        ? await Promise.all(spikes.map((s) => getCachedQueryEmbedding(s, embConfig)))
         : spikes.map(() => null);
       const contextEmbedding =
         canEmb && embConfig && contextFallback
-          ? await generateEmbedding(contextFallback, embConfig)
+          ? await getCachedQueryEmbedding(contextFallback, embConfig)
           : null;
 
       const nodeMap = new Map(nodes.map((n) => [n.id, n]));

@@ -17,7 +17,7 @@ import { pushPalaceFeedAudit } from "./feed-audit";
 import { mirrorPalaceCoreToFloat } from "./mirror";
 import { DEFAULT_PALACE_PROMPTS, renderPalacePrompt } from "./prompts";
 import type { PalaceLintIssue } from "./types";
-import { getUserName, parseJsonSafe } from "./utils";
+import { dateFromTimestamp, getUserName, parseJsonSafe } from "./utils";
 
 type LintJson = {
   issues?: Array<Omit<PalaceLintIssue, "id">>;
@@ -141,7 +141,7 @@ export async function applyPalaceLintFix(
       (e) => !e.locked && (e.text === issue.targetText || e.text.includes(issue.targetText!)),
     );
     if (removed.length === 0) return false;
-    await createPalaceCoreSnapshot(characterId, nowIso.slice(0, 10), "linter_fix");
+    await createPalaceCoreSnapshot(characterId, dateFromTimestamp(nowIso), "linter_fix");
     const removedIds = new Set(removed.map((r) => r.id));
     const nextEntries = plate.entries.filter((e) => !removedIds.has(e.id));
     await savePalacePlate({ ...plate, entries: nextEntries, updatedAt: nowIso });

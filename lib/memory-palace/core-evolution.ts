@@ -10,6 +10,7 @@ import {
   loadPalaceCalendarAnchors,
   loadPalaceCoreSnapshots,
   loadPalacePlates,
+  palacePlateId,
   savePalaceCalendarAnchor,
   savePalaceCalendarAnchors,
   savePalaceCoreSnapshot,
@@ -26,7 +27,7 @@ import type {
   PalacePlateRoom,
   PalaceRecallItem,
 } from "./types";
-import { normalizeEntityKey } from "./utils";
+import { dateFromTimestamp, dateString, normalizeEntityKey } from "./utils";
 
 export const PLATE_ROOMS: PalacePlateRoom[] = ["user", "self", "bond", "shared_jokes"];
 
@@ -111,14 +112,14 @@ export async function rollbackPalaceCoreSnapshot(
   const target = snapshots.find((s) => s.id === snapshotId);
   if (!target) return false;
 
-  const today = new Date().toISOString().slice(0, 10);
+  const today = dateString(0);
   await createPalaceCoreSnapshot(characterId, today, "rollback");
 
   const nowIso = new Date().toISOString();
   const nextPlates: PalacePlate[] = PLATE_ROOMS.map((room) => {
     const found = target.plates.find((p) => p.room === room);
     return {
-      id: `${characterId}:${room}`,
+      id: palacePlateId(characterId, room),
       characterId,
       room,
       entries: found ? found.entries.map((e) => ({ ...e })) : [],
@@ -169,7 +170,7 @@ export async function archiveDemotedPlateEntry(
     id: `pnode_arch_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     characterId,
     timestamp: nowIso,
-    date: nowIso.slice(0, 10),
+    date: dateFromTimestamp(nowIso),
     boxId: null,
     content,
     indexText,
@@ -337,7 +338,7 @@ export async function applyIncrementalPlateEvolution(params: {
   }
 
   const nextPlates: PalacePlate[] = PLATE_ROOMS.map((room) => ({
-    id: `${characterId}:${room}`,
+    id: palacePlateId(characterId, room),
     characterId,
     room,
     entries: roomMap.get(room) ?? [],
@@ -488,7 +489,7 @@ export async function resolveTriggeredCalendarAnchors(
   characterId: string,
   queryText: string,
   nowMs: number,
-  options?: { skipBoost?: boolean },
+  options?: { skipBoost?: boolean; userOnlyQuery?: string },
 ): Promise<{
   indexLine: string;
   expandedText: string;
@@ -506,7 +507,8 @@ export async function resolveTriggeredCalendarAnchors(
 
   const indexLine = `【重要日历索引】${anchors.map((a) => `${a.monthDay} ${a.title}`).join(" | ")}`;
 
-  const query = queryText || "";
+  // 纪念日提及判定优先仅检测用户本轮发言，避免爱人上一轮自己提过“纪念日”造成无限自续杯循环
+  const query = options?.userOnlyQuery !== undefined ? options.userOnlyQuery : (queryText || "");
   const compactQuery = normalizeEntityKey(query);
   const mentionedDays = extractMentionedMonthDays(query);
   const asksGeneralAnniversary = /纪念日|周年|在一起多久|什么时候认识|表白日|几号认识|生日/.test(query);

@@ -52,7 +52,7 @@ import type {
   PalaceTensionItem,
   PalaceTensionStatus,
 } from "./types";
-import { clampNum, dateFromTimestamp, dateString, getUserName, parseJsonSafe } from "./utils";
+import { clampNum, dateFromTimestamp, dateString, getUserName, localEndOfDayIso, parseJsonSafe } from "./utils";
 
 type DailyJson = {
   content?: string;
@@ -249,7 +249,7 @@ export async function runPalaceDailyAndDigestion(
 
   try {
     const cfg = loadPalaceConfig();
-    const anchorIso = `${targetDate}T23:55:00.000Z`;
+    const anchorIso = localEndOfDayIso(targetDate);
     const apiConfig = resolveAuxiliaryApiConfig("complexMemoryApiConfigId");
     if (!apiConfig) {
       return { success: false, error: "未配置记忆生成 API", platesUpdated: 0 };

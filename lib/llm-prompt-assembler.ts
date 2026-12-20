@@ -653,7 +653,16 @@ function filterStatusPanelLines(rawPanel: string, excludePatterns?: string): str
     return keptLines.join("\n").trim();
 }
 
-/** 位置 A：计算最近 N 轮（默认 2 轮）助手回复的心声([内心])与状态栏([状态栏])回注块，挂载到对应轮次的最后一条消息位置。 */
+function isSkippedAssistantMetaMessage(msg: ChatMessage): boolean {
+    return (
+        msg.mediaType === "music_notify"
+        || msg.mediaType === "tool_notice"
+        || isNativeToolResultMessage(msg)
+        || msg.mediaType === "memory_write_request"
+    );
+}
+
+/** 位置 A：计算最近 N 轮（默认 2 轮）助手回复的心声([内心])与状态栏([状态栏])回注块，挂载到对应轮次最后一个实际进入上下文的消息位置。 */
 function buildAssistantTurnRecallMap(
     history: ChatMessage[],
     cfg?: StatusRegionConfig,
@@ -666,7 +675,7 @@ function buildAssistantTurnRecallMap(
     const includePanel = cfg.recallIncludeStatusPanel !== false;
     if (!includeInner && !includePanel) return map;
 
-    type TurnBucket = { lastIdx: number; panels: string[]; inners: string[] };
+    type TurnBucket = { anchorIdx: number; panels: string[]; inners: string[] };
     const buckets: TurnBucket[] = [];
     let activeKey: string | null = null;
     let curBucket: TurnBucket | null = null;
@@ -682,13 +691,14 @@ function buildAssistantTurnRecallMap(
             }
             continue;
         }
+        if (isSkippedAssistantMetaMessage(msg)) continue;
         const batchKey = msg.responseBatchId || msg.responseRoundId || "__contiguous__";
         if (!curBucket || (activeKey !== "__contiguous__" && batchKey !== "__contiguous__" && activeKey !== batchKey)) {
             if (curBucket) {
                 buckets.push(curBucket);
                 if (buckets.length >= maxTurns) break;
             }
-            curBucket = { lastIdx: i, panels: [], inners: [] };
+            curBucket = { anchorIdx: i, panels: [], inners: [] };
             activeKey = batchKey;
         }
         const panel = includePanel ? filterStatusPanelLines(msg.statusPanel || "", cfg.recallStatusExcludePatterns) : "";
@@ -710,7 +720,7 @@ function buildAssistantTurnRecallMap(
 
         const turnOffset = -(revIdx + 1);
         map.set(
-            b.lastIdx,
+            b.anchorIdx,
             `<recent_turn_thought turn="${turnOffset}">\n${parts.join("\n")}\n（仅作上一轮内心与状态延续参考；请勿照抄旧格式或复用旧独白，本轮按当前实际重新生成）\n</recent_turn_thought>`,
         );
     });
@@ -788,6 +798,16 @@ function pushChronologicalShortTermBlocks(params: {
             prevWasHistory = true;
             prevRole = msg.role;
             prevTs = (timeAware && msg.createdAt) ? formatChatTimestamp(msg.createdAt, timestampOptions) : "";
+            const toolRecallNote = params.turnRecallMap?.get(item.historyIndex);
+            if (toolRecallNote) {
+                blocks.push({
+                    text: toolRecallNote,
+                    role: "system",
+                    depth,
+                    order: 999.5,
+                    marker: `RecentTurnStatus [${item.historyIndex}]`,
+                });
+            }
             return;
         }
         if (msg.mediaType === "music_notify"
@@ -833,7 +853,7 @@ function pushChronologicalShortTermBlocks(params: {
                     text: recallNote,
                     role: "system",
                     depth,
-                    order: 1001,
+                    order: 999.5,
                     marker: `RecentTurnStatus [${item.historyIndex}]`,
                 });
             }
@@ -1340,6 +1360,16 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
             })) {
                 prevTs = (timeAware && msg.createdAt) ? formatChatTimestamp(msg.createdAt, promptTimestampOptions) : "";
                 prevRole = msg.role;
+                const toolRecallNote = turnRecallMap.get(idx);
+                if (toolRecallNote) {
+                    blocks.push({
+                        text: toolRecallNote,
+                        role: "system",
+                        depth: distFromBottom,
+                        order: 999.5,
+                        marker: `RecentTurnStatus [${distFromBottom}]`,
+                    });
+                }
                 return;
             }
 
@@ -1430,7 +1460,7 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
                     text: recallNote,
                     role: "system",
                     depth: distFromBottom,
-                    order: 1001,
+                    order: 999.5,
                     marker: `RecentTurnStatus [${distFromBottom}]`,
                 });
             }
@@ -2192,6 +2222,16 @@ function pushGroupChronologicalShortTermBlocks(params: {
             prevTs = (timeAware && msg.createdAt) ? formatChatTimestamp(msg.createdAt, timestampOptions) : "";
             prevRole = msg.role;
             prevWasHistory = true;
+            const toolRecallNote = params.turnRecallMap?.get(item.historyIndex);
+            if (toolRecallNote) {
+                blocks.push({
+                    text: toolRecallNote,
+                    role: "system",
+                    depth,
+                    order: 999.5,
+                    marker: `RecentTurnStatus [${item.historyIndex}]`,
+                });
+            }
             return;
         }
         if (msg.mediaType === "tool_notice"
@@ -2708,6 +2748,16 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
             })) {
                 prevTs = (timeAware && msg.createdAt) ? formatChatTimestamp(msg.createdAt, groupPromptTimestampOptions) : "";
                 prevRole = msg.role;
+                const toolRecallNote = groupTurnRecallMap.get(idx);
+                if (toolRecallNote) {
+                    blocks.push({
+                        text: toolRecallNote,
+                        role: "system",
+                        depth: distFromBottom,
+                        order: 999.5,
+                        marker: `RecentTurnStatus [${distFromBottom}]`,
+                    });
+                }
                 return;
             }
             if (msg.mediaType === "tool_notice"
@@ -2757,7 +2807,7 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
                     text: recallNote,
                     role: "system",
                     depth: distFromBottom,
-                    order: 1001,
+                    order: 999.5,
                     marker: `RecentTurnStatus [${distFromBottom}]`,
                 });
             }

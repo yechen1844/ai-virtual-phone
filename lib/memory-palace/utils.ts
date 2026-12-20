@@ -27,6 +27,13 @@ export function dateString(offsetDays: number): string {
   return `${y}-${m}-${day}`;
 }
 
+/** 按本地时区构造 YYYY-MM-DD 当日 23:55 的 ISO 字符串，避免 UTC+8 跨天导致 {{weekday}} 错位一天。 */
+export function localEndOfDayIso(ymd: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec((ymd || "").trim());
+  if (!m) return new Date().toISOString();
+  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 23, 55, 0, 0).toISOString();
+}
+
 export function dateFromTimestamp(timestamp: string): string {
   const bare = /^\d{4}-\d{2}-\d{2}$/.exec(timestamp ?? "");
   if (bare) return bare[0];

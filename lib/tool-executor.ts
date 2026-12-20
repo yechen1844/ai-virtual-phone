@@ -3465,7 +3465,8 @@ async function writeToMemoryPalace(
     _options?: { approvedByUser?: boolean },
 ): Promise<ToolResult> {
     const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    const today = now.slice(0, 10);
+    const { dateFromTimestamp } = await import("./memory-palace/utils");
+    const today = dateFromTimestamp(now);
 
     if (request.scope === "core") {
         const { applyIncrementalPlateEvolution, upsertPalaceCalendarAnchor } = await import("./memory-palace/core-evolution");

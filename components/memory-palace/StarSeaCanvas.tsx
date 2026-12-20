@@ -20,9 +20,11 @@ import {
 } from "lucide-react";
 import { findAffectingActiveStates } from "@/lib/memory-palace/state-ledger";
 import type {
+  PalaceCalendarAnchor,
   PalaceCommunity,
   PalaceDaily,
   PalaceEventBox,
+  PalaceImpression,
   PalaceLinkType,
   PalaceNode,
   PalacePlate,
@@ -34,9 +36,18 @@ import type {
 } from "@/lib/memory-palace/types";
 
 export type PalaceTheme = "night" | "day";
-export type StarLayerKey = "plate" | "state" | "box" | "tension" | "daily";
+export type StarLayerKey = "plate" | "impression" | "anchor" | "state" | "box" | "tension" | "daily";
 
-type CanvasStarKind = "plate" | "state" | "box" | "orphan_node" | "worry" | "hope" | "daily";
+type CanvasStarKind =
+  | "plate"
+  | "impression"
+  | "anchor"
+  | "state"
+  | "box"
+  | "orphan_node"
+  | "worry"
+  | "hope"
+  | "daily";
 
 interface CanvasStar {
   id: string;
@@ -47,6 +58,7 @@ interface CanvasStar {
   body: string;
   dateLabel?: string;
   dormant?: boolean;
+  isAnnual?: boolean;
   r: number;
   z: number;
   ox: number;
@@ -58,6 +70,8 @@ interface CanvasStar {
   seed: number;
   entities: string[];
   rawPlate?: PalacePlate;
+  rawImpression?: PalaceImpression;
+  rawAnchor?: PalaceCalendarAnchor;
   rawState?: PalaceStateItem;
   rawBox?: PalaceEventBox;
   rawBoxNodes?: PalaceNode[];
@@ -172,6 +186,23 @@ function computeZoneCoord(
       ox: Math.cos(angle) * 0.32 + jitter * 0.5,
       oy: Math.sin(angle) * 0.24 - 0.04,
       z: 0.92,
+    };
+  }
+  if (kind === "impression") {
+    const spread = (ratio - 0.5) * 0.56;
+    return {
+      ox: spread + jitter * 0.4,
+      oy: -0.35 - Math.cos((ratio - 0.5) * Math.PI) * 0.05,
+      z: 0.96,
+    };
+  }
+  if (kind === "anchor") {
+    const side = index % 2 === 0 ? -1 : 1;
+    const tier = Math.floor(index / 2);
+    return {
+      ox: side * (0.37 + (tier % 2) * 0.05) + jitter * 0.4,
+      oy: -0.2 + tier * 0.11,
+      z: 0.95,
     };
   }
   if (kind === "state") {
@@ -366,6 +397,8 @@ function drawSoftLightBeam(
 export interface StarSeaCanvasProps {
   theme: PalaceTheme;
   plates: PalacePlate[];
+  impressions?: PalaceImpression[];
+  calendarAnchors?: PalaceCalendarAnchor[];
   states: PalaceStateItem[];
   boxes: PalaceEventBox[];
   nodes: PalaceNode[];
@@ -373,6 +406,10 @@ export interface StarSeaCanvasProps {
   dailies: PalaceDaily[];
   communities: PalaceCommunity[];
   onSavePlate: (plate: PalacePlate) => Promise<void>;
+  onSaveImpression?: (item: PalaceImpression) => Promise<void>;
+  onDeleteImpression?: (id: string) => Promise<void>;
+  onSaveAnchor?: (item: PalaceCalendarAnchor) => Promise<void>;
+  onDeleteAnchor?: (id: string) => Promise<void>;
   onSaveState: (item: PalaceStateItem) => Promise<void>;
   onDeleteState: (id: string) => Promise<void>;
   onSaveBox: (box: PalaceEventBox) => Promise<void>;
@@ -388,6 +425,8 @@ export interface StarSeaCanvasProps {
 export function StarSeaCanvas({
   theme,
   plates,
+  impressions = [],
+  calendarAnchors = [],
   states,
   boxes,
   nodes,
@@ -395,6 +434,10 @@ export function StarSeaCanvas({
   dailies,
   communities,
   onSavePlate,
+  onSaveImpression,
+  onDeleteImpression,
+  onSaveAnchor,
+  onDeleteAnchor,
   onSaveState,
   onDeleteState,
   onSaveBox,
@@ -417,6 +460,8 @@ export function StarSeaCanvas({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [activeLayers, setActiveLayers] = useState<Record<StarLayerKey, boolean>>({
     plate: true,
+    impression: true,
+    anchor: true,
     state: true,
     box: true,
     tension: true,
@@ -493,6 +538,17 @@ export function StarSeaCanvas({
     const visiblePlates = activeLayers.plate
       ? plates.filter((p) => p.entries.length > 0)
       : [];
+    const existingImpIds = new Set(impressions.map((i) => i.id));
+    const visibleImpressions = activeLayers.impression
+      ? impressions
+          .filter((i) => {
+            if (!i.summary.trim()) return false;
+            const isFolded = Boolean(i.granularity !== "year" && i.foldedIntoId && existingImpIds.has(i.foldedIntoId));
+            return showArchived || !isFolded;
+          })
+          .slice(0, 20)
+      : [];
+    const visibleAnchors = activeLayers.anchor ? calendarAnchors.slice(0, 16) : [];
     const activeOrRecentStates = activeLayers.state
       ? states.filter((s) => s.status === "active").slice(0, 14)
       : [];
@@ -543,6 +599,73 @@ export function StarSeaCanvas({
         seed: (hashSeed(p.id) % 100) / 10,
         entities: p.entries.map((e) => e.text).slice(0, 5),
         rawPlate: p,
+      });
+    });
+
+    // 1b. Time-Ladder Impressions (年度 / 半年度 / 季度 / 月度温柔印象)
+    const granLabelMap: Record<PalaceImpression["granularity"], string> = {
+      year: "年度印象",
+      half_year: "半年度印象",
+      quarter: "季度印象",
+      month: "月度印象",
+    };
+    visibleImpressions.forEach((imp, idx) => {
+      const zc = computeZoneCoord("impression", idx, visibleImpressions.length, imp.id);
+      const isFolded = Boolean(imp.granularity !== "year" && imp.foldedIntoId && existingImpIds.has(imp.foldedIntoId));
+      const isAnnual = imp.granularity === "year";
+      const periodShort = `${imp.periodStart.slice(0, 7)}~${imp.periodEnd.slice(0, 7)}`;
+      stars.push({
+        id: `impression:${imp.id}`,
+        layer: "impression",
+        kind: "impression",
+        title: `${granLabelMap[imp.granularity]} · ${imp.emotionalTone || periodShort}`,
+        subtitle: `${imp.periodStart} ~ ${imp.periodEnd}（${isAnnual ? "常驻核心 · 预算豁免" : isFolded ? "已折叠底稿 · 点击点亮" : "当前直注核心"}）`,
+        body:
+          imp.majorSwings.length > 0
+            ? `${imp.summary}\n\n情绪起伏：${imp.majorSwings.join(" · ")}`
+            : imp.summary,
+        dateLabel: imp.periodEnd,
+        dormant: isFolded,
+        isAnnual,
+        r: isFolded ? 4.3 : isAnnual ? 9.2 : imp.granularity === "half_year" ? 8.0 : 7.0,
+        z: zc.z,
+        ox: zc.ox,
+        oy: zc.oy,
+        x: 0,
+        y: 0,
+        vx: 0,
+        vy: 0,
+        seed: (hashSeed(imp.id) % 100) / 10,
+        entities: imp.majorSwings,
+        rawImpression: imp,
+      });
+    });
+
+    // 1c. Calendar Anchors (06-15, 07-15, 生日等纪念日双星锚点)
+    visibleAnchors.forEach((anch, idx) => {
+      const zc = computeZoneCoord("anchor", idx, visibleAnchors.length, anch.id);
+      stars.push({
+        id: `anchor:${anch.id}`,
+        layer: "anchor",
+        kind: "anchor",
+        title: `纪念 · ${anch.monthDay} ${anch.title}`,
+        subtitle:
+          anch.stickyTurnsLeft > 0
+            ? `日历锚点（对话展开保持中 · 余 ${anch.stickyTurnsLeft} 轮）`
+            : "日历循环锚点（平时紧凑索引 · 临近或提及展开）",
+        body: anch.summary,
+        dateLabel: anch.monthDay,
+        r: 7.4,
+        z: zc.z,
+        ox: zc.ox,
+        oy: zc.oy,
+        x: 0,
+        y: 0,
+        vx: 0,
+        vy: 0,
+        seed: (hashSeed(anch.id) % 100) / 10,
+        entities: [anch.monthDay, anch.title],
+        rawAnchor: anch,
       });
     });
 
@@ -808,8 +931,20 @@ export function StarSeaCanvas({
       }
     }
 
+    // F. Connect impressions sequentially & link calendar anchors to core bond plate
+    const activeImpStars = stars.filter((s) => s.kind === "impression" && !s.dormant);
+    for (let i = 0; i < activeImpStars.length - 1; i += 1) {
+      addEdge(activeImpStars[i].id, activeImpStars[i + 1].id, "temporal", "岁月脉络");
+    }
+    const bondPlateStar = stars.find((s) => s.rawPlate?.room === "bond") ?? stars.find((s) => s.kind === "plate");
+    if (bondPlateStar) {
+      for (const aStar of stars.filter((s) => s.kind === "anchor")) {
+        addEdge(aStar.id, bondPlateStar.id, "emotional", `纪念锚点 · ${aStar.dateLabel || ""}`);
+      }
+    }
+
     return { builtStars: stars, builtEdges: edges };
-  }, [activeLayers, boxes, communities, dailies, nodes, plates, showArchived, states, tensions]);
+  }, [activeLayers, boxes, calendarAnchors, communities, dailies, impressions, nodes, plates, showArchived, states, tensions]);
 
   // Keep live star positions across updates where id matches
   useEffect(() => {
@@ -1352,6 +1487,16 @@ export function StarSeaCanvas({
               fillHighlight = "#FFF4DC";
               rimCol = "#9C6E27";
               glowCol = "rgba(214,137,36,0.45)";
+            } else if (m.kind === "impression") {
+              fillMain = "#B85A6B";
+              fillHighlight = "#E89AA7";
+              rimCol = "#B68A42";
+              glowCol = "rgba(184,90,107,0.26)";
+            } else if (m.kind === "anchor") {
+              fillMain = "#C9525E";
+              fillHighlight = "#F6A2AA";
+              rimCol = "#B68A42";
+              glowCol = "rgba(201,82,94,0.28)";
             } else if (m.kind === "plate" || m.kind === "worry") {
               fillMain = "#1D4E89";
               fillHighlight = "#4B86C9";
@@ -1379,6 +1524,16 @@ export function StarSeaCanvas({
               fillHighlight = "#FFFDF2";
               rimCol = "#F6D488";
               glowCol = "rgba(246,212,136,0.68)";
+            } else if (m.kind === "impression") {
+              fillMain = "#FDE8EC";
+              fillHighlight = "#F2B5C1";
+              rimCol = "#F2B5C1";
+              glowCol = "rgba(242,181,193,0.62)";
+            } else if (m.kind === "anchor") {
+              fillMain = "#FFF3E8";
+              fillHighlight = "#F7AF99";
+              rimCol = "#F7AF99";
+              glowCol = "rgba(247,175,153,0.64)";
             } else if (m.kind === "worry" || m.kind === "daily" || m.kind === "plate") {
               fillMain = "#F4FAFF";
               fillHighlight = "#90BFE3";
@@ -1412,6 +1567,37 @@ export function StarSeaCanvas({
             ctx.lineTo(pos.x - d, pos.y);
             ctx.closePath();
             ctx.stroke();
+          } else if (m.kind === "impression") {
+            ctx.save();
+            ctx.strokeStyle = dayNow ? "rgba(184,90,107,0.55)" : "rgba(242,181,193,0.62)";
+            ctx.lineWidth = m.isAnnual ? 1.25 : 0.95;
+            ctx.beginPath();
+            ctx.arc(pos.x, pos.y, visualR * 1.45, 0, Math.PI * 2);
+            ctx.stroke();
+            if (m.isAnnual) {
+              ctx.strokeStyle = dayNow ? "rgba(182,138,66,0.5)" : "rgba(230,197,132,0.55)";
+              ctx.lineWidth = 0.85;
+              ctx.beginPath();
+              ctx.arc(pos.x, pos.y, visualR * 2.05, 0, Math.PI * 2);
+              ctx.stroke();
+            }
+            ctx.restore();
+          } else if (m.kind === "anchor") {
+            const orbitAng = t * 0.7 + m.seed;
+            const orbitR = visualR * 1.55;
+            const ox = pos.x + Math.cos(orbitAng) * orbitR;
+            const oy = pos.y + Math.sin(orbitAng) * orbitR;
+            ctx.save();
+            ctx.strokeStyle = dayNow ? "rgba(201,82,94,0.4)" : "rgba(247,175,153,0.45)";
+            ctx.lineWidth = 0.8;
+            ctx.beginPath();
+            ctx.arc(pos.x, pos.y, orbitR, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.fillStyle = fillHighlight;
+            ctx.beginPath();
+            ctx.arc(ox, oy, Math.max(2.1, visualR * 0.34), 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
           } else if (m.kind === "box") {
             const satCount = Math.min(4, Math.max(1, m.rawBoxNodes?.length || 2));
             for (let k = 0; k < satCount; k += 1) {
@@ -1684,6 +1870,14 @@ export function StarSeaCanvas({
       setEditBody(tn.content);
       setEditEntities(tn.relatedEntities.join("、"));
       setEditStatus(tn.status);
+    } else if (selectedStar.rawImpression) {
+      const imp = selectedStar.rawImpression;
+      setEditTitle(imp.emotionalTone);
+      setEditBody(imp.summary);
+    } else if (selectedStar.rawAnchor) {
+      const anc = selectedStar.rawAnchor;
+      setEditTitle(anc.title);
+      setEditBody(anc.summary);
     }
   };
 
@@ -1704,16 +1898,27 @@ export function StarSeaCanvas({
           .filter(Boolean);
         const nowIso = new Date().toISOString();
         const prev = selectedStar.rawPlate;
+        const usedIds = new Set<string>();
         await onSavePlate({
           ...prev,
           entries: lines.map((text, idx) => {
-            const matched = prev.entries[idx];
+            const exact = prev.entries.find(
+              (en) => !usedIds.has(en.id) && en.text.trim() === text,
+            );
+            const fallback =
+              !exact && prev.entries[idx] && !usedIds.has(prev.entries[idx].id)
+                ? prev.entries[idx]
+                : undefined;
+            const matched = exact ?? fallback;
+            if (matched) usedIds.add(matched.id);
             return {
               id: matched?.id ?? `pplate_${prev.room}_${Date.now()}_${idx}`,
               text,
               firstLearnedAt: matched?.firstLearnedAt ?? nowIso,
               sourceCount: matched?.sourceCount ?? 1,
               updatedAt: nowIso,
+              pinned: matched?.pinned,
+              locked: matched?.locked,
             };
           }),
           updatedAt: nowIso,
@@ -1756,6 +1961,22 @@ export function StarSeaCanvas({
           status: (editStatus as PalaceTensionStatus) || tn.status,
           updatedAt: new Date().toISOString(),
         });
+      } else if (selectedStar.rawImpression && onSaveImpression) {
+        const imp = selectedStar.rawImpression;
+        await onSaveImpression({
+          ...imp,
+          emotionalTone: editTitle.trim() || imp.emotionalTone,
+          summary: editBody.trim() || imp.summary,
+          updatedAt: new Date().toISOString(),
+        });
+      } else if (selectedStar.rawAnchor && onSaveAnchor) {
+        const anc = selectedStar.rawAnchor;
+        await onSaveAnchor({
+          ...anc,
+          title: editTitle.trim() || anc.title,
+          summary: editBody.trim() || anc.summary,
+          updatedAt: new Date().toISOString(),
+        });
       }
       setIsEditing(false);
     } finally {
@@ -1772,6 +1993,10 @@ export function StarSeaCanvas({
       else if (selectedStar.rawNode) await onDeleteNode(selectedStar.rawNode.id);
       else if (selectedStar.rawTension) await onDeleteTension(selectedStar.rawTension.id);
       else if (selectedStar.rawDaily) await onDeleteDaily(selectedStar.rawDaily.id);
+      else if (selectedStar.rawImpression && onDeleteImpression)
+        await onDeleteImpression(selectedStar.rawImpression.id);
+      else if (selectedStar.rawAnchor && onDeleteAnchor)
+        await onDeleteAnchor(selectedStar.rawAnchor.id);
       clearFocus();
     } finally {
       setSaving(false);
@@ -1790,6 +2015,8 @@ export function StarSeaCanvas({
           {(
             [
               ["plate", "铭牌"],
+              ["impression", "岁月印象"],
+              ["anchor", "纪念日"],
               ["state", "时效状态"],
               ["box", "事件盒网"],
               ["tension", "牵挂期盼"],
@@ -2015,7 +2242,10 @@ export function StarSeaCanvas({
                 </div>
               </div>
               <div className="flex items-center gap-1 shrink-0">
-                {selectedStar.kind !== "daily" && !isEditing && (
+                {selectedStar.kind !== "daily" &&
+                  (selectedStar.kind !== "impression" || Boolean(onSaveImpression)) &&
+                  (selectedStar.kind !== "anchor" || Boolean(onSaveAnchor)) &&
+                  !isEditing && (
                   <button
                     type="button"
                     onClick={startInlineEdit}
@@ -2025,7 +2255,11 @@ export function StarSeaCanvas({
                     <span>修订</span>
                   </button>
                 )}
-                {selectedStar.kind !== "plate" && !isEditing && !confirmDelete && (
+                {selectedStar.kind !== "plate" &&
+                  (selectedStar.kind !== "impression" || Boolean(onDeleteImpression)) &&
+                  (selectedStar.kind !== "anchor" || Boolean(onDeleteAnchor)) &&
+                  !isEditing &&
+                  !confirmDelete && (
                   <button
                     type="button"
                     onClick={() => setConfirmDelete(true)}
@@ -2190,6 +2424,24 @@ export function StarSeaCanvas({
                         <option value="faded">已淡去</option>
                       </select>
                     )}
+                  </>
+                )}
+
+                {(selectedStar.rawImpression || selectedStar.rawAnchor) && (
+                  <>
+                    <input
+                      className="mp-input"
+                      value={editTitle}
+                      onChange={(e) => setEditTitle(e.target.value)}
+                      placeholder={selectedStar.rawImpression ? "情绪滤镜底色" : "纪念日名称"}
+                    />
+                    <textarea
+                      rows={4}
+                      className="mp-textarea"
+                      value={editBody}
+                      onChange={(e) => setEditBody(e.target.value)}
+                      placeholder={selectedStar.rawImpression ? "这段时期的温柔回忆印象" : "纪念日回忆经过"}
+                    />
                   </>
                 )}
 

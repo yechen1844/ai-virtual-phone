@@ -8,6 +8,7 @@ import { resolveAuxiliaryApiConfig } from "../settings-storage";
 import { loadPalaceConfig } from "./config";
 import { buildPalaceCharacterContext } from "./context-builder";
 import {
+  deletePalaceImpression,
   loadPalaceCalendarAnchors,
   loadPalaceDailies,
   loadPalaceImpressions,
@@ -23,7 +24,7 @@ import type {
   PalaceImpressionGranularity,
   PalaceNode,
 } from "./types";
-import { dateString, getUserName, parseJsonSafe } from "./utils";
+import { dateFromTimestamp, dateString, getUserName, localEndOfDayIso, parseJsonSafe } from "./utils";
 
 type ImpressionJson = {
   summary?: string;
@@ -81,7 +82,7 @@ export async function resolveImpressionAnchorStart(
   if (nList.length > 0) candidates.push(nList[0].date);
   if (candidates.length === 0) {
     const timeline = loadSourceTimeline(characterId, { full: true });
-    if (timeline.length > 0) candidates.push(timeline[0].timestamp.slice(0, 10));
+    if (timeline.length > 0) candidates.push(dateFromTimestamp(timeline[0].timestamp));
   }
   void anchors;
 
@@ -117,7 +118,7 @@ async function generateImpressionText(params: {
         : "",
       materials: params.materials,
     },
-    `${params.periodEnd}T23:55:00.000Z`,
+    localEndOfDayIso(params.periodEnd),
   );
 
   const res = await simpleLLMCall(
@@ -225,6 +226,11 @@ export async function ensurePalaceImpressionsUpToDate(
     }
 
     const nowIso = new Date().toISOString();
+    const makeImpId = (granularity: PalaceImpressionGranularity, periodStart: string) => {
+      const code =
+        granularity === "month" ? "m" : granularity === "quarter" ? "q" : granularity === "half_year" ? "h" : "y";
+      return `pimp_${characterId}_${code}_${periodStart.replace(/-/g, "")}`;
+    };
 
     // 1) 生成所有已走完的月度周期 [mStart, mEnd)
     for (let monthIdx = 0; monthIdx < 240; monthIdx++) {
@@ -241,7 +247,7 @@ export async function ensurePalaceImpressionsUpToDate(
 
       if (!text.trim()) {
         const emptyRecord: PalaceImpression = {
-          id: `pimp_m_${periodStart.replace(/-/g, "")}`,
+          id: makeImpId("month", periodStart),
           characterId,
           granularity: "month",
           periodStart,
@@ -272,7 +278,7 @@ export async function ensurePalaceImpressionsUpToDate(
       if (!parsed?.summary?.trim()) continue;
 
       const rec: PalaceImpression = {
-        id: `pimp_m_${periodStart.replace(/-/g, "")}`,
+        id: makeImpId("month", periodStart),
         characterId,
         granularity: "month",
         periodStart,
@@ -340,7 +346,7 @@ export async function ensurePalaceImpressionsUpToDate(
       }
 
       const parent: PalaceImpression = {
-        id: `pimp_${granularity === "quarter" ? "q" : granularity === "half_year" ? "h" : "y"}_${periodStart.replace(/-/g, "")}`,
+        id: makeImpId(granularity, periodStart),
         characterId,
         granularity,
         periodStart,
@@ -405,7 +411,47 @@ export async function ensurePalaceImpressionsUpToDate(
   }
 }
 
-/** 零大模型确定性筛选当前应直接拼入核心记忆的岁月印象（全部年度 + 当年最小未折叠覆盖）。 */
+/**
+ * 安全级联删除一条岁月印象（防止出现“子印象仍挂 foldedIntoId 导致空窗”或“父级陈旧导致父子重复注入”）：
+ *  1) 若被删印象是父印象（季/半年/年），自动解开其直属子印象的 foldedIntoId，让子印象立即顶上不留空窗；
+ *  2) 若被删印象曾被折叠进某上级印象，同时级联移除失效的上级链并解开同级兄弟印象，重跑补全即可干净重折。
+ */
+export async function deletePalaceImpressionSmart(
+  characterId: string,
+  impressionId: string,
+): Promise<void> {
+  const all = await loadPalaceImpressions(characterId);
+  const byId = new Map(all.map((i) => [i.id, i]));
+  const target = byId.get(impressionId);
+  if (!target) {
+    await deletePalaceImpression(impressionId);
+    return;
+  }
+
+  const toDeleteIds = new Set<string>([impressionId]);
+  // 向上收集所有依赖它的失效父印象链
+  let curParentId = target.foldedIntoId;
+  while (curParentId && byId.has(curParentId) && !toDeleteIds.has(curParentId)) {
+    toDeleteIds.add(curParentId);
+    curParentId = byId.get(curParentId)?.foldedIntoId;
+  }
+
+  const nowIso = new Date().toISOString();
+  const toUnfold: PalaceImpression[] = [];
+  for (const item of all) {
+    if (toDeleteIds.has(item.id)) continue;
+    if (item.foldedIntoId && toDeleteIds.has(item.foldedIntoId)) {
+      toUnfold.push({ ...item, foldedIntoId: null, updatedAt: nowIso });
+    }
+  }
+
+  if (toUnfold.length > 0) {
+    await savePalaceImpressions(toUnfold);
+  }
+  await Promise.all([...toDeleteIds].map((id) => deletePalaceImpression(id)));
+}
+
+/** 零大模型确定性筛选当前应直接拼入核心记忆的岁月印象（全部年度 + 当年最小未折叠覆盖，防断链与重叠）。 */
 export async function selectActiveImpressionsForCore(characterId: string): Promise<{
   annual: PalaceImpression[];
   recent: PalaceImpression[];
@@ -413,12 +459,40 @@ export async function selectActiveImpressionsForCore(characterId: string): Promi
   recentText: string;
 }> {
   const all = await loadPalaceImpressions(characterId);
+  const existingIds = new Set(all.map((i) => i.id));
   const annual = all
     .filter((i) => i.granularity === "year" && i.summary.trim().length > 0)
     .sort((a, b) => a.periodStart.localeCompare(b.periodStart));
 
-  const recent = all
-    .filter((i) => i.granularity !== "year" && !i.foldedIntoId && i.summary.trim().length > 0)
+  // 仅当 foldedIntoId 指向的父记录真实存在时才视为已折叠；同时剔除已被某份年度/更粗周期完整覆盖的重叠项
+  const isCoveredBy = (inner: PalaceImpression, outer: PalaceImpression) =>
+    outer.id !== inner.id &&
+    outer.summary.trim().length > 0 &&
+    outer.periodStart <= inner.periodStart &&
+    outer.periodEnd >= inner.periodEnd;
+
+  const unfoldedCandidates = all
+    .filter(
+      (i) =>
+        i.granularity !== "year" &&
+        (!i.foldedIntoId || !existingIds.has(i.foldedIntoId)) &&
+        i.summary.trim().length > 0,
+    )
+    .filter((i) => !annual.some((y) => isCoveredBy(i, y)));
+
+  const granOrder: Record<PalaceImpressionGranularity, number> = {
+    year: 4,
+    half_year: 3,
+    quarter: 2,
+    month: 1,
+  };
+  const recent = unfoldedCandidates
+    .filter(
+      (i) =>
+        !unfoldedCandidates.some(
+          (other) => granOrder[other.granularity] > granOrder[i.granularity] && isCoveredBy(i, other),
+        ),
+    )
     .sort((a, b) => a.periodStart.localeCompare(b.periodStart));
 
   const formatLine = (item: PalaceImpression) => {

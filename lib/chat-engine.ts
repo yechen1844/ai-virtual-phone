@@ -69,6 +69,7 @@ import {
     updatePalaceRingBuffer,
 } from "./memory-palace/config";
 import { buildPalaceContextBundle } from "./memory-palace/recall";
+import type { PalaceContextBundle } from "./memory-palace/types";
 import { prepareShortTermContext, applyTranslationFeedMode } from "./short-term-assembler";
 import { parseActionTags, dispatchActions } from "./action-parser";
 import { findEnabledToolForSchema, getEnabledTools, type EnabledTool } from "./tool-storage";
@@ -458,7 +459,7 @@ export type ChatPromptBuildOptions = {
     /** 后台预构建原生请求包时置 true：跳过 embedding 向量召回，只保留核心/近期固定记忆 */
     skipMemoryVectorRecall?: boolean;
     /** 同一轮多处构建提示词时共享记忆召回结果（key → bundle），复用已算好的向量召回、避免重复请求 embedding */
-    recallMemo?: Map<string, MemoryContextBundle>;
+    recallMemo?: Map<string, MemoryContextBundle | PalaceContextBundle>;
     /** 预览场景置 true：跳过图片拉网下载/GIF 拼图编码，避免打开提示词查看器被外链或解码卡死 */
     skipVisionImageResolve?: boolean;
     /** 仅解析本地 media-store:// 与已缓存 GIF 拼图，不发网络请求 */
@@ -2209,13 +2210,19 @@ export async function buildChatPromptMessages(
             ? `${character.name}: ${precedingAssistantMsg.slice(-250)}\n${userIdentity?.name?.trim() || "对方"}: ${userTurnContent}`
             : userTurnContent;
 
-        const pBundle = await buildPalaceContextBundle(character.id, wbActivationContext, {
-            userQuery: turnQuery,
-            skipVectorRecall: options?.skipMemoryVectorRecall === true,
-            skipBoost: options?.skipMemoryBoost === true,
-            maxRecallEntries: isChatSession ? undefined : 6,
-            shortTermCount: promptHistory.length + recentBlocks.length,
-        }).catch(() => null);
+        const palaceRecallKey = `palace\u0000${character.id}\u0000${wbActivationContext}\u0000${turnQuery}\u0000${options?.skipMemoryVectorRecall === true ? "nv" : "v"}`;
+        let pBundle = (options?.recallMemo?.get(palaceRecallKey) as PalaceContextBundle | undefined) ?? null;
+        if (!pBundle) {
+            pBundle = await buildPalaceContextBundle(character.id, wbActivationContext, {
+                userQuery: turnQuery,
+                userOnlyQuery: userTurnContent,
+                skipVectorRecall: options?.skipMemoryVectorRecall === true,
+                skipBoost: options?.skipMemoryBoost === true,
+                maxRecallEntries: isChatSession ? undefined : 6,
+                shortTermCount: promptHistory.length + recentBlocks.length,
+            }).catch(() => null);
+            if (pBundle && options?.recallMemo) options.recallMemo.set(palaceRecallKey, pBundle);
+        }
 
         if (pBundle) {
             coreMemories = pBundle.coreMemory;
@@ -2259,7 +2266,7 @@ export async function buildChatPromptMessages(
         // 后台一轮 bundle 重建会对同一会话连续构建多次（直聊/主动/沉溺等模板），
         // 输入完全一致时直接复用召回结果，避免重复请求 embedding
         const recallKey = `${character.id}\u0000${wbActivationContext}\u0000${shortTermText}\u0000${turnQuery}`;
-        let bundle = options?.recallMemo?.get(recallKey) ?? null;
+        let bundle = (options?.recallMemo?.get(recallKey) as MemoryContextBundle | undefined) ?? null;
         if (!bundle) {
             bundle = await buildMemoryContextBundle(character.id, character.name, wbActivationContext, {
                 shortTermText,
@@ -3196,8 +3203,8 @@ export async function previewPromptPayload(
         effectiveHistory = annotated;
     }
 
-    // Use the SAME shared builder as generateChatCompletion
-    const { llmMessages, character, config, preset } = await buildChatPromptMessages(session, effectiveHistory, { ...options, skipMemoryRerank: true });
+    // Use the SAME shared builder as generateChatCompletion（预览跳过 boost，不扣减纪念日保持轮数也不刷回执）
+    const { llmMessages, character, config, preset } = await buildChatPromptMessages(session, effectiveHistory, { ...options, skipMemoryRerank: true, skipMemoryBoost: true });
 
     const apiMessages = previewMessagesForApi(config, preset, llmMessages);
 
@@ -3258,7 +3265,7 @@ export async function previewPromptRequestSnapshot(
         effectiveHistory = annotated;
     }
 
-    const { llmMessages, character, config, preset, userIdentity, toolsEnabled } = await buildChatPromptMessages(session, effectiveHistory, { ...options, skipMemoryRerank: true, skipVisionImageResolve: true });
+    const { llmMessages, character, config, preset, userIdentity, toolsEnabled } = await buildChatPromptMessages(session, effectiveHistory, { ...options, skipMemoryRerank: true, skipMemoryBoost: true, skipVisionImageResolve: true });
     const requestMessages = toLlmRequestMessages(llmMessages);
     const enabledTools = toolsEnabled ? getEnabledTools(options?.appId ?? "chat") : [];
     const meta = { characterName: character.name, userName: userIdentity?.name };

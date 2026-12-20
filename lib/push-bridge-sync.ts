@@ -130,7 +130,7 @@ async function buildRuleSnapshot(rule: BridgeRule): Promise<Record<string, unkno
         const { llmMessages, character, config, preset, regexes, userIdentity } = await buildChatPromptMessages(
             session,
             [...history, synthetic],
-            { appTags: ["chat", "text"] },
+            { appTags: ["chat", "text"], skipMemoryBoost: true },
         );
         maybeAppendShortcutCapability(llmMessages, { continuationAvailable: true });
         const weixinBotId = maybeAppendWeixinChannel(llmMessages, chat.characterId);
@@ -313,7 +313,7 @@ async function buildScreenChatSnapshot(): Promise<Record<string, unknown> | null
         const { llmMessages, character, config, preset, regexes, userIdentity } = await buildChatPromptMessages(
             session,
             [...history, synthetic],
-            { appTags: ["chat", "text"] },
+            { appTags: ["chat", "text"], skipMemoryBoost: true },
         );
         const request = buildProviderRequest(config, preset, toLlmRequestMessages(llmMessages));
         return {
