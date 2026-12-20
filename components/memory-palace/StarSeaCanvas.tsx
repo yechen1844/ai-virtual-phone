@@ -12,7 +12,7 @@ import {
   Maximize2,
   Minimize2,
   Minus,
-  Navigation,
+  Orbit,
   Plus,
   RotateCcw,
   Trash2,
@@ -60,14 +60,11 @@ interface CanvasStar {
   dormant?: boolean;
   isAnnual?: boolean;
   r: number;
-  z: number;
-  ox: number;
-  oy: number;
-  x: number;
-  y: number;
-  vx: number;
-  vy: number;
+  wx: number;
+  wy: number;
+  wz: number;
   seed: number;
+  rotDrift: number;
   entities: string[];
   rawPlate?: PalacePlate;
   rawImpression?: PalaceImpression;
@@ -87,22 +84,51 @@ interface CanvasEdge {
   note?: string;
 }
 
-interface FieldStar {
+interface DustStar3D {
   x: number;
   y: number;
   z: number;
-  size: number;
-  alpha: number;
+  r: number;
+  a: number;
+  col: string;
   phase: number;
-  color: string;
 }
 
-interface Meteor {
+interface NebulaPuff3D {
   x: number;
   y: number;
-  vx: number;
-  vy: number;
-  life: number;
+  z: number;
+  r: number;
+  tone: number;
+}
+
+interface Projected3D {
+  sx: number;
+  sy: number;
+  z2: number;
+  scale: number;
+  depthNorm: number;
+}
+
+interface OpticalPalette {
+  core: string;
+  mid: string;
+  outer: string;
+  hex: string;
+}
+
+interface GlowingRingSpec {
+  rad: number;
+  companionGap: number;
+  profile: "smooth" | "gear" | "sawtooth" | "segmented";
+  teeth: number;
+  toothH: number;
+  tiltX: number;
+  tiltZ: number;
+  speed: number;
+  steps: number;
+  tone: "champagne" | "silver";
+  ticks: number;
 }
 
 const ROOM_TITLES: Record<PalacePlateRoom, string> = {
@@ -127,35 +153,98 @@ const TENSION_STATUS_LABEL: Record<PalaceTensionStatus, string> = {
   faded: "已淡去",
 };
 
-const SPECTRAL_COLORS = ["#CFE4FF", "#F5F8FF", "#FFF6E3", "#FFE0B0", "#FFC994"];
+const ROMANS = ["XII", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI"];
+const DUST_COLORS = ["#FFFFFF", "#DAE6F8", "#EFE5D4", "#E6DDF2"];
 
-function createFieldStars(): FieldStar[] {
-  // 520-star diagonal Milky Way with spectral tints & central dust lane
-  const arr: FieldStar[] = [];
-  for (let i = 0; i < 520; i += 1) {
-    const inBand = i < 360;
-    let u = ((i * 73 + 19) % 521) / 521;
-    let v = ((i * 137 + 43) % 523) / 523;
-    // Slight deterministic jitter mixed with Math.random on mount
-    u = (u + Math.random()) * 0.5;
-    v = (v + Math.random()) * 0.5;
-    if (inBand) {
-      const along = Math.random();
-      let spread = (Math.random() + Math.random() + Math.random() - 1.5) * 0.24;
-      if (Math.abs(spread) < 0.025 && Math.random() < 0.6) {
-        spread += spread >= 0 ? 0.04 : -0.04;
-      }
-      u = along;
-      v = 0.88 - along * 0.72 + spread;
-    }
+const GLOWING_RINGS: GlowingRingSpec[] = [
+  // 1. Horizontal Equatorial Double-Rail Minute Ring (横着一道)
+  {
+    rad: 1.28,
+    companionGap: 0.052,
+    profile: "smooth",
+    teeth: 0,
+    toothH: 0,
+    tiltX: 1.34,
+    tiltZ: 0.0,
+    speed: 0.055,
+    steps: 90,
+    tone: "champagne",
+    ticks: 45,
+  },
+  // 2. Tilted Double-Lined Square-Tooth Gear Clock Ring (双线方形齿轮环)
+  {
+    rad: 1.12,
+    companionGap: 0.048,
+    profile: "gear",
+    teeth: 36,
+    toothH: 0.036,
+    tiltX: 0.88,
+    tiltZ: -0.44,
+    speed: -0.075,
+    steps: 216,
+    tone: "silver",
+    ticks: 12,
+  },
+  // 3. Opposite-Tilted Double-Lined Sawtooth Ratchet Ring (双线棘轮锯齿环)
+  {
+    rad: 1.0,
+    companionGap: 0.045,
+    profile: "sawtooth",
+    teeth: 30,
+    toothH: 0.044,
+    tiltX: 0.72,
+    tiltZ: 0.54,
+    speed: 0.095,
+    steps: 180,
+    tone: "champagne",
+    ticks: 0,
+  },
+  // 4. Steep Meridian Segmented Astrolabe Ring (子午游标细光环)
+  {
+    rad: 0.88,
+    companionGap: 0,
+    profile: "segmented",
+    teeth: 0,
+    toothH: 0,
+    tiltX: 0.25,
+    tiltZ: 1.18,
+    speed: -0.11,
+    steps: 84,
+    tone: "silver",
+    ticks: 0,
+  },
+];
+
+function createDust3D(): DustStar3D[] {
+  const arr: DustStar3D[] = [];
+  for (let i = 0; i < 220; i += 1) {
+    const arm = i % 2;
+    const rad = 0.28 + Math.pow(Math.random(), 0.8) * 1.25;
+    const theta = arm * Math.PI + rad * 2.2 + (Math.random() - 0.5) * 0.85;
     arr.push({
-      x: u,
-      y: v,
-      z: Math.random() * 0.9 + 0.25,
-      size: inBand ? Math.random() * 1.2 + 0.2 : Math.random() * 1.6 + 0.35,
-      alpha: inBand ? Math.random() * 0.72 + 0.18 : Math.random() * 0.6 + 0.15,
+      x: Math.cos(theta) * rad,
+      y: (Math.random() - 0.5) * 0.44,
+      z: Math.sin(theta) * rad,
+      r: 0.38 + Math.pow(Math.random(), 2.3) * 0.95,
+      a: 0.18 + Math.random() * 0.52,
+      col: DUST_COLORS[i % DUST_COLORS.length],
       phase: Math.random() * Math.PI * 2,
-      color: SPECTRAL_COLORS[Math.floor(Math.random() * SPECTRAL_COLORS.length)],
+    });
+  }
+  return arr;
+}
+
+function createNebula3D(): NebulaPuff3D[] {
+  const arr: NebulaPuff3D[] = [];
+  for (let i = 0; i < 10; i += 1) {
+    const a = (i / 10) * Math.PI * 2;
+    const rad = 0.34 + (i % 3) * 0.22;
+    arr.push({
+      x: Math.cos(a) * rad,
+      y: Math.sin(a * 1.5) * 0.18,
+      z: Math.sin(a) * rad,
+      r: 72 + (i % 3) * 24,
+      tone: i % 2,
     });
   }
   return arr;
@@ -170,227 +259,568 @@ function hashSeed(input: string): number {
   return Math.abs(h);
 }
 
-function computeZoneCoord(
+/**
+ * Place each star cleanly on layered 3D Fibonacci golden-angle shells (r >= 0.30 so the glowing sanctuary core at 0,0,0 breathes).
+ */
+function computeSphereCoord3D(
   kind: CanvasStarKind,
   index: number,
   total: number,
   id: string,
-): { ox: number; oy: number; z: number } {
+): { wx: number; wy: number; wz: number } {
+  const h = hashSeed(id);
+  const goldenAngle = Math.PI * (3 - Math.sqrt(5));
   const safeTotal = Math.max(1, total);
-  const ratio = safeTotal === 1 ? 0.5 : index / (safeTotal - 1);
-  const jitter = ((hashSeed(id) % 100) / 100 - 0.5) * 0.06;
+  const u = (index + 0.5) / safeTotal;
+  const jitterTheta = ((h % 100) / 100 - 0.5) * 0.35;
+  const jitterR = (((h >> 7) % 100) / 100 - 0.5) * 0.06;
 
   if (kind === "plate") {
-    const angle = -Math.PI * 0.78 + ratio * Math.PI * 0.56;
+    const theta = (index / safeTotal) * Math.PI * 2 + 0.4;
+    const shellR = 0.33 + (index % 2) * 0.05;
     return {
-      ox: Math.cos(angle) * 0.32 + jitter * 0.5,
-      oy: Math.sin(angle) * 0.24 - 0.04,
-      z: 0.92,
+      wx: Math.cos(theta) * shellR,
+      wy: (index % 2 === 0 ? -0.14 : 0.12) + jitterR * 0.5,
+      wz: Math.sin(theta) * shellR,
     };
   }
   if (kind === "impression") {
-    const spread = (ratio - 0.5) * 0.56;
-    return {
-      ox: spread + jitter * 0.4,
-      oy: -0.35 - Math.cos((ratio - 0.5) * Math.PI) * 0.05,
-      z: 0.96,
-    };
+    const theta = index * goldenAngle * 1.8 + 0.8 + jitterTheta;
+    const shellR = 0.50 + (index % 3) * 0.06;
+    const wy = -0.34 - (index % 2) * 0.14;
+    const hr = Math.sqrt(Math.max(0.08, shellR * shellR - wy * wy));
+    return { wx: Math.cos(theta) * hr, wy, wz: Math.sin(theta) * hr };
   }
   if (kind === "anchor") {
-    const side = index % 2 === 0 ? -1 : 1;
-    const tier = Math.floor(index / 2);
-    return {
-      ox: side * (0.37 + (tier % 2) * 0.05) + jitter * 0.4,
-      oy: -0.2 + tier * 0.11,
-      z: 0.95,
-    };
+    const theta = (index / safeTotal) * Math.PI * 2 + 1.1 + jitterTheta;
+    const shellR = 0.58 + (index % 2) * 0.07;
+    const wy = -0.22 + (index % 3 - 1) * 0.14;
+    const hr = Math.sqrt(Math.max(0.1, shellR * shellR - wy * wy));
+    return { wx: Math.cos(theta) * hr, wy, wz: Math.sin(theta) * hr };
   }
   if (kind === "state") {
-    const spread = (ratio - 0.5) * 0.44;
-    return {
-      ox: spread + jitter * 0.5,
-      oy: -0.22 + ((index % 2) * 0.06 - 0.03),
-      z: 1.0,
-    };
+    const theta = index * goldenAngle * 2.1 + 2.2 + jitterTheta;
+    const shellR = 0.52 + (index % 3) * 0.06;
+    const yNorm = (u - 0.5) * 0.9;
+    const hr = Math.sqrt(Math.max(0.05, 1 - yNorm * yNorm)) * shellR;
+    return { wx: Math.cos(theta) * hr, wy: yNorm * shellR * 0.72, wz: Math.sin(theta) * hr };
   }
-  if (kind === "box" || kind === "orphan_node") {
-    const angle = index * 2.3999632 + (hashSeed(id) % 7) * 0.12; // golden angle
-    const rad = 0.08 + Math.sqrt((index + 0.5) / (safeTotal + 1)) * 0.26;
-    return {
-      ox: Math.max(-0.4, Math.min(0.4, Math.cos(angle) * rad * 1.15)),
-      oy: Math.max(-0.32, Math.min(0.28, Math.sin(angle) * rad * 0.78 + 0.01)),
-      z: 0.98 - (index % 3) * 0.08,
-    };
+  if (kind === "worry" || kind === "hope") {
+    const theta = index * goldenAngle * 2.4 + (kind === "worry" ? 3.1 : 0.2) + jitterTheta;
+    const shellR = 0.62 + (index % 4) * 0.045;
+    const yNorm = 0.65 - u * 1.3;
+    const hr = Math.sqrt(Math.max(0.04, 1 - yNorm * yNorm)) * shellR;
+    return { wx: Math.cos(theta) * hr, wy: yNorm * shellR * 0.76, wz: Math.sin(theta) * hr };
   }
-  if (kind === "worry") {
-    return {
-      ox: -0.3 + jitter,
-      oy: 0.08 + (ratio - 0.5) * 0.26,
-      z: 0.84,
-    };
+  if (kind === "daily") {
+    const theta = index * goldenAngle * 2.2 + 1.7 + jitterTheta;
+    const shellR = 0.66 + (index % 4) * 0.05;
+    const yNorm = 0.18 + u * 0.62; // lower southern sky hemisphere
+    const hr = Math.sqrt(Math.max(0.04, 1 - yNorm * yNorm)) * shellR;
+    return { wx: Math.cos(theta) * hr, wy: yNorm * shellR * 0.82, wz: Math.sin(theta) * hr };
   }
-  if (kind === "hope") {
-    return {
-      ox: 0.3 + jitter,
-      oy: 0.08 + (ratio - 0.5) * 0.26,
-      z: 0.84,
-    };
-  }
-  // daily along lower time arc
+  // box & orphan_node across lush middle 3D spherical shell
+  const yNorm = 1 - u * 2;
+  const shellR = (kind === "box" ? 0.45 : 0.62) + ((index * 13) % 10) * 0.032 + jitterR;
+  const hr = Math.sqrt(Math.max(0.03, 1 - yNorm * yNorm)) * shellR;
+  const theta = index * goldenAngle * 2.3 + (kind === "orphan_node" ? 1.4 : 0) + jitterTheta;
   return {
-    ox: (ratio - 0.5) * 0.54,
-    oy: 0.33 + Math.sin(ratio * Math.PI) * 0.05,
-    z: 0.72,
+    wx: Math.cos(theta) * hr,
+    wy: yNorm * shellR * 0.8,
+    wz: Math.sin(theta) * hr,
   };
 }
 
-function drawGear(
-  ctx: CanvasRenderingContext2D,
-  cx: number,
-  cy: number,
-  radius: number,
+function mechanicalRadius(
+  theta: number,
+  baseR: number,
+  profile: "smooth" | "gear" | "sawtooth" | "segmented",
   teeth: number,
-  angle: number,
-  strokeCol: string,
-  lineW: number,
-) {
-  ctx.save();
-  ctx.translate(cx, cy);
-  ctx.rotate(angle);
-  ctx.beginPath();
-  const innerR = radius * 0.84;
-  const step = (Math.PI * 2) / teeth;
-  for (let i = 0; i < teeth; i += 1) {
-    const a0 = i * step;
-    const a1 = a0 + step * 0.25;
-    const a2 = a0 + step * 0.5;
-    const a3 = a0 + step * 0.75;
-    if (i === 0) ctx.moveTo(Math.cos(a0) * innerR, Math.sin(a0) * innerR);
-    else ctx.lineTo(Math.cos(a0) * innerR, Math.sin(a0) * innerR);
-    ctx.lineTo(Math.cos(a1) * radius, Math.sin(a1) * radius);
-    ctx.lineTo(Math.cos(a2) * radius, Math.sin(a2) * radius);
-    ctx.lineTo(Math.cos(a3) * innerR, Math.sin(a3) * innerR);
+  toothH: number,
+): number {
+  if (profile === "gear" && teeth > 0) {
+    const p = (((theta / (Math.PI * 2)) * teeth) % 1 + 1) % 1;
+    let h = 0;
+    if (p < 0.36) h = 1;
+    else if (p < 0.46) h = 1 - (p - 0.36) / 0.1;
+    else if (p < 0.9) h = 0;
+    else h = (p - 0.9) / 0.1;
+    return baseR * (1 + toothH * h);
   }
-  ctx.closePath();
-  ctx.strokeStyle = strokeCol;
-  ctx.lineWidth = lineW;
-  ctx.stroke();
-
-  ctx.beginPath();
-  ctx.arc(0, 0, radius * 0.62, 0, Math.PI * 2);
-  ctx.stroke();
-  for (let s = 0; s < 5; s += 1) {
-    const sa = (s / 5) * Math.PI * 2;
-    ctx.beginPath();
-    ctx.moveTo(Math.cos(sa) * radius * 0.18, Math.sin(sa) * radius * 0.18);
-    ctx.lineTo(Math.cos(sa) * radius * 0.62, Math.sin(sa) * radius * 0.62);
-    ctx.stroke();
+  if (profile === "sawtooth" && teeth > 0) {
+    const p = (((theta / (Math.PI * 2)) * teeth) % 1 + 1) % 1;
+    const h = p < 0.82 ? p / 0.82 : 1 - (p - 0.82) / 0.18;
+    return baseR * (1 + toothH * h);
   }
-  ctx.beginPath();
-  ctx.arc(0, 0, radius * 0.18, 0, Math.PI * 2);
-  ctx.stroke();
-  ctx.restore();
+  return baseR;
 }
 
-function drawTiltedHorologyDial(
+function ring3DCoord(
+  theta: number,
+  rad: number,
+  tiltX: number,
+  tiltZ: number,
+  spin: number,
+): { x: number; y: number; z: number } {
+  const a = theta + spin;
+  const x = Math.cos(a) * rad;
+  const z = Math.sin(a) * rad;
+  const cx = Math.cos(tiltX);
+  const sx = Math.sin(tiltX);
+  const y1 = -z * sx;
+  const z1 = z * cx;
+  const cz = Math.cos(tiltZ);
+  const sz = Math.sin(tiltZ);
+  return {
+    x: x * cz - y1 * sz,
+    y: x * sz + y1 * cz,
+    z: z1,
+  };
+}
+
+function draw2DWatchWheel(
   ctx: CanvasRenderingContext2D,
   cx: number,
   cy: number,
   R: number,
-  tiltX: number,
-  tiltY: number,
-  rot: number,
-  angleOffset: number,
-  alpha: number,
+  teeth: number,
+  toothH: number,
+  profile: "gear" | "sawtooth",
+  angle: number,
+  strokeCol: string,
+  glowCol: string | null,
+  lineW: number,
+  spokes: number,
 ) {
-  const col = `rgba(156, 114, 52, ${alpha})`;
-  const subCol = `rgba(38, 72, 110, ${alpha * 0.72})`;
-
   ctx.save();
   ctx.translate(cx, cy);
-  ctx.rotate(rot);
-  ctx.scale(tiltX, tiltY);
+  ctx.rotate(angle);
+  const steps = teeth * 6;
 
-  ctx.strokeStyle = col;
-  ctx.lineWidth = 1.1;
+  if (glowCol) {
+    ctx.shadowColor = glowCol;
+    ctx.shadowBlur = 8;
+  }
+  ctx.strokeStyle = strokeCol;
+  ctx.lineWidth = lineW;
+
+  // Outer toothed rim (Square-tooth gear or asymmetric sawtooth ratchet)
   ctx.beginPath();
-  ctx.arc(0, 0, R, 0, Math.PI * 2);
+  for (let i = 0; i <= steps; i += 1) {
+    const a = (i / steps) * Math.PI * 2;
+    const r = mechanicalRadius(a, R, profile, teeth, toothH);
+    if (i === 0) ctx.moveTo(Math.cos(a) * r, Math.sin(a) * r);
+    else ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+  }
+  ctx.closePath();
+  ctx.stroke();
+
+  // Double concentric inner rail lines
+  ctx.beginPath();
+  ctx.arc(0, 0, R * 0.93, 0, Math.PI * 2);
   ctx.stroke();
   ctx.beginPath();
-  ctx.arc(0, 0, R * 0.8, 0, Math.PI * 2);
+  ctx.arc(0, 0, R * 0.86, 0, Math.PI * 2);
   ctx.stroke();
 
-  const romans = ["XII", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI"];
+  ctx.shadowBlur = 0;
+  for (let s = 0; s < spokes; s += 1) {
+    const sa = (s / spokes) * Math.PI * 2;
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(sa) * R * 0.18, Math.sin(sa) * R * 0.18);
+    ctx.lineTo(Math.cos(sa) * R * 0.86, Math.sin(sa) * R * 0.86);
+    ctx.stroke();
+  }
+  ctx.beginPath();
+  ctx.arc(0, 0, R * 0.18, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawFlankingClockDials(
+  ctx: CanvasRenderingContext2D,
+  W: number,
+  H: number,
+  t: number,
+  isDay: boolean,
+) {
+  const mainStroke = isDay ? "rgba(248, 243, 234, 0.34)" : "rgba(206, 198, 184, 0.14)";
+  const subStroke = isDay ? "rgba(228, 234, 242, 0.26)" : "rgba(176, 188, 206, 0.11)";
+  const dialGlow = isDay ? "rgba(255, 250, 238, 0.42)" : "rgba(235, 226, 206, 0.20)";
+
+  // LEFT FLANK: Larger tilted Square-Tooth Gear Clock (齿轮钟表)
+  const RL = Math.min(W, H) * 0.55;
   ctx.save();
-  ctx.rotate(angleOffset);
-  ctx.font = "500 10px Georgia, serif";
+  ctx.translate(W * 0.11, H * 0.55);
+  ctx.rotate(-0.3);
+  ctx.scale(0.68, 1.0);
+
+  draw2DWatchWheel(ctx, 0, 0, RL, 36, 0.042, "gear", t * 0.035, mainStroke, dialGlow, 1.1, 6);
+
+  ctx.save();
+  ctx.rotate(t * 0.035);
+  ctx.font = "500 11px Georgia, serif";
+  ctx.fillStyle = mainStroke;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillStyle = col;
   for (let i = 0; i < 12; i += 1) {
     const a = (i / 12) * Math.PI * 2 - Math.PI / 2;
-    const tx = Math.cos(a) * R * 0.9;
-    const ty = Math.sin(a) * R * 0.9;
     ctx.save();
-    ctx.translate(tx, ty);
+    ctx.translate(Math.cos(a) * RL * 0.77, Math.sin(a) * RL * 0.77);
     ctx.rotate(a + Math.PI / 2);
-    ctx.fillText(romans[i], 0, 0);
+    ctx.fillText(ROMANS[i], 0, 0);
     ctx.restore();
-  }
-  for (let k = 0; k < 60; k += 1) {
-    const a = (k / 60) * Math.PI * 2;
-    const len = k % 5 === 0 ? 5 : 2.5;
-    ctx.strokeStyle = subCol;
-    ctx.lineWidth = 0.8;
-    ctx.beginPath();
-    ctx.moveTo(Math.cos(a) * (R * 0.8 - len), Math.sin(a) * (R * 0.8 - len));
-    ctx.lineTo(Math.cos(a) * R * 0.8, Math.sin(a) * R * 0.8);
-    ctx.stroke();
   }
   ctx.restore();
 
-  drawGear(ctx, 0, 0, R * 0.56, 18, -angleOffset * 1.4, col, 1.0);
-  drawGear(ctx, R * 0.38, -R * 0.25, R * 0.26, 12, angleOffset * 2.1, subCol, 0.9);
+  draw2DWatchWheel(ctx, RL * 0.3, -RL * 0.24, RL * 0.26, 18, 0.07, "gear", -t * 0.16, subStroke, null, 0.9, 4);
+  draw2DWatchWheel(ctx, -RL * 0.22, RL * 0.28, RL * 0.2, 14, 0.08, "gear", t * 0.21, mainStroke, null, 0.85, 3);
+
+  for (const [ang, len, lw] of [
+    [t * 0.08, RL * 0.55, 1.6],
+    [t * 0.34, RL * 0.74, 1.1],
+  ]) {
+    ctx.save();
+    ctx.rotate(ang);
+    ctx.strokeStyle = mainStroke;
+    ctx.lineWidth = lw;
+    ctx.beginPath();
+    ctx.moveTo(-RL * 0.12, 0);
+    ctx.lineTo(len * 0.74, 0);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(len * 0.8, 0, 3.4, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(len * 0.86, 0);
+    ctx.lineTo(len, 0);
+    ctx.stroke();
+    ctx.restore();
+  }
+  ctx.restore();
+
+  // RIGHT FLANK: Smaller opposite-tilted Sawtooth Escape-Wheel Clock (锯齿棘轮钟表)
+  const RR = Math.min(W, H) * 0.45;
+  ctx.save();
+  ctx.translate(W * 0.89, H * 0.36);
+  ctx.rotate(0.34);
+  ctx.scale(0.68, 1.0);
+
+  draw2DWatchWheel(ctx, 0, 0, RR, 28, 0.058, "sawtooth", -t * 0.07, mainStroke, dialGlow, 1.05, 5);
+  draw2DWatchWheel(ctx, 0, 0, RR * 0.54, 18, 0.075, "sawtooth", t * 0.19, subStroke, null, 0.9, 4);
+
+  ctx.strokeStyle = subStroke;
+  ctx.lineWidth = 0.75;
+  for (let k = 0; k < 48; k += 1) {
+    const a = (k / 48) * Math.PI * 2;
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(a) * RR * 0.72, Math.sin(a) * RR * 0.72);
+    ctx.lineTo(Math.cos(a) * RR * 0.78, Math.sin(a) * RR * 0.78);
+    ctx.stroke();
+  }
+  ctx.save();
+  ctx.rotate(-t * 0.55);
+  ctx.strokeStyle = mainStroke;
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.moveTo(-RR * 0.15, 0);
+  ctx.lineTo(RR * 0.8, 0);
+  ctx.stroke();
+  ctx.restore();
+  ctx.restore();
+}
+
+function drawOpticalNeedle(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  len: number,
+  thick: number,
+  angle: number,
+  coreCol: string,
+  midCol: string,
+) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(angle);
+  const g = ctx.createLinearGradient(-len, 0, len, 0);
+  g.addColorStop(0, "rgba(255,255,255,0)");
+  g.addColorStop(0.28, midCol);
+  g.addColorStop(0.5, coreCol);
+  g.addColorStop(0.72, midCol);
+  g.addColorStop(1, "rgba(255,255,255,0)");
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.moveTo(-len, 0);
+  ctx.quadraticCurveTo(0, -thick, len, 0);
+  ctx.quadraticCurveTo(0, thick, -len, 0);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+function pathConcave4(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  longR: number,
+  shortR: number,
+  waist: number,
+  rot: number,
+) {
+  ctx.beginPath();
+  for (let i = 0; i < 4; i += 1) {
+    const a = rot + i * (Math.PI / 2);
+    const rTip = i % 2 === 0 ? longR : shortR;
+    const nextA = rot + (i + 1) * (Math.PI / 2);
+    const rNext = (i + 1) % 2 === 0 ? longR : shortR;
+    const midA = a + Math.PI / 4;
+    if (i === 0) ctx.moveTo(cx + Math.cos(a) * rTip, cy + Math.sin(a) * rTip);
+    ctx.quadraticCurveTo(
+      cx + Math.cos(midA) * waist,
+      cy + Math.sin(midA) * waist,
+      cx + Math.cos(nextA) * rNext,
+      cy + Math.sin(nextA) * rNext,
+    );
+  }
+  ctx.closePath();
+}
+
+function opticalStarPalette(kind: CanvasStarKind, dormant?: boolean): OpticalPalette {
+  if (dormant) {
+    return {
+      core: "#EDF2FA",
+      mid: "rgba(172,186,212,0.45)",
+      outer: "rgba(128,144,176,0.12)",
+      hex: "#BCCAE2",
+    };
+  }
+  if (kind === "plate") {
+    return {
+      core: "#FFFFFF",
+      mid: "rgba(246,222,172,0.85)",
+      outer: "rgba(216,182,118,0.22)",
+      hex: "#F7E2B4",
+    };
+  }
+  if (kind === "impression") {
+    return {
+      core: "#FFFFFF",
+      mid: "rgba(242,196,214,0.84)",
+      outer: "rgba(198,142,176,0.22)",
+      hex: "#F5CADB",
+    };
+  }
+  if (kind === "anchor") {
+    return {
+      core: "#FFFFFF",
+      mid: "rgba(252,202,182,0.85)",
+      outer: "rgba(228,148,128,0.22)",
+      hex: "#FFD4C2",
+    };
+  }
+  if (kind === "state") {
+    return {
+      core: "#FFF6F7",
+      mid: "rgba(248,108,126,0.88)",
+      outer: "rgba(212,56,78,0.25)",
+      hex: "#FF8596",
+    };
+  }
+  if (kind === "box" || kind === "hope") {
+    return {
+      core: "#FFFFFF",
+      mid: "rgba(244,214,158,0.84)",
+      outer: "rgba(212,168,98,0.21)",
+      hex: "#F6DAA4",
+    };
+  }
+  return {
+    core: "#FFFFFF",
+    mid: "rgba(186,218,248,0.84)",
+    outer: "rgba(122,168,218,0.20)",
+    hex: "#CCE4FC",
+  };
+}
+
+function drawRealOpticalStar(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  R: number,
+  pal: OpticalPalette,
+  depthNorm: number,
+  t: number,
+  seed: number,
+  opts: {
+    longMul?: number;
+    shortMul?: number;
+    veilMul?: number;
+    diag?: boolean;
+    rot?: number;
+  } = {},
+) {
+  const sharpness = Math.max(0.24, 1.15 - depthNorm * 0.9);
+  const bokeh = 1 + Math.max(0, depthNorm - 0.55) * 0.85;
+  // Wide, velvety breathing luminescence per star (dim ember -> luminous bloom)
+  const rawWave =
+    0.72 * Math.sin(t * (0.95 + (seed % 0.55)) + seed) +
+    0.28 * Math.sin(t * 1.65 + seed * 1.63);
+  const breathWave = Math.max(0, Math.min(1, 0.5 + 0.5 * rawWave));
+  const smoothBreath = breathWave * breathWave * (3 - 2 * breathWave);
+  const breathGlow = 0.22 + 0.72 * smoothBreath;
+  const breathSpike = 0.54 + 0.76 * smoothBreath;
+  const breathCore = 0.24 + 0.62 * smoothBreath;
 
   ctx.save();
-  ctx.rotate(angleOffset * 3.2);
-  ctx.strokeStyle = col;
-  ctx.lineWidth = 1.2;
+  ctx.globalCompositeOperation = "lighter";
+
+  // 1. Wide Soft Optical Attenuation Veil
+  const veilR = R * (opts.veilMul || 4.45) * bokeh * (0.8 + 0.34 * smoothBreath);
+  const vg = ctx.createRadialGradient(x, y, 0, x, y, veilR);
+  vg.addColorStop(0, pal.outer);
+  vg.addColorStop(0.32, pal.outer);
+  vg.addColorStop(0.65, "rgba(175, 198, 238, 0.035)");
+  vg.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.save();
+  ctx.globalAlpha *= 0.62 * breathGlow;
+  ctx.fillStyle = vg;
   ctx.beginPath();
-  ctx.moveTo(-R * 0.14, 0);
-  ctx.lineTo(R * 0.72, 0);
-  ctx.stroke();
+  ctx.arc(x, y, veilR, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  // 2. Foreground Anamorphic Horizontal Shimmer on close bright stars
+  if (sharpness > 0.68 && R > 3.8) {
+    ctx.save();
+    ctx.globalAlpha *= 0.58 * breathGlow;
+    drawOpticalNeedle(
+      ctx,
+      x,
+      y,
+      R * 5.0 * sharpness * breathSpike,
+      Math.max(0.35, R * 0.058),
+      0,
+      "rgba(255,255,255,0.72)",
+      pal.outer,
+    );
+    ctx.restore();
+  }
+
+  // 3. Soft Airy Inner Corona (restrained white core so additive stack stays soft)
+  const corR = R * 2.15 * bokeh * (0.82 + 0.3 * smoothBreath);
+  const cg = ctx.createRadialGradient(x, y, 0, x, y, corR);
+  cg.addColorStop(0, "rgba(255,255,255,0.44)");
+  cg.addColorStop(0.22, pal.mid);
+  cg.addColorStop(0.58, pal.outer);
+  cg.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.save();
+  ctx.globalAlpha *= 0.64 * breathGlow;
+  ctx.fillStyle = cg;
   ctx.beginPath();
-  ctx.arc(R * 0.54, 0, 3, 0, Math.PI * 2);
-  ctx.stroke();
+  ctx.arc(x, y, corR, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  // 4. Long Gossamer-Slender Tapered Optical Diffraction Needles
+  const rot = opts.rot || 0;
+  if (sharpness > 0.3) {
+    const longL = R * (opts.longMul || 3.75) * breathSpike * sharpness;
+    const shortL = R * (opts.shortMul || 2.65) * breathSpike * sharpness;
+    ctx.save();
+    ctx.globalAlpha *= 0.72 * breathGlow;
+    drawOpticalNeedle(ctx, x, y, longL, Math.max(0.46, R * 0.1), rot + Math.PI / 2, "rgba(255,255,255,0.78)", pal.mid);
+    drawOpticalNeedle(ctx, x, y, shortL, Math.max(0.42, R * 0.085), rot, "rgba(255,255,255,0.78)", pal.mid);
+    if (opts.diag || R >= 3.6) {
+      const diagScale = opts.diag ? 0.66 : 0.48;
+      drawOpticalNeedle(ctx, x, y, shortL * diagScale, Math.max(0.32, R * 0.06), rot + Math.PI / 4, "rgba(255,255,255,0.62)", pal.outer);
+      drawOpticalNeedle(ctx, x, y, shortL * diagScale, Math.max(0.32, R * 0.06), rot - Math.PI / 4, "rgba(255,255,255,0.62)", pal.outer);
+    }
+    ctx.restore();
+  }
+
+  // 5. Whisper-Soft Concave Star Heart
+  const sg = ctx.createRadialGradient(x, y, 0, x, y, R * 1.05);
+  sg.addColorStop(0, "rgba(255,255,255,0.52)");
+  sg.addColorStop(0.45, pal.hex);
+  sg.addColorStop(1, "rgba(255,255,255,0)");
+  ctx.save();
+  ctx.globalAlpha *= 0.38 * breathCore;
+  ctx.fillStyle = sg;
+  pathConcave4(ctx, x, y, R * 1.05 * breathSpike, R * 0.78 * breathSpike, R * 0.14, rot);
+  ctx.fill();
+  ctx.restore();
+
+  // 6. Delicate Pinpoint Micro-Core (breathing smoothly, never blinding)
+  ctx.save();
+  ctx.globalAlpha *= 0.58 * breathCore;
+  ctx.fillStyle = "#FFFFFF";
+  ctx.beginPath();
+  ctx.arc(x, y, Math.max(0.45, R * 0.095), 0, Math.PI * 2);
+  ctx.fill();
   ctx.restore();
 
   ctx.restore();
 }
 
-function drawSoftLightBeam(
+function drawGlowingCenterCore(
   ctx: CanvasRenderingContext2D,
-  cx: number,
-  cy: number,
-  radius: number,
-  angle: number,
-  rgb: string,
-  alpha: number,
+  p: Projected3D,
+  t: number,
+  isDay: boolean,
 ) {
-  const beamLen = radius * 3.4;
-  const halfW = radius * 0.52;
+  const R = 16 * p.scale;
+  const coreBreath = 0.55 + 0.45 * Math.sin(t * 1.1);
+  const outerR = R * 4.2 * (0.88 + 0.18 * coreBreath);
+
   ctx.save();
-  ctx.translate(cx, cy);
-  ctx.rotate(angle);
-  const g = ctx.createRadialGradient(0, 0, radius * 0.15, 0, 0, beamLen);
-  g.addColorStop(0, `rgba(${rgb}, ${alpha})`);
-  g.addColorStop(0.35, `rgba(${rgb}, ${alpha * 0.42})`);
-  g.addColorStop(0.7, `rgba(${rgb}, ${alpha * 0.12})`);
-  g.addColorStop(1, `rgba(${rgb}, 0)`);
-  ctx.fillStyle = g;
+  ctx.globalCompositeOperation = "lighter";
+
+  const g1 = ctx.createRadialGradient(p.sx, p.sy, 0, p.sx, p.sy, outerR);
+  if (isDay) {
+    g1.addColorStop(0, `rgba(255, 253, 246, ${0.44 * coreBreath})`);
+    g1.addColorStop(0.32, `rgba(248, 238, 216, ${0.18 * coreBreath})`);
+    g1.addColorStop(1, "rgba(255, 255, 255, 0)");
+  } else {
+    g1.addColorStop(0, `rgba(255, 248, 232, ${0.26 * coreBreath})`);
+    g1.addColorStop(0.28, `rgba(222, 208, 182, ${0.11 * coreBreath})`);
+    g1.addColorStop(0.62, "rgba(162, 184, 218, 0.035)");
+    g1.addColorStop(1, "rgba(0, 0, 0, 0)");
+  }
+  ctx.fillStyle = g1;
   ctx.beginPath();
-  ctx.ellipse(0, 0, beamLen, halfW, 0, 0, Math.PI * 2);
+  ctx.arc(p.sx, p.sy, outerR, 0, Math.PI * 2);
   ctx.fill();
+
+  const ringCol = `rgba(250, 242, 226, ${0.26 + 0.24 * coreBreath})`;
+  for (const [rx, ry, rot] of [
+    [R * 1.45, R * 0.58, t * 0.45],
+    [R * 1.25, R * 0.52, -t * 0.38 + 1.05],
+  ]) {
+    ctx.save();
+    ctx.translate(p.sx, p.sy);
+    ctx.rotate(rot);
+    ctx.strokeStyle = ringCol;
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  const needleCol = `rgba(255, 250, 238, ${0.42 + 0.32 * coreBreath})`;
+  drawOpticalNeedle(ctx, p.sx, p.sy, R * 3.2 * (0.82 + 0.28 * coreBreath), 1.0, 0, "rgba(255,255,255,0.75)", needleCol);
+  drawOpticalNeedle(ctx, p.sx, p.sy, R * 2.1 * (0.82 + 0.28 * coreBreath), 0.85, Math.PI / 2, "rgba(255,255,255,0.75)", needleCol);
+
+  const coreG = ctx.createRadialGradient(p.sx, p.sy, 0, p.sx, p.sy, R * 0.72);
+  coreG.addColorStop(0, `rgba(255, 255, 255, ${0.55 + 0.35 * coreBreath})`);
+  coreG.addColorStop(0.42, `rgba(255, 244, 220, ${0.45 * coreBreath})`);
+  coreG.addColorStop(1, "rgba(255, 255, 255, 0)");
+  ctx.fillStyle = coreG;
+  ctx.beginPath();
+  ctx.arc(p.sx, p.sy, R * 0.72, 0, Math.PI * 2);
+  ctx.fill();
+
   ctx.restore();
 }
 
@@ -453,7 +883,7 @@ export function StarSeaCanvas({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
 
-  const [flyMode, setFlyMode] = useState<boolean>(false);
+  const [autoSpin, setAutoSpin] = useState<boolean>(true);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [showLabels, setShowLabels] = useState<boolean>(true);
   const [showArchived, setShowArchived] = useState<boolean>(true);
@@ -482,29 +912,47 @@ export function StarSeaCanvas({
   const [editStatus, setEditStatus] = useState<string>("");
   const [editPlateLines, setEditPlateLines] = useState<string>("");
 
-  // Mutable animation & camera refs for 60fps loop
-  const fieldStarsRef = useRef<FieldStar[] | null>(null);
-  if (!fieldStarsRef.current) fieldStarsRef.current = createFieldStars();
-  const meteorsRef = useRef<Meteor[]>([]);
-  const camRef = useRef({ x: 0, y: 0, zoom: 1, tx: 0, ty: 0, tzoom: 1 });
-  const panVelRef = useRef({ vx: 0, vy: 0, lastSx: 0, lastSy: 0, lastTime: 0 });
-  const mouseRef = useRef({ x: -999, y: -999 });
-  const dragNodeRef = useRef<CanvasStar | null>(null);
-  const panStartRef = useRef<{ sx: number; sy: number; cx: number; cy: number } | null>(null);
-  const pointersRef = useRef<Map<number, { sx: number; sy: number }>>(new Map());
-  const pinchRef = useRef<{
+  // Mutable 3D animation & camera refs for smooth 60fps loop
+  const dustRef = useRef<DustStar3D[] | null>(null);
+  if (!dustRef.current) dustRef.current = createDust3D();
+  const nebulaRef = useRef<NebulaPuff3D[] | null>(null);
+  if (!nebulaRef.current) nebulaRef.current = createNebula3D();
+
+  const camRef = useRef<{
+    yaw: number;
+    pitch: number;
+    velYaw: number;
+    velPitch: number;
+    targetYaw: number | null;
+    targetPitch: number | null;
+    zoom: number;
+    targetZoom: number;
+    fov: number;
     dist: number;
-    cx: number;
-    cy: number;
-    startZoom: number;
-    startCamX: number;
-    startCamY: number;
-  } | null>(null);
+  }>({
+    yaw: -0.28,
+    pitch: 0.2,
+    velYaw: 0,
+    velPitch: 0,
+    targetYaw: null,
+    targetPitch: null,
+    zoom: 1.0,
+    targetZoom: 1.0,
+    fov: 540,
+    dist: 560,
+  });
+
+  const dragRef = useRef<{ active: boolean; lastSx: number; lastSy: number }>({
+    active: false,
+    lastSx: 0,
+    lastSy: 0,
+  });
+  const pointersRef = useRef<Map<number, { sx: number; sy: number }>>(new Map());
+  const pinchRef = useRef<{ dist: number; startZoom: number } | null>(null);
   const movedRef = useRef(false);
   const sizeRef = useRef({ W: 680, H: 440 });
   const timeRef = useRef(0);
   const starsRef = useRef<CanvasStar[]>([]);
-  const starMapRef = useRef<Map<string, CanvasStar>>(new Map());
   const edgesRef = useRef<CanvasEdge[]>([]);
   const bgCacheRef = useRef<{
     canvas: HTMLCanvasElement;
@@ -514,13 +962,13 @@ export function StarSeaCanvas({
     isDay: boolean;
   } | null>(null);
   const selectedIdRef = useRef<string | null>(null);
-  const flyModeRef = useRef<boolean>(false);
+  const autoSpinRef = useRef<boolean>(true);
   const isDayRef = useRef<boolean>(isDay);
   const showLabelsRef = useRef<boolean>(true);
 
   useEffect(() => {
-    flyModeRef.current = flyMode;
-  }, [flyMode]);
+    autoSpinRef.current = autoSpin;
+  }, [autoSpin]);
 
   useEffect(() => {
     isDayRef.current = isDay;
@@ -530,56 +978,57 @@ export function StarSeaCanvas({
     showLabelsRef.current = showLabels;
   }, [showLabels]);
 
-  // Build real constellation stars & edges from Memory Palace data
+  // Build real constellation stars & edges from Memory Palace data (supports 100+ stars smoothly!)
   const { builtStars, builtEdges } = useMemo(() => {
     const stars: CanvasStar[] = [];
     const edges: CanvasEdge[] = [];
 
-    const visiblePlates = activeLayers.plate
-      ? plates.filter((p) => p.entries.length > 0)
-      : [];
+    const visiblePlates = activeLayers.plate ? plates.filter((p) => p.entries.length > 0) : [];
     const existingImpIds = new Set(impressions.map((i) => i.id));
     const visibleImpressions = activeLayers.impression
       ? impressions
           .filter((i) => {
             if (!i.summary.trim()) return false;
-            const isFolded = Boolean(i.granularity !== "year" && i.foldedIntoId && existingImpIds.has(i.foldedIntoId));
+            const isFolded = Boolean(
+              i.granularity !== "year" && i.foldedIntoId && existingImpIds.has(i.foldedIntoId),
+            );
             return showArchived || !isFolded;
           })
-          .slice(0, 20)
+          .slice(0, 36)
       : [];
-    const visibleAnchors = activeLayers.anchor ? calendarAnchors.slice(0, 16) : [];
+    const visibleAnchors = activeLayers.anchor ? calendarAnchors.slice(0, 24) : [];
     const activeOrRecentStates = activeLayers.state
-      ? states.filter((s) => s.status === "active").slice(0, 14)
+      ? states.filter((s) => s.status === "active").slice(0, 24)
       : [];
     const sortedBoxes = [...boxes].sort((a, b) => {
       if (a.status !== b.status) return a.status === "active" ? -1 : 1;
       return b.lastActiveAt.localeCompare(a.lastActiveAt);
     });
     const visibleBoxes = activeLayers.box
-      ? sortedBoxes.filter((b) => showArchived || b.status !== "dormant").slice(0, 36)
+      ? sortedBoxes.filter((b) => showArchived || b.status !== "dormant").slice(0, 80)
       : [];
     const boxIdSet = new Set(boxes.map((b) => b.id));
     const orphanNodes = activeLayers.box
       ? nodes
           .filter((n) => {
-            const isArchivedNode = n.tags.includes("核心归档") || (n.boxId ? false : true);
+            const isArchivedNode = n.tags.includes("核心归档") || !n.boxId;
             if (!n.boxId || !boxIdSet.has(n.boxId)) {
               if (!showArchived && n.tags.includes("核心归档")) return false;
               return isArchivedNode;
             }
             return false;
           })
-          .slice(0, showArchived ? 24 : 12)
+          .slice(0, showArchived ? 60 : 30)
       : [];
     const visibleTensions = activeLayers.tension
-      ? tensions.filter((t) => t.status === "active").slice(0, 14)
+      ? tensions.filter((t) => t.status === "active").slice(0, 24)
       : [];
-    const visibleDailies = activeLayers.daily ? dailies.slice(0, 8) : [];
+    const visibleDailies = activeLayers.daily ? dailies.slice(0, 30) : [];
 
     // 1. Plates
     visiblePlates.forEach((p, idx) => {
-      const zc = computeZoneCoord("plate", idx, visiblePlates.length, p.id);
+      const c3 = computeSphereCoord3D("plate", idx, visiblePlates.length, p.id);
+      const h = hashSeed(p.id);
       stars.push({
         id: `plate:${p.id}`,
         layer: "plate",
@@ -588,21 +1037,16 @@ export function StarSeaCanvas({
         subtitle: `常驻基石（${p.entries.length} 条认知）`,
         body: p.entries.map((e) => `· ${e.text}`).join("\n"),
         dateLabel: p.updatedAt?.slice(0, 10),
-        r: 7.4,
-        z: zc.z,
-        ox: zc.ox,
-        oy: zc.oy,
-        x: 0,
-        y: 0,
-        vx: 0,
-        vy: 0,
-        seed: (hashSeed(p.id) % 100) / 10,
+        r: 5.4,
+        ...c3,
+        seed: (h % 100) / 10,
+        rotDrift: (h % 2 === 0 ? 1 : -1) * 0.12,
         entities: p.entries.map((e) => e.text).slice(0, 5),
         rawPlate: p,
       });
     });
 
-    // 1b. Time-Ladder Impressions (年度 / 半年度 / 季度 / 月度温柔印象)
+    // 1b. Time-Ladder Impressions
     const granLabelMap: Record<PalaceImpression["granularity"], string> = {
       year: "年度印象",
       half_year: "半年度印象",
@@ -610,8 +1054,11 @@ export function StarSeaCanvas({
       month: "月度印象",
     };
     visibleImpressions.forEach((imp, idx) => {
-      const zc = computeZoneCoord("impression", idx, visibleImpressions.length, imp.id);
-      const isFolded = Boolean(imp.granularity !== "year" && imp.foldedIntoId && existingImpIds.has(imp.foldedIntoId));
+      const c3 = computeSphereCoord3D("impression", idx, visibleImpressions.length, imp.id);
+      const h = hashSeed(imp.id);
+      const isFolded = Boolean(
+        imp.granularity !== "year" && imp.foldedIntoId && existingImpIds.has(imp.foldedIntoId),
+      );
       const isAnnual = imp.granularity === "year";
       const periodShort = `${imp.periodStart.slice(0, 7)}~${imp.periodEnd.slice(0, 7)}`;
       stars.push({
@@ -619,7 +1066,13 @@ export function StarSeaCanvas({
         layer: "impression",
         kind: "impression",
         title: `${granLabelMap[imp.granularity]} · ${imp.emotionalTone || periodShort}`,
-        subtitle: `${imp.periodStart} ~ ${imp.periodEnd}（${isAnnual ? "常驻核心 · 预算豁免" : isFolded ? "已折叠底稿 · 点击点亮" : "当前直注核心"}）`,
+        subtitle: `${imp.periodStart} ~ ${imp.periodEnd}（${
+          isAnnual
+            ? "常驻核心 · 预算豁免"
+            : isFolded
+              ? "已折叠底稿 · 点击点亮"
+              : "当前直注核心"
+        }）`,
         body:
           imp.majorSwings.length > 0
             ? `${imp.summary}\n\n情绪起伏：${imp.majorSwings.join(" · ")}`
@@ -627,23 +1080,19 @@ export function StarSeaCanvas({
         dateLabel: imp.periodEnd,
         dormant: isFolded,
         isAnnual,
-        r: isFolded ? 4.3 : isAnnual ? 9.2 : imp.granularity === "half_year" ? 8.0 : 7.0,
-        z: zc.z,
-        ox: zc.ox,
-        oy: zc.oy,
-        x: 0,
-        y: 0,
-        vx: 0,
-        vy: 0,
-        seed: (hashSeed(imp.id) % 100) / 10,
+        r: isFolded ? 2.4 : isAnnual ? 5.5 : imp.granularity === "half_year" ? 4.9 : 4.4,
+        ...c3,
+        seed: (h % 100) / 10,
+        rotDrift: (h % 2 === 0 ? 1 : -1) * 0.14,
         entities: imp.majorSwings,
         rawImpression: imp,
       });
     });
 
-    // 1c. Calendar Anchors (06-15, 07-15, 生日等纪念日双星锚点)
+    // 1c. Calendar Anchors
     visibleAnchors.forEach((anch, idx) => {
-      const zc = computeZoneCoord("anchor", idx, visibleAnchors.length, anch.id);
+      const c3 = computeSphereCoord3D("anchor", idx, visibleAnchors.length, anch.id);
+      const h = hashSeed(anch.id);
       stars.push({
         id: `anchor:${anch.id}`,
         layer: "anchor",
@@ -655,15 +1104,10 @@ export function StarSeaCanvas({
             : "日历循环锚点（平时紧凑索引 · 临近或提及展开）",
         body: anch.summary,
         dateLabel: anch.monthDay,
-        r: 7.4,
-        z: zc.z,
-        ox: zc.ox,
-        oy: zc.oy,
-        x: 0,
-        y: 0,
-        vx: 0,
-        vy: 0,
-        seed: (hashSeed(anch.id) % 100) / 10,
+        r: 4.5,
+        ...c3,
+        seed: (h % 100) / 10,
+        rotDrift: (h % 2 === 0 ? 1 : -1) * 0.16,
         entities: [anch.monthDay, anch.title],
         rawAnchor: anch,
       });
@@ -671,7 +1115,8 @@ export function StarSeaCanvas({
 
     // 2. Active Temporal States
     activeOrRecentStates.forEach((s, idx) => {
-      const zc = computeZoneCoord("state", idx, activeOrRecentStates.length, s.id);
+      const c3 = computeSphereCoord3D("state", idx, activeOrRecentStates.length, s.id);
+      const h = hashSeed(s.id);
       const until = s.validUntil ? `至 ${s.validUntil.slice(0, 10)}` : "长期直到解除";
       stars.push({
         id: `state:${s.id}`,
@@ -681,15 +1126,10 @@ export function StarSeaCanvas({
         subtitle: `时效约束（${STATE_STATUS_LABEL[s.status]} · ${until}）`,
         body: s.state,
         dateLabel: s.validUntil ? s.validUntil.slice(0, 10) : s.validFrom.slice(0, 10),
-        r: 8.2,
-        z: zc.z,
-        ox: zc.ox,
-        oy: zc.oy,
-        x: 0,
-        y: 0,
-        vx: 0,
-        vy: 0,
-        seed: (hashSeed(s.id) % 100) / 10,
+        r: 4.8,
+        ...c3,
+        seed: (h % 100) / 10,
+        rotDrift: (h % 2 === 0 ? 1 : -1) * 0.2,
         entities: [s.entity, ...s.affects, ...s.triggerKeywords],
         rawState: s,
       });
@@ -705,7 +1145,8 @@ export function StarSeaCanvas({
     }
 
     visibleBoxes.forEach((b, idx) => {
-      const zc = computeZoneCoord("box", idx, visibleBoxes.length, b.id);
+      const c3 = computeSphereCoord3D("box", idx, visibleBoxes.length, b.id);
+      const h = hashSeed(b.id);
       const childNodes = (nodesByBox.get(b.id) || []).sort((a, c) =>
         c.timestamp.localeCompare(a.timestamp),
       );
@@ -719,15 +1160,10 @@ export function StarSeaCanvas({
         body: b.summary,
         dateLabel: b.lastActiveAt?.slice(0, 10),
         dormant: isDormant,
-        r: isDormant ? 4.5 : Math.min(10.5, 7.8 + Math.sqrt(Math.max(1, b.nodeIds.length)) * 0.7),
-        z: zc.z,
-        ox: zc.ox,
-        oy: zc.oy,
-        x: 0,
-        y: 0,
-        vx: 0,
-        vy: 0,
-        seed: (hashSeed(b.id) % 100) / 10,
+        r: isDormant ? 2.4 : Math.min(5.6, 4.4 + Math.sqrt(Math.max(1, b.nodeIds.length)) * 0.35),
+        ...c3,
+        seed: (h % 100) / 10,
+        rotDrift: (h % 2 === 0 ? 1 : -1) * 0.15,
         entities: [...b.entities, ...b.tags],
         rawBox: b,
         rawBoxNodes: childNodes,
@@ -736,26 +1172,24 @@ export function StarSeaCanvas({
 
     // 3b. Orphan / Archived Nodes
     orphanNodes.forEach((n, idx) => {
-      const zc = computeZoneCoord("orphan_node", idx, orphanNodes.length, n.id);
+      const c3 = computeSphereCoord3D("orphan_node", idx, orphanNodes.length, n.id);
+      const h = hashSeed(n.id);
       const isArchived = n.tags.includes("核心归档");
       stars.push({
         id: `node:${n.id}`,
         layer: "box",
         kind: "orphan_node",
         title: `${isArchived ? "归档" : "片段"} · ${n.entities[0] || n.tags[1] || n.date}`,
-        subtitle: `${isArchived ? "已归档记忆（点击点亮）" : "独立记忆片段"} · 重要度 ${Math.round(n.importanceScore * 100)}%`,
+        subtitle: `${isArchived ? "已归档记忆（点击点亮）" : "独立记忆片段"} · 重要度 ${Math.round(
+          n.importanceScore * 100,
+        )}%`,
         body: n.content,
         dateLabel: n.date,
         dormant: isArchived,
-        r: isArchived ? 4.3 : 6.4,
-        z: zc.z,
-        ox: zc.ox,
-        oy: zc.oy,
-        x: 0,
-        y: 0,
-        vx: 0,
-        vy: 0,
-        seed: (hashSeed(n.id) % 100) / 10,
+        r: isArchived ? 2.2 : 3.6,
+        ...c3,
+        seed: (h % 100) / 10,
+        rotDrift: (h % 2 === 0 ? 1 : -1) * 0.14,
         entities: [...n.entities, ...n.tags, ...n.keywords],
         rawNode: n,
       });
@@ -765,7 +1199,8 @@ export function StarSeaCanvas({
     const worries = visibleTensions.filter((t) => t.kind === "attic");
     const hopes = visibleTensions.filter((t) => t.kind === "windowsill");
     worries.forEach((t, idx) => {
-      const zc = computeZoneCoord("worry", idx, worries.length, t.id);
+      const c3 = computeSphereCoord3D("worry", idx, worries.length, t.id);
+      const h = hashSeed(t.id);
       stars.push({
         id: `tension:${t.id}`,
         layer: "tension",
@@ -774,21 +1209,17 @@ export function StarSeaCanvas({
         subtitle: `未落牵挂（强度 ${Math.round(t.intensity * 100)}% · ${TENSION_STATUS_LABEL[t.status]}）`,
         body: t.content,
         dateLabel: t.createdAt?.slice(0, 10),
-        r: 6.5,
-        z: zc.z,
-        ox: zc.ox,
-        oy: zc.oy,
-        x: 0,
-        y: 0,
-        vx: 0,
-        vy: 0,
-        seed: (hashSeed(t.id) % 100) / 10,
+        r: 3.8,
+        ...c3,
+        seed: (h % 100) / 10,
+        rotDrift: (h % 2 === 0 ? 1 : -1) * 0.16,
         entities: t.relatedEntities,
         rawTension: t,
       });
     });
     hopes.forEach((t, idx) => {
-      const zc = computeZoneCoord("hope", idx, hopes.length, t.id);
+      const c3 = computeSphereCoord3D("hope", idx, hopes.length, t.id);
+      const h = hashSeed(t.id);
       stars.push({
         id: `tension:${t.id}`,
         layer: "tension",
@@ -797,15 +1228,10 @@ export function StarSeaCanvas({
         subtitle: `美好期盼（强度 ${Math.round(t.intensity * 100)}% · ${TENSION_STATUS_LABEL[t.status]}）`,
         body: t.content,
         dateLabel: t.createdAt?.slice(0, 10),
-        r: 6.7,
-        z: zc.z,
-        ox: zc.ox,
-        oy: zc.oy,
-        x: 0,
-        y: 0,
-        vx: 0,
-        vy: 0,
-        seed: (hashSeed(t.id) % 100) / 10,
+        r: 3.9,
+        ...c3,
+        seed: (h % 100) / 10,
+        rotDrift: (h % 2 === 0 ? 1 : -1) * 0.16,
         entities: t.relatedEntities,
         rawTension: t,
       });
@@ -813,7 +1239,8 @@ export function StarSeaCanvas({
 
     // 5. Recent Dailies
     visibleDailies.forEach((d, idx) => {
-      const zc = computeZoneCoord("daily", idx, visibleDailies.length, d.id);
+      const c3 = computeSphereCoord3D("daily", idx, visibleDailies.length, d.id);
+      const h = hashSeed(d.id);
       stars.push({
         id: `daily:${d.id}`,
         layer: "daily",
@@ -822,15 +1249,10 @@ export function StarSeaCanvas({
         subtitle: "每日第一人称时间弧节点",
         body: d.content,
         dateLabel: d.date,
-        r: 5.5,
-        z: zc.z,
-        ox: zc.ox,
-        oy: zc.oy,
-        x: 0,
-        y: 0,
-        vx: 0,
-        vy: 0,
-        seed: (hashSeed(d.id) % 100) / 10,
+        r: 3.2,
+        ...c3,
+        seed: (h % 100) / 10,
+        rotDrift: (h % 2 === 0 ? 1 : -1) * 0.12,
         entities: [],
         rawDaily: d,
       });
@@ -849,7 +1271,6 @@ export function StarSeaCanvas({
     const starById = new Map(stars.map((s) => [s.id, s]));
     const activeStates = activeOrRecentStates;
 
-    // A. Conflict & Causal edges between Active States and Plates / Boxes / Tensions
     if (activeStates.length > 0) {
       for (const st of stars) {
         if (st.kind === "state" || st.kind === "daily") continue;
@@ -869,7 +1290,6 @@ export function StarSeaCanvas({
       }
     }
 
-    // B. Explicit node links lifted up to Box-to-Box or Node-to-Box
     const nodeIdToStarId = new Map<string, string>();
     for (const n of nodes) {
       if (n.boxId && starById.has(`box:${n.boxId}`)) {
@@ -889,7 +1309,6 @@ export function StarSeaCanvas({
       }
     }
 
-    // C. Community links (boxes in same thematic community share emotional/entity link)
     for (const comm of communities) {
       const inStars = comm.boxIds
         .map((bid) => `box:${bid}`)
@@ -899,7 +1318,6 @@ export function StarSeaCanvas({
       }
     }
 
-    // D. Shared entity links across stars (gentle heuristic, capped per star)
     const starsWithEntities = stars.filter(
       (s) => s.entities.length > 0 && s.kind !== "daily" && s.kind !== "plate",
     );
@@ -920,7 +1338,6 @@ export function StarSeaCanvas({
       }
     }
 
-    // E. Recent daily links to active boxes of the same date
     for (const d of visibleDailies) {
       const dStarId = `daily:${d.id}`;
       const matchBoxIds = new Set(
@@ -931,12 +1348,12 @@ export function StarSeaCanvas({
       }
     }
 
-    // F. Connect impressions sequentially & link calendar anchors to core bond plate
     const activeImpStars = stars.filter((s) => s.kind === "impression" && !s.dormant);
     for (let i = 0; i < activeImpStars.length - 1; i += 1) {
       addEdge(activeImpStars[i].id, activeImpStars[i + 1].id, "temporal", "岁月脉络");
     }
-    const bondPlateStar = stars.find((s) => s.rawPlate?.room === "bond") ?? stars.find((s) => s.kind === "plate");
+    const bondPlateStar =
+      stars.find((s) => s.rawPlate?.room === "bond") ?? stars.find((s) => s.kind === "plate");
     if (bondPlateStar) {
       for (const aStar of stars.filter((s) => s.kind === "anchor")) {
         addEdge(aStar.id, bondPlateStar.id, "emotional", `纪念锚点 · ${aStar.dateLabel || ""}`);
@@ -944,30 +1361,22 @@ export function StarSeaCanvas({
     }
 
     return { builtStars: stars, builtEdges: edges };
-  }, [activeLayers, boxes, calendarAnchors, communities, dailies, impressions, nodes, plates, showArchived, states, tensions]);
+  }, [
+    activeLayers,
+    boxes,
+    calendarAnchors,
+    communities,
+    dailies,
+    impressions,
+    nodes,
+    plates,
+    showArchived,
+    states,
+    tensions,
+  ]);
 
-  // Keep live star positions across updates where id matches
   useEffect(() => {
-    const prevMap = new Map(starsRef.current.map((s) => [s.id, s]));
-    const { W, H } = sizeRef.current;
-    starsRef.current = builtStars.map((next) => {
-      const prev = prevMap.get(next.id);
-      if (prev && (prev.x !== 0 || prev.y !== 0)) {
-        return {
-          ...next,
-          x: prev.x,
-          y: prev.y,
-          vx: prev.vx,
-          vy: prev.vy,
-        };
-      }
-      return {
-        ...next,
-        x: W * 0.5 + next.ox * W * 0.76,
-        y: H * 0.49 + next.oy * H * 0.72,
-      };
-    });
-    starMapRef.current = new Map(starsRef.current.map((s) => [s.id, s]));
+    starsRef.current = builtStars;
     edgesRef.current = builtEdges;
     if (selectedId && !builtStars.some((s) => s.id === selectedId)) {
       setSelectedId(null);
@@ -998,13 +1407,12 @@ export function StarSeaCanvas({
     selectedIdRef.current = star.id;
     setIsEditing(false);
     setConfirmDelete(false);
-    if (flyModeRef.current) {
-      const live = starsRef.current.find((x) => x.id === star.id) || star;
-      const { W, H } = sizeRef.current;
-      camRef.current.tx = live.x - W * 0.5;
-      camRef.current.ty = live.y - H * 0.5;
-      camRef.current.tzoom = 1.48;
-    }
+    // Smoothly 3D-rotate the celestial sphere so this star glides straight to the front focal plane!
+    const cam = camRef.current;
+    cam.targetYaw = Math.atan2(star.wx, -star.wz);
+    const horiz = Math.hypot(star.wx, star.wz);
+    cam.targetPitch = Math.max(-0.88, Math.min(0.88, Math.atan2(-star.wy, horiz)));
+    cam.targetZoom = Math.max(cam.targetZoom, 1.28);
   }, []);
 
   const clearFocus = useCallback(() => {
@@ -1012,13 +1420,13 @@ export function StarSeaCanvas({
     selectedIdRef.current = null;
     setIsEditing(false);
     setConfirmDelete(false);
-    camRef.current.tx = 0;
-    camRef.current.ty = 0;
-    camRef.current.tzoom = 1;
+    camRef.current.targetYaw = null;
+    camRef.current.targetPitch = null;
+    camRef.current.targetZoom = 1.0;
   }, []);
 
   const adjustZoom = useCallback((delta: number) => {
-    camRef.current.tzoom = Math.max(0.45, Math.min(3.0, camRef.current.tzoom + delta));
+    camRef.current.targetZoom = Math.max(0.65, Math.min(2.4, camRef.current.targetZoom + delta));
   }, []);
 
   const enterFullscreenPanorama = useCallback(() => {
@@ -1048,7 +1456,35 @@ export function StarSeaCanvas({
     };
   }, [exitFullscreenPanorama, isFullscreen]);
 
-  // Main 60fps Canvas Render & Resize Loop
+  // Helper: project a 3D world point (wx, wy, wz) onto 2D screen using live 3D camera
+  const projectPoint = useCallback((wx: number, wy: number, wz: number): Projected3D => {
+    const { W, H } = sizeRef.current;
+    const S = Math.min(W * 0.36, H * 0.54);
+    const cam = camRef.current;
+    const X = wx * S;
+    const Y = wy * S;
+    const Z = wz * S;
+    const cosY = Math.cos(cam.yaw);
+    const sinY = Math.sin(cam.yaw);
+    const cosX = Math.cos(cam.pitch);
+    const sinX = Math.sin(cam.pitch);
+    const x1 = X * cosY + Z * sinY;
+    const z1 = -X * sinY + Z * cosY;
+    const y2 = Y * cosX - z1 * sinX;
+    const z2 = Y * sinX + z1 * cosX;
+    const dist = cam.dist / cam.zoom + z2;
+    const scale = cam.fov / Math.max(85, dist);
+    const depthNorm = Math.max(0, Math.min(1, (z2 / Math.max(1, S) + 1.05) / 2.1));
+    return {
+      sx: W * 0.5 + x1 * scale,
+      sy: H * 0.5 + y2 * scale,
+      z2,
+      scale,
+      depthNorm,
+    };
+  }, []);
+
+  // Main 60fps 3D Celestial & Glowing Horology Render Loop
   useEffect(() => {
     const canvas = canvasRef.current;
     const wrap = wrapRef.current;
@@ -1061,37 +1497,93 @@ export function StarSeaCanvas({
       const W = Math.max(300, rect.width);
       const H = Math.max(300, rect.height);
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const prevW = sizeRef.current.W;
-      const prevH = sizeRef.current.H;
       sizeRef.current = { W, H };
       canvas.width = W * dpr;
       canvas.height = H * dpr;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      for (const m of starsRef.current) {
-        if (m.x === 0 && m.y === 0) {
-          m.x = W * 0.5 + m.ox * W * 0.76;
-          m.y = H * 0.49 + m.oy * H * 0.72;
-        } else if (prevW > 0 && prevH > 0) {
-          m.x = (m.x / prevW) * W;
-          m.y = (m.y / prevH) * H;
-        }
-      }
     };
 
     resize();
     const ro = new ResizeObserver(resize);
     ro.observe(wrap);
 
-    const w2s = (wx: number, wy: number, z = 1) => {
-      const { W, H } = sizeRef.current;
-      const cam = camRef.current;
-      const mouse = mouseRef.current;
-      const parX = mouse.x > 0 ? (mouse.x / W - 0.5) * 16 * z : 0;
-      const parY = mouse.y > 0 ? (mouse.y / H - 0.5) * 12 * z : 0;
-      return {
-        x: (wx - W * 0.5 - cam.x) * cam.zoom + W * 0.5 + parX,
-        y: (wy - H * 0.5 - cam.y) * cam.zoom + H * 0.5 + parY,
-      };
+    const drawGlowing3DRings = (t: number, dayNow: boolean, pass: "back" | "front") => {
+      for (const rg of GLOWING_RINGS) {
+        const spin = t * rg.speed;
+        const glowRgb = dayNow
+          ? rg.tone === "champagne"
+            ? "246, 238, 222"
+            : "226, 234, 244"
+          : rg.tone === "champagne"
+            ? "220, 210, 192"
+            : "182, 196, 214";
+        const coreRgb = dayNow
+          ? "255, 253, 248"
+          : rg.tone === "champagne"
+            ? "252, 247, 236"
+            : "236, 243, 252";
+        const baseAlpha = pass === "front" ? (dayNow ? 0.66 : 0.48) : dayNow ? 0.22 : 0.15;
+
+        ctx.save();
+        ctx.globalCompositeOperation = "lighter";
+
+        const strokeSubpath = (isCompanion: boolean) => {
+          for (let i = 0; i < rg.steps; i += 1) {
+            if (rg.profile === "segmented" && i % 6 === 5) continue;
+            const th0 = (i / rg.steps) * Math.PI * 2;
+            const th1 = ((i + 1) / rg.steps) * Math.PI * 2;
+            const r0 = isCompanion
+              ? rg.rad - rg.companionGap
+              : mechanicalRadius(th0, rg.rad, rg.profile, rg.teeth, rg.toothH);
+            const r1 = isCompanion
+              ? rg.rad - rg.companionGap
+              : mechanicalRadius(th1, rg.rad, rg.profile, rg.teeth, rg.toothH);
+
+            const w0 = ring3DCoord(th0, r0, rg.tiltX, rg.tiltZ, spin);
+            const w1 = ring3DCoord(th1, r1, rg.tiltX, rg.tiltZ, spin);
+            const p0 = projectPoint(w0.x, w0.y, w0.z);
+            const p1 = projectPoint(w1.x, w1.y, w1.z);
+            const midZ = (p0.z2 + p1.z2) * 0.5;
+            if (pass === "back" && midZ <= 0) continue;
+            if (pass === "front" && midZ > 0) continue;
+
+            const shimmerWave = 0.82 + 0.28 * Math.sin(th0 * 2 - t * 1.6);
+            const a = baseAlpha * (isCompanion ? 0.78 : 1) * shimmerWave;
+            const sc = (p0.scale + p1.scale) * 0.5;
+
+            // Wide soft bloom halo
+            ctx.strokeStyle = `rgba(${glowRgb}, ${a * 0.25})`;
+            ctx.lineWidth = (isCompanion ? 3.1 : 4.1) * sc;
+            ctx.beginPath();
+            ctx.moveTo(p0.sx, p0.sy);
+            ctx.lineTo(p1.sx, p1.sy);
+            ctx.stroke();
+
+            // Crisp glowing filament core
+            ctx.strokeStyle = `rgba(${coreRgb}, ${Math.min(0.95, a * 1.12)})`;
+            ctx.lineWidth = (isCompanion ? 0.72 : 0.92) * sc;
+            ctx.beginPath();
+            ctx.moveTo(p0.sx, p0.sy);
+            ctx.lineTo(p1.sx, p1.sy);
+            ctx.stroke();
+
+            if (!isCompanion && rg.ticks > 0 && i % Math.max(1, Math.round(rg.steps / rg.ticks)) === 0) {
+              const wi = ring3DCoord(th0, rg.rad - rg.companionGap, rg.tiltX, rg.tiltZ, spin);
+              const pi = projectPoint(wi.x, wi.y, wi.z);
+              ctx.strokeStyle = `rgba(${coreRgb}, ${a * 0.72})`;
+              ctx.lineWidth = 0.75 * sc;
+              ctx.beginPath();
+              ctx.moveTo(pi.sx, pi.sy);
+              ctx.lineTo(p0.sx, p0.sy);
+              ctx.stroke();
+            }
+          }
+        };
+
+        strokeSubpath(false);
+        if (rg.companionGap > 0) strokeSubpath(true);
+        ctx.restore();
+      }
     };
 
     let rafId = 0;
@@ -1100,279 +1592,118 @@ export function StarSeaCanvas({
       const t = timeRef.current;
       const { W, H } = sizeRef.current;
       const cam = camRef.current;
-      const mouse = mouseRef.current;
       const stars = starsRef.current;
       const edges = edgesRef.current;
-      const dragNode = dragNodeRef.current;
       const selId = selectedIdRef.current;
       const dayNow = isDayRef.current;
-      const fieldStars = fieldStarsRef.current || [];
+      const dustStars = dustRef.current || [];
+      const nebulae = nebulaRef.current || [];
 
-      // Physics step
-      if (flyModeRef.current) {
-        for (const m of stars) {
-          if (dragNode && dragNode.id === m.id) continue;
-          const tx = W * 0.5 + m.ox * W * 0.76;
-          const ty = H * 0.49 + m.oy * H * 0.72;
-          m.x += (tx - m.x) * 0.08;
-          m.y += (ty - m.y) * 0.08;
-        }
-      } else {
-        const starMap = new Map(stars.map((s) => [s.id, s]));
-        for (const m of stars) {
-          if (dragNode && dragNode.id === m.id) continue;
-          const ax = W * 0.5 + m.ox * W * 0.76;
-          const ay = H * 0.49 + m.oy * H * 0.72;
-          m.vx += (ax - m.x) * 0.008;
-          m.vy += (ay - m.y) * 0.008;
-          for (const o of stars) {
-            if (o.id === m.id) continue;
-            const dx = m.x - o.x;
-            const dy = m.y - o.y;
-            const d2 = Math.max(550, dx * dx + dy * dy);
-            const f = 1400 / d2;
-            const invD = 1 / Math.sqrt(d2);
-            m.vx += dx * invD * f;
-            m.vy += dy * invD * f;
+      // Smooth camera zoom & 3D orbit motion
+      cam.zoom += (cam.targetZoom - cam.zoom) * 0.14;
+      if (!dragRef.current.active && !pinchRef.current) {
+        if (cam.targetYaw !== null && cam.targetPitch !== null) {
+          let dy = cam.targetYaw - cam.yaw;
+          while (dy > Math.PI) dy -= Math.PI * 2;
+          while (dy < -Math.PI) dy += Math.PI * 2;
+          const dp = cam.targetPitch - cam.pitch;
+          cam.yaw += dy * 0.09;
+          cam.pitch += dp * 0.09;
+          if (Math.abs(dy) < 0.003 && Math.abs(dp) < 0.003) {
+            cam.targetYaw = null;
+            cam.targetPitch = null;
           }
-        }
-        for (const e of edges) {
-          const a = starMap.get(e.a);
-          const b = starMap.get(e.b);
-          if (!a || !b) continue;
-          const dx = b.x - a.x;
-          const dy = b.y - a.y;
-          const dist = Math.max(1, Math.hypot(dx, dy));
-          const f = (dist - 115) * 0.004;
-          if (!(dragNode && dragNode.id === a.id)) {
-            a.vx += (dx / dist) * f;
-            a.vy += (dy / dist) * f;
-          }
-          if (!(dragNode && dragNode.id === b.id)) {
-            b.vx -= (dx / dist) * f;
-            b.vy -= (dy / dist) * f;
-          }
-        }
-        for (const m of stars) {
-          if (dragNode && dragNode.id === m.id) continue;
-          m.vx *= 0.86;
-          m.vy *= 0.86;
-          m.x += m.vx;
-          m.y += m.vy;
+        } else if (Math.abs(cam.velYaw) > 0.0002 || Math.abs(cam.velPitch) > 0.0002) {
+          cam.yaw += cam.velYaw;
+          cam.pitch = Math.max(-1.15, Math.min(1.15, cam.pitch + cam.velPitch));
+          cam.velYaw *= 0.93;
+          cam.velPitch *= 0.93;
+        } else if (autoSpinRef.current) {
+          cam.yaw += 0.0024;
+          cam.pitch = 0.2 + Math.sin(t * 0.3) * 0.07;
         }
       }
 
-      // Inertial coasting after pan release & smooth lerp for programmatic fly-to
-      const isPanningNow = Boolean(panStartRef.current || pinchRef.current);
-      if (!isPanningNow) {
-        const pv = panVelRef.current;
-        if (Math.abs(pv.vx) > 0.08 || Math.abs(pv.vy) > 0.08) {
-          cam.tx += pv.vx;
-          cam.ty += pv.vy;
-          cam.x = cam.tx;
-          cam.y = cam.ty;
-          pv.vx *= 0.9;
-          pv.vy *= 0.9;
-        } else {
-          pv.vx = 0;
-          pv.vy = 0;
-          cam.x += (cam.tx - cam.x) * 0.16;
-          cam.y += (cam.ty - cam.y) * 0.16;
-        }
-      }
-      cam.zoom += (cam.tzoom - cam.zoom) * 0.18;
-
-      // Offscreen static backdrop cache (massive Android WebView FPS boost)
+      // Offscreen static radial gradient backdrop cache
       const curDpr = Math.min(window.devicePixelRatio || 1, 2);
       let cache = bgCacheRef.current;
-      if (
-        !cache ||
-        cache.W !== W ||
-        cache.H !== H ||
-        cache.dpr !== curDpr ||
-        cache.isDay !== dayNow
-      ) {
+      if (!cache || cache.W !== W || cache.H !== H || cache.dpr !== curDpr || cache.isDay !== dayNow) {
         const off = cache?.canvas ?? document.createElement("canvas");
         off.width = W * curDpr;
         off.height = H * curDpr;
         const octx = off.getContext("2d");
         if (octx) {
           octx.setTransform(curDpr, 0, 0, curDpr, 0, 0);
+          const bg = octx.createRadialGradient(
+            W * 0.5,
+            H * 0.48,
+            14,
+            W * 0.5,
+            H * 0.5,
+            Math.max(W, H) * 0.88,
+          );
           if (dayNow) {
-            const bg = octx.createRadialGradient(
-              W * 0.5,
-              H * 0.48,
-              25,
-              W * 0.5,
-              H * 0.5,
-              Math.max(W, H) * 0.78,
-            );
-            bg.addColorStop(0, "#FFFFFF");
-            bg.addColorStop(0.45, "#F9F4E9");
-            bg.addColorStop(1, "#EAE0CE");
-            octx.fillStyle = bg;
-            octx.fillRect(0, 0, W, H);
-
-            octx.strokeStyle = "rgba(176, 140, 82, 0.08)";
-            octx.lineWidth = 0.8;
-            for (let i = 0; i < 36; i += 1) {
-              const a = (i / 36) * Math.PI * 2;
-              octx.beginPath();
-              octx.moveTo(W * 0.5 + Math.cos(a) * 28, H * 0.49 + Math.sin(a) * 28);
-              octx.lineTo(
-                W * 0.5 + Math.cos(a) * Math.max(W, H) * 0.6,
-                H * 0.49 + Math.sin(a) * Math.max(W, H) * 0.6,
-              );
-              octx.stroke();
-            }
+            // 雾光灰玉 (Misty Smoky-Alabaster / Warm Pewter Jade)
+            bg.addColorStop(0, "#6E6A63");
+            bg.addColorStop(0.52, "#868178");
+            bg.addColorStop(1, "#A39D93");
           } else {
-            const bg = octx.createRadialGradient(
-              W * 0.52,
-              H * 0.45,
-              20,
-              W * 0.5,
-              H * 0.5,
-              Math.max(W, H) * 0.82,
-            );
-            bg.addColorStop(0, "#101933");
-            bg.addColorStop(0.55, "#070B17");
-            bg.addColorStop(1, "#03050B");
-            octx.fillStyle = bg;
-            octx.fillRect(0, 0, W, H);
-
-            const neb1 = octx.createRadialGradient(W * 0.62, H * 0.34, 15, W * 0.62, H * 0.34, W * 0.44);
-            neb1.addColorStop(0, "rgba(222, 174, 102, 0.16)");
-            neb1.addColorStop(0.45, "rgba(84, 130, 180, 0.09)");
-            neb1.addColorStop(1, "rgba(0,0,0,0)");
-            octx.fillStyle = neb1;
-            octx.fillRect(0, 0, W, H);
-
-            const neb2 = octx.createRadialGradient(W * 0.28, H * 0.68, 12, W * 0.28, H * 0.68, W * 0.42);
-            neb2.addColorStop(0, "rgba(92, 158, 188, 0.15)");
-            neb2.addColorStop(0.5, "rgba(56, 78, 136, 0.07)");
-            neb2.addColorStop(1, "rgba(0,0,0,0)");
-            octx.fillStyle = neb2;
-            octx.fillRect(0, 0, W, H);
-
-            // Static faint background Milky Way stars (fast crisp fillRect)
-            for (let i = 110; i < fieldStars.length; i += 1) {
-              const s = fieldStars[i];
-              octx.globalAlpha = s.alpha * 0.78;
-              octx.fillStyle = s.color;
-              const d = s.size * 1.4;
-              octx.fillRect(s.x * W - d * 0.5, s.y * H - d * 0.5, d, d);
-            }
-            octx.globalAlpha = 1;
+            // Deep Celestial Abyss
+            bg.addColorStop(0, "#101830");
+            bg.addColorStop(0.54, "#070B16");
+            bg.addColorStop(1, "#020409");
           }
+          octx.fillStyle = bg;
+          octx.fillRect(0, 0, W, H);
           cache = { canvas: off, W, H, dpr: curDpr, isDay: dayNow };
           bgCacheRef.current = cache;
         }
       }
 
       ctx.clearRect(0, 0, W, H);
-      if (cache) {
-        ctx.drawImage(cache.canvas, 0, 0, W, H);
-      }
+      if (cache) ctx.drawImage(cache.canvas, 0, 0, W, H);
 
-      if (dayNow) {
-        const parX = mouse.x > 0 ? (mouse.x / W - 0.5) * 10 : 0;
-        const parY = mouse.y > 0 ? (mouse.y / H - 0.5) * 8 : 0;
-        drawTiltedHorologyDial(
-          ctx,
-          W * 0.14 + parX,
-          H * 0.54 + parY,
-          Math.min(W, H) * 0.4,
-          0.68,
-          1.0,
-          -0.34,
-          t * 0.08,
-          0.38,
-        );
-        drawTiltedHorologyDial(
-          ctx,
-          W * 0.87 - parX,
-          H * 0.46 - parY,
-          Math.min(W, H) * 0.38,
-          0.66,
-          1.0,
-          0.32,
-          -t * 0.06 + 1.2,
-          0.38,
-        );
-
-        for (let i = 0; i < 42 && i < fieldStars.length; i += 1) {
-          const s = fieldStars[i];
-          const sx = (s.x * W + Math.sin(t * 0.4 + i) * 6 + W) % W;
-          const sy = (s.y * H - t * 4 * s.z + H * 20) % H;
-          ctx.globalAlpha = 0.28 * (0.5 + 0.5 * Math.sin(t + i));
-          ctx.fillStyle = "#C48E3A";
-          const d = s.size * 1.4;
-          ctx.fillRect(sx, sy, d, d);
-        }
-        ctx.globalAlpha = 1;
-      } else {
-        const c = w2s(W * 0.5, H * 0.49, 0.4);
+      // Night 3D Volumetric Nebula Clouds
+      if (!dayNow) {
         ctx.save();
-        ctx.strokeStyle = "rgba(216, 186, 122, 0.12)";
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.arc(c.x, c.y, Math.min(W, H) * 0.46 * cam.zoom, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.restore();
-
-        // Only 110 brighter parallax twinkling stars per frame via crisp fillRect
-        const parX = mouse.x > 0 ? (mouse.x / W - 0.5) * 18 : 0;
-        const parY = mouse.y > 0 ? (mouse.y / H - 0.5) * 12 : 0;
-        const twLim = Math.min(110, fieldStars.length);
-        for (let i = 0; i < twLim; i += 1) {
-          const s = fieldStars[i];
-          const sx = (s.x * W + parX * s.z - cam.x * 0.35 * s.z + W * 2) % W;
-          const sy = (s.y * H + parY * s.z - cam.y * 0.35 * s.z + H * 2) % H;
-          const tw = 0.55 + 0.45 * Math.sin(t * 2.1 + s.phase);
-          ctx.globalAlpha = s.alpha * tw;
-          ctx.fillStyle = s.color;
-          const d = s.size * 1.65;
-          ctx.fillRect(sx - d * 0.5, sy - d * 0.5, d, d);
-        }
-        ctx.globalAlpha = 1;
-
-        const meteors = meteorsRef.current;
-        if (meteors.length < 2 && Math.random() < 0.016) {
-          const fromLeft = Math.random() < 0.65;
-          meteors.push({
-            x: W * (fromLeft ? 0.1 + Math.random() * 0.45 : 0.45 + Math.random() * 0.4),
-            y: H * (0.04 + Math.random() * 0.25),
-            vx: (fromLeft ? 1 : -1) * (5.2 + Math.random() * 2.5),
-            vy: 2.0 + Math.random() * 1.4,
-            life: 1,
-          });
-        }
-        for (let i = meteors.length - 1; i >= 0; i -= 1) {
-          const m = meteors[i];
-          ctx.save();
-          const mg = ctx.createLinearGradient(m.x, m.y, m.x - m.vx * 14, m.y - m.vy * 14);
-          mg.addColorStop(0, `rgba(255, 246, 222, ${m.life})`);
-          mg.addColorStop(0.3, `rgba(186, 220, 255, ${m.life * 0.55})`);
-          mg.addColorStop(1, "rgba(186, 220, 255, 0)");
-          ctx.strokeStyle = mg;
-          ctx.lineWidth = 1.6;
+        ctx.globalCompositeOperation = "lighter";
+        for (const nb of nebulae) {
+          const np = projectPoint(nb.x, nb.y, nb.z);
+          const nr = nb.r * np.scale * 1.3;
+          const ng = ctx.createRadialGradient(np.sx, np.sy, 2, np.sx, np.sy, nr);
+          ng.addColorStop(
+            0,
+            nb.tone === 0 ? "rgba(210,192,162,0.055)" : "rgba(110,142,196,0.06)",
+          );
+          ng.addColorStop(1, "rgba(0,0,0,0)");
+          ctx.fillStyle = ng;
           ctx.beginPath();
-          ctx.moveTo(m.x, m.y);
-          ctx.lineTo(m.x - m.vx * 14, m.y - m.vy * 14);
-          ctx.stroke();
-          ctx.fillStyle = `rgba(255, 252, 240, ${m.life})`;
-          ctx.beginPath();
-          ctx.arc(m.x, m.y, 1.8, 0, Math.PI * 2);
+          ctx.arc(np.sx, np.sy, nr, 0, Math.PI * 2);
           ctx.fill();
-          ctx.restore();
-          m.x += m.vx;
-          m.y += m.vy;
-          m.life -= 0.022;
-          if (m.life <= 0) meteors.splice(i, 1);
         }
+        ctx.restore();
       }
 
-      // Edges & Connected Stars
+      // Left (Square-Tooth Gear) & Right (Sawtooth Escape) Tilted Flanking Clock Dials
+      drawFlankingClockDials(ctx, W, H, t, dayNow);
+
+      // Back halves (z2 > 0) of the 4 Glowing Low-Saturation 3D Clock Rings
+      drawGlowing3DRings(t, dayNow, "back");
+
+      // 3D Deep-Space Stardust Field
+      for (const d of dustStars) {
+        const p = projectPoint(d.x, d.y, d.z);
+        if (p.sx < -10 || p.sx > W + 10 || p.sy < -10 || p.sy > H + 10) continue;
+        const tw = 0.55 + 0.45 * Math.sin(t * 2.0 + d.phase);
+        ctx.globalAlpha = d.a * tw * 0.78 * (1.1 - p.depthNorm * 0.65);
+        ctx.fillStyle = d.col;
+        ctx.beginPath();
+        ctx.arc(p.sx, p.sy, Math.max(0.35, d.r * p.scale), 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+
+      // Connected set for highlighting
       const connected = new Set<string>();
       if (selId) {
         connected.add(selId);
@@ -1382,294 +1713,179 @@ export function StarSeaCanvas({
         }
       }
 
-      const starMap = starMapRef.current;
-      const gold = dayNow ? "#9C6E27" : "#E6C584";
-      const conflictCol = dayNow ? "#B23232" : "#E57F62";
-      const silver = dayNow ? "#1D4E89" : "#90BFE3";
-      const emoCol = dayNow ? "#226B5E" : "#7FC2AA";
+      // Project all stars + central glowing core at (0, 0, 0) for accurate Z-sorting
+      type QueueItem =
+        | { isCore: true; z2: number; p: Projected3D }
+        | { isCore: false; z2: number; s: CanvasStar; p: Projected3D };
 
+      const projMap = new Map<string, { s: CanvasStar; p: Projected3D }>();
+      const queue: QueueItem[] = [];
+
+      const coreProj = projectPoint(0, 0, 0);
+      queue.push({ isCore: true, z2: coreProj.z2, p: coreProj });
+
+      for (const s of stars) {
+        const p = projectPoint(s.wx, s.wy, s.wz);
+        projMap.set(s.id, { s, p });
+        queue.push({ isCore: false, z2: p.z2, s, p });
+      }
+      queue.sort((a, b) => b.z2 - a.z2);
+
+      // 3D Geodesic Curved Constellation Filaments
+      const dense = stars.length > 36;
       for (let idx = 0; idx < edges.length; idx += 1) {
         const e = edges[idx];
-        const ma = starMap.get(e.a);
-        const mb = starMap.get(e.b);
-        if (!ma || !mb) continue;
-        const pa = w2s(ma.x, ma.y, ma.z);
-        const pb = w2s(mb.x, mb.y, mb.z);
+        const ia = projMap.get(e.a);
+        const ib = projMap.get(e.b);
+        if (!ia || !ib) continue;
         const hot = !selId || e.a === selId || e.b === selId;
+        const avgD = (ia.p.depthNorm + ib.p.depthNorm) * 0.5;
+        const alpha =
+          (selId ? (hot ? 0.72 : 0.06) : dense ? 0.16 : 0.26) *
+          Math.max(0.25, 1.1 - avgD * 0.75);
+
+        const pm = projectPoint(
+          (ia.s.wx + ib.s.wx) * 0.54,
+          (ia.s.wy + ib.s.wy) * 0.54,
+          (ia.s.wz + ib.s.wz) * 0.54,
+        );
 
         ctx.save();
-        ctx.globalAlpha = hot ? (selId ? 0.9 : 0.36) : 0.07;
-        ctx.beginPath();
-        ctx.moveTo(pa.x, pa.y);
-        ctx.lineTo(pb.x, pb.y);
         if (e.kind === "conflict") {
           ctx.setLineDash([4, 4]);
-          ctx.strokeStyle = conflictCol;
+          ctx.strokeStyle = `rgba(248, 128, 138, ${alpha * 1.15})`;
         } else if (e.kind === "entity") {
-          ctx.strokeStyle = silver;
+          ctx.strokeStyle = `rgba(176, 210, 242, ${alpha})`;
         } else if (e.kind === "emotional" || e.kind === "metaphor") {
-          ctx.strokeStyle = emoCol;
+          ctx.strokeStyle = `rgba(232, 198, 214, ${alpha})`;
         } else {
-          ctx.strokeStyle = gold;
+          ctx.strokeStyle = `rgba(232, 222, 204, ${alpha})`;
         }
-        ctx.lineWidth = selId && hot ? 1.6 : 1;
+        ctx.lineWidth = selId && hot ? 1.35 : 0.7;
+        ctx.beginPath();
+        ctx.moveTo(ia.p.sx, ia.p.sy);
+        ctx.quadraticCurveTo(pm.sx, pm.sy, ib.p.sx, ib.p.sy);
         ctx.stroke();
         ctx.restore();
-
-        if (hot && (e.kind === "causal" || e.kind === "conflict")) {
-          const prog = (t * 0.45 + idx * 0.19) % 1;
-          ctx.fillStyle = e.kind === "conflict" ? conflictCol : gold;
-          ctx.beginPath();
-          ctx.arc(pa.x + (pb.x - pa.x) * prog, pa.y + (pb.y - pa.y) * prog, 2.2, 0, Math.PI * 2);
-          ctx.fill();
-        }
       }
 
-      // Nodes
-      for (const m of stars) {
-        const pos = w2s(m.x, m.y, m.z);
-        const isSel = selId === m.id;
-        const dim = Boolean(selId && !connected.has(m.id));
-        const visualR = m.dormant ? (isSel ? 7.8 : m.r) : (isSel ? m.r * 1.12 : m.r);
-        const breathe = 1 + 0.09 * Math.sin(t * 2.2 + m.seed);
+      // Render Z-sorted Central Glowing Core + Real Optical Breathing Memory Stars
+      for (const item of queue) {
+        if (item.isCore) {
+          drawGlowingCenterCore(ctx, item.p, t, dayNow);
+          continue;
+        }
+        const { s, p } = item;
+        const isSel = selId === s.id;
+        const isConn = Boolean(selId && connected.has(s.id));
+        const dim = Boolean(selId && !isConn);
+        const pal = opticalStarPalette(s.dormant && isSel ? "plate" : s.kind, s.dormant && !isSel);
+        const R = s.r * p.scale * (isSel ? 1.48 : 1);
+        const gentleRot =
+          Math.sin(t * 0.45 + s.seed) * 0.08 + (s.kind === "plate" ? 0 : t * s.rotDrift * 0.25);
 
         ctx.save();
-        ctx.globalAlpha = dim ? 0.14 : m.dormant && !isSel ? (dayNow ? 0.45 : 0.34) : 1;
+        const depthAlpha = s.dormant && !isSel ? 0.42 : Math.max(0.28, 1.16 - p.depthNorm * 0.72);
+        ctx.globalAlpha = dim ? 0.16 : Math.min(1, depthAlpha);
 
-        if (m.kind === "state") {
-          const beamRgb = dayNow ? "201, 42, 53" : "255, 76, 94";
-          const beamAlpha = isSel ? 0.42 : 0.28;
-
-          const mistR = visualR * (isSel ? 4.8 : 3.8) * breathe;
-          const mist = ctx.createRadialGradient(pos.x, pos.y, 1, pos.x, pos.y, mistR);
-          mist.addColorStop(0, `rgba(${beamRgb}, ${isSel ? 0.38 : 0.24})`);
-          mist.addColorStop(0.45, `rgba(${beamRgb}, 0.09)`);
-          mist.addColorStop(1, `rgba(${beamRgb}, 0)`);
-          ctx.fillStyle = mist;
-          ctx.beginPath();
-          ctx.arc(pos.x, pos.y, mistR, 0, Math.PI * 2);
-          ctx.fill();
-
-          const rot = Math.sin(t * 0.35 + m.seed) * 0.18 + 0.25;
-          drawSoftLightBeam(ctx, pos.x, pos.y, visualR * breathe, rot, beamRgb, beamAlpha);
-          drawSoftLightBeam(ctx, pos.x, pos.y, visualR * breathe, rot + Math.PI * 0.5, beamRgb, beamAlpha * 0.85);
-          drawSoftLightBeam(ctx, pos.x, pos.y, visualR * 0.72 * breathe, rot + Math.PI * 0.25, beamRgb, beamAlpha * 0.45);
-
-          const cr = visualR * 0.74;
-          const cg = ctx.createRadialGradient(pos.x - cr * 0.2, pos.y - cr * 0.2, 0.5, pos.x, pos.y, cr);
-          cg.addColorStop(0, dayNow ? "#FF8E96" : "#FFD6DA");
-          cg.addColorStop(0.45, dayNow ? "#E0434E" : "#FF5163");
-          cg.addColorStop(1, dayNow ? "#A81E29" : "#D92638");
-          ctx.fillStyle = cg;
-          ctx.beginPath();
-          ctx.arc(pos.x, pos.y, cr, 0, Math.PI * 2);
-          ctx.fill();
-
-          if (dayNow) {
-            ctx.strokeStyle = "#A81E29";
-            ctx.lineWidth = 1.1;
-            ctx.stroke();
+        if (s.kind === "box" && !s.dormant) {
+          const subCount = Math.min(4, Math.max(2, s.rawBoxNodes?.length || 3));
+          for (let k = 0; k < subCount; k += 1) {
+            const sa = k * 2.399 + s.seed + t * 0.22;
+            const sp = projectPoint(
+              s.wx + Math.cos(sa) * 0.046,
+              s.wy + Math.sin(sa * 1.3) * 0.028,
+              s.wz + Math.sin(sa) * 0.046,
+            );
+            drawRealOpticalStar(ctx, sp.sx, sp.sy, R * 0.44, pal, sp.depthNorm, t, s.seed + k * 1.7, {
+              longMul: 2.8,
+              shortMul: 2.0,
+              veilMul: 3.1,
+            });
           }
-        } else {
-          let fillMain: string;
-          let fillHighlight: string;
-          let rimCol: string;
-          let glowCol: string;
-
-          if (dayNow) {
-            if (m.dormant && !isSel) {
-              fillMain = "#7A6F5E";
-              fillHighlight = "#A89B86";
-              rimCol = "#8D7B60";
-              glowCol = "rgba(130,115,92,0.18)";
-            } else if (m.dormant && isSel) {
-              fillMain = "#D68924";
-              fillHighlight = "#FFF4DC";
-              rimCol = "#9C6E27";
-              glowCol = "rgba(214,137,36,0.45)";
-            } else if (m.kind === "impression") {
-              fillMain = "#B85A6B";
-              fillHighlight = "#E89AA7";
-              rimCol = "#B68A42";
-              glowCol = "rgba(184,90,107,0.26)";
-            } else if (m.kind === "anchor") {
-              fillMain = "#C9525E";
-              fillHighlight = "#F6A2AA";
-              rimCol = "#B68A42";
-              glowCol = "rgba(201,82,94,0.28)";
-            } else if (m.kind === "plate" || m.kind === "worry") {
-              fillMain = "#1D4E89";
-              fillHighlight = "#4B86C9";
-              rimCol = "#B68A42";
-              glowCol = "rgba(29,78,137,0.22)";
-            } else if (m.kind === "daily") {
-              fillMain = "#226B5E";
-              fillHighlight = "#4CA393";
-              rimCol = "#B68A42";
-              glowCol = "rgba(34,107,94,0.22)";
-            } else {
-              fillMain = "#C47D27";
-              fillHighlight = "#F0BA68";
-              rimCol = "#8F5B1B";
-              glowCol = "rgba(196,125,39,0.24)";
-            }
-          } else {
-            if (m.dormant && !isSel) {
-              fillMain = "#7E8AA6";
-              fillHighlight = "#C6CFE2";
-              rimCol = "#9BAFD9";
-              glowCol = "rgba(155,175,215,0.24)";
-            } else if (m.dormant && isSel) {
-              fillMain = "#F3CD80";
-              fillHighlight = "#FFFDF2";
-              rimCol = "#F6D488";
-              glowCol = "rgba(246,212,136,0.68)";
-            } else if (m.kind === "impression") {
-              fillMain = "#FDE8EC";
-              fillHighlight = "#F2B5C1";
-              rimCol = "#F2B5C1";
-              glowCol = "rgba(242,181,193,0.62)";
-            } else if (m.kind === "anchor") {
-              fillMain = "#FFF3E8";
-              fillHighlight = "#F7AF99";
-              rimCol = "#F7AF99";
-              glowCol = "rgba(247,175,153,0.64)";
-            } else if (m.kind === "worry" || m.kind === "daily" || m.kind === "plate") {
-              fillMain = "#F4FAFF";
-              fillHighlight = "#90BFE3";
-              rimCol = "#90BFE3";
-              glowCol = "rgba(144,191,227,0.55)";
-            } else {
-              fillMain = "#FFFDF6";
-              fillHighlight = "#E6C584";
-              rimCol = "#E6C584";
-              glowCol = "rgba(230,197,132,0.65)";
-            }
-          }
-
-          const glowR = visualR * (isSel ? 4.4 : m.dormant ? 2.1 : 2.9) * breathe;
-          const g = ctx.createRadialGradient(pos.x, pos.y, 1, pos.x, pos.y, glowR);
-          g.addColorStop(0, glowCol);
-          g.addColorStop(1, "rgba(0,0,0,0)");
-          ctx.fillStyle = g;
-          ctx.beginPath();
-          ctx.arc(pos.x, pos.y, glowR, 0, Math.PI * 2);
-          ctx.fill();
-
-          if (m.kind === "plate") {
-            const d = visualR * (isSel ? 1.55 : 1.32);
-            ctx.strokeStyle = rimCol;
-            ctx.lineWidth = 1.4;
-            ctx.beginPath();
-            ctx.moveTo(pos.x, pos.y - d);
-            ctx.lineTo(pos.x + d, pos.y);
-            ctx.lineTo(pos.x, pos.y + d);
-            ctx.lineTo(pos.x - d, pos.y);
-            ctx.closePath();
-            ctx.stroke();
-          } else if (m.kind === "impression") {
-            ctx.save();
-            ctx.strokeStyle = dayNow ? "rgba(184,90,107,0.55)" : "rgba(242,181,193,0.62)";
-            ctx.lineWidth = m.isAnnual ? 1.25 : 0.95;
-            ctx.beginPath();
-            ctx.arc(pos.x, pos.y, visualR * 1.45, 0, Math.PI * 2);
-            ctx.stroke();
-            if (m.isAnnual) {
-              ctx.strokeStyle = dayNow ? "rgba(182,138,66,0.5)" : "rgba(230,197,132,0.55)";
-              ctx.lineWidth = 0.85;
-              ctx.beginPath();
-              ctx.arc(pos.x, pos.y, visualR * 2.05, 0, Math.PI * 2);
-              ctx.stroke();
-            }
-            ctx.restore();
-          } else if (m.kind === "anchor") {
-            const orbitAng = t * 0.7 + m.seed;
-            const orbitR = visualR * 1.55;
-            const ox = pos.x + Math.cos(orbitAng) * orbitR;
-            const oy = pos.y + Math.sin(orbitAng) * orbitR;
-            ctx.save();
-            ctx.strokeStyle = dayNow ? "rgba(201,82,94,0.4)" : "rgba(247,175,153,0.45)";
-            ctx.lineWidth = 0.8;
-            ctx.beginPath();
-            ctx.arc(pos.x, pos.y, orbitR, 0, Math.PI * 2);
-            ctx.stroke();
-            ctx.fillStyle = fillHighlight;
-            ctx.beginPath();
-            ctx.arc(ox, oy, Math.max(2.1, visualR * 0.34), 0, Math.PI * 2);
-            ctx.fill();
-            ctx.restore();
-          } else if (m.kind === "box") {
-            const satCount = Math.min(4, Math.max(1, m.rawBoxNodes?.length || 2));
-            for (let k = 0; k < satCount; k += 1) {
-              const ang = t * 0.85 + k * ((Math.PI * 2) / satCount) + m.seed;
-              ctx.fillStyle = rimCol;
-              ctx.beginPath();
-              ctx.arc(
-                pos.x + Math.cos(ang) * visualR * 1.9,
-                pos.y + Math.sin(ang) * visualR * 1.9,
-                1.75,
-                0,
-                Math.PI * 2,
-              );
-              ctx.fill();
-            }
-          }
-
-          const cr = isSel ? visualR * 0.86 : visualR * 0.68;
-          const cg = ctx.createRadialGradient(
-            pos.x - cr * 0.28,
-            pos.y - cr * 0.28,
-            0.5,
-            pos.x,
-            pos.y,
-            cr,
+          drawRealOpticalStar(ctx, p.sx, p.sy, R * 0.96, pal, p.depthNorm, t, s.seed, {
+            longMul: 3.8,
+            shortMul: 2.7,
+            diag: true,
+            rot: gentleRot,
+          });
+        } else if (s.kind === "anchor") {
+          const ang = t * 0.85 + s.seed;
+          const off = 0.038;
+          const q1 = projectPoint(
+            s.wx + Math.cos(ang) * off,
+            s.wy + Math.sin(ang) * off * 0.4,
+            s.wz + Math.sin(ang) * off * 0.85,
           );
-          cg.addColorStop(0, fillHighlight);
-          cg.addColorStop(1, fillMain);
-          ctx.fillStyle = cg;
-          ctx.beginPath();
-          ctx.arc(pos.x, pos.y, cr, 0, Math.PI * 2);
-          ctx.fill();
-
-          if (dayNow) {
-            ctx.strokeStyle = rimCol;
-            ctx.lineWidth = 1.25;
-            ctx.stroke();
-          } else if (isSel || (!m.dormant && visualR >= 7.2)) {
-            const arm = isSel ? visualR * 2.5 : visualR * 1.75;
-            ctx.strokeStyle = "rgba(255, 248, 226, 0.85)";
-            ctx.lineWidth = isSel ? 1.15 : 0.75;
-            ctx.beginPath();
-            ctx.moveTo(pos.x - arm, pos.y);
-            ctx.lineTo(pos.x + arm, pos.y);
-            ctx.moveTo(pos.x, pos.y - arm);
-            ctx.lineTo(pos.x, pos.y + arm);
-            ctx.stroke();
-          }
+          const q2 = projectPoint(
+            s.wx - Math.cos(ang) * off,
+            s.wy - Math.sin(ang) * off * 0.4,
+            s.wz - Math.sin(ang) * off * 0.85,
+          );
+          drawRealOpticalStar(ctx, q1.sx, q1.sy, R * 0.82, pal, q1.depthNorm, t, s.seed, {
+            longMul: 3.4,
+            shortMul: 2.4,
+          });
+          drawRealOpticalStar(
+            ctx,
+            q2.sx,
+            q2.sy,
+            R * 0.58,
+            opticalStarPalette("impression"),
+            q2.depthNorm,
+            t,
+            s.seed + 2.0,
+            { longMul: 3.0, shortMul: 2.1 },
+          );
+        } else {
+          drawRealOpticalStar(ctx, p.sx, p.sy, R, pal, p.depthNorm, t, s.seed, {
+            longMul: s.kind === "plate" ? 4.3 : s.dormant && !isSel ? 2.1 : 3.5,
+            shortMul: s.kind === "plate" ? 3.0 : s.dormant && !isSel ? 1.5 : 2.45,
+            diag: s.kind === "plate" || s.kind === "impression" || s.kind === "state",
+            rot: gentleRot,
+          });
         }
 
+        // Smart depth-decluttered labels (always shows selected/connected, shows all when <= 36 stars or zoomed in)
         if (showLabelsRef.current) {
-          const shortLabel = m.title.length > 15 ? `${m.title.slice(0, 15)}…` : m.title;
-          ctx.font = isSel
-            ? "600 12px Georgia, 'Songti SC', serif"
-            : m.dormant
-              ? "400 10px sans-serif"
-              : "500 11px sans-serif";
-          ctx.fillStyle = isSel
-            ? dayNow
-              ? "#181512"
-              : "#FAF3E4"
-            : m.dormant
-              ? dayNow
-                ? "rgba(60, 52, 42, 0.56)"
-                : "rgba(200, 212, 232, 0.52)"
-              : dayNow
-                ? "rgba(28, 24, 20, 0.84)"
-                : "rgba(238, 228, 208, 0.76)";
-          ctx.fillText(shortLabel, pos.x + visualR + 9, pos.y + 3.5);
+          const showThisLabel =
+            isSel ||
+            isConn ||
+            (!dense && !s.dormant) ||
+            (s.kind === "plate" && p.depthNorm < 0.62) ||
+            ((s.kind === "impression" || s.kind === "anchor" || s.kind === "state") &&
+              p.depthNorm < 0.4) ||
+            (cam.zoom > 1.32 && p.depthNorm < 0.44 && !s.dormant);
+
+          if (showThisLabel) {
+            const shortLabel = s.title.length > 15 ? `${s.title.slice(0, 15)}…` : s.title;
+            ctx.font = isSel
+              ? "600 12px Georgia, 'Songti SC', serif"
+              : s.dormant
+                ? "400 10px sans-serif"
+                : "500 11px sans-serif";
+            ctx.textAlign = "center";
+            const ly = p.sy + R * 2.0 + 11;
+            if (dayNow) {
+              ctx.strokeStyle = "rgba(68, 64, 58, 0.68)";
+              ctx.lineWidth = 2.4;
+              ctx.strokeText(shortLabel, p.sx, ly);
+              ctx.fillStyle = "#FFFDF8";
+            } else {
+              ctx.fillStyle = isSel
+                ? "#FFF8EB"
+                : s.dormant
+                  ? "rgba(200, 212, 232, 0.56)"
+                  : "rgba(232, 225, 212, 0.84)";
+            }
+            ctx.fillText(shortLabel, p.sx, ly);
+          }
         }
         ctx.restore();
       }
+
+      // Front halves (z2 <= 0) of the 4 Glowing Low-Saturation 3D Clock Rings
+      drawGlowing3DRings(t, dayNow, "front");
 
       rafId = requestAnimationFrame(draw);
     };
@@ -1680,23 +1896,25 @@ export function StarSeaCanvas({
       cancelAnimationFrame(rafId);
       ro.disconnect();
     };
-  }, [isFullscreen]);
+  }, [isFullscreen, projectPoint]);
 
-  // Pointer helpers (attached cleanly to canvas)
-  const hitTest = useCallback((sx: number, sy: number): CanvasStar | null => {
-    const { W, H } = sizeRef.current;
-    const cam = camRef.current;
-    const mouse = mouseRef.current;
-    for (let i = starsRef.current.length - 1; i >= 0; i -= 1) {
-      const m = starsRef.current[i];
-      const parX = mouse.x > 0 ? (mouse.x / W - 0.5) * 16 * m.z : 0;
-      const parY = mouse.y > 0 ? (mouse.y / H - 0.5) * 12 * m.z : 0;
-      const px = (m.x - W * 0.5 - cam.x) * cam.zoom + W * 0.5 + parX;
-      const py = (m.y - H * 0.5 - cam.y) * cam.zoom + H * 0.5 + parY;
-      if (Math.hypot(sx - px, sy - py) < m.r + 16) return m;
-    }
-    return null;
-  }, []);
+  // 3D Hit-test (picks closest front-facing star)
+  const hitTest = useCallback(
+    (sx: number, sy: number): CanvasStar | null => {
+      let best: CanvasStar | null = null;
+      let bestScore = Infinity;
+      for (const m of starsRef.current) {
+        const p = projectPoint(m.wx, m.wy, m.wz);
+        const d = Math.hypot(sx - p.sx, sy - p.sy);
+        if (d < 24 && d + p.depthNorm * 6 < bestScore) {
+          best = m;
+          bestScore = d + p.depthNorm * 6;
+        }
+      }
+      return best;
+    },
+    [projectPoint],
+  );
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -1708,102 +1926,52 @@ export function StarSeaCanvas({
     if (pointersRef.current.size >= 2) {
       const pts = Array.from(pointersRef.current.values());
       const dist = Math.hypot(pts[1].sx - pts[0].sx, pts[1].sy - pts[0].sy);
-      const cx = (pts[0].sx + pts[1].sx) * 0.5;
-      const cy = (pts[0].sy + pts[1].sy) * 0.5;
-      dragNodeRef.current = null;
-      panStartRef.current = null;
+      dragRef.current.active = false;
       movedRef.current = true;
       pinchRef.current = {
         dist: Math.max(10, dist),
-        cx,
-        cy,
         startZoom: camRef.current.zoom,
-        startCamX: camRef.current.x,
-        startCamY: camRef.current.y,
       };
       return;
     }
 
     movedRef.current = false;
-    panVelRef.current = { vx: 0, vy: 0, lastSx: sx, lastSy: sy, lastTime: performance.now() };
-    if (e.pointerType !== "mouse") {
-      mouseRef.current = { x: -999, y: -999 };
-    }
-    const hit = hitTest(sx, sy);
-    if (hit && !flyModeRef.current) {
-      dragNodeRef.current = hit;
-    } else {
-      panStartRef.current = {
-        sx,
-        sy,
-        cx: camRef.current.x,
-        cy: camRef.current.y,
-      };
-    }
+    camRef.current.targetYaw = null;
+    camRef.current.targetPitch = null;
+    dragRef.current = { active: true, lastSx: sx, lastSy: sy };
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
-    if (e.pointerType === "mouse" && !panStartRef.current && !dragNodeRef.current) {
-      mouseRef.current = { x: sx, y: sy };
-    }
     if (pointersRef.current.has(e.pointerId)) {
       pointersRef.current.set(e.pointerId, { sx, sy });
     }
 
-    const { W, H } = sizeRef.current;
     const cam = camRef.current;
 
     if (pointersRef.current.size >= 2 && pinchRef.current) {
       const pts = Array.from(pointersRef.current.values());
       const curDist = Math.hypot(pts[1].sx - pts[0].sx, pts[1].sy - pts[0].sy);
-      const curCx = (pts[0].sx + pts[1].sx) * 0.5;
-      const curCy = (pts[0].sy + pts[1].sy) * 0.5;
       const scale = curDist / pinchRef.current.dist;
-      const nextZoom = Math.max(0.45, Math.min(3.0, pinchRef.current.startZoom * scale));
-      const panDx = curCx - pinchRef.current.cx;
-      const panDy = curCy - pinchRef.current.cy;
-      cam.tzoom = nextZoom;
+      const nextZoom = Math.max(0.65, Math.min(2.4, pinchRef.current.startZoom * scale));
+      cam.targetZoom = nextZoom;
       cam.zoom = nextZoom;
-      cam.tx = pinchRef.current.startCamX - panDx / nextZoom;
-      cam.ty = pinchRef.current.startCamY - panDy / nextZoom;
-      cam.x = cam.tx;
-      cam.y = cam.ty;
       movedRef.current = true;
       return;
     }
 
-    if (dragNodeRef.current) {
-      movedRef.current = true;
-      dragNodeRef.current.x = (sx - W * 0.5) / cam.zoom + W * 0.5 + cam.x;
-      dragNodeRef.current.y = (sy - H * 0.5) / cam.zoom + H * 0.5 + cam.y;
-      dragNodeRef.current.vx = 0;
-      dragNodeRef.current.vy = 0;
-    } else if (panStartRef.current) {
-      const dx = sx - panStartRef.current.sx;
-      const dy = sy - panStartRef.current.sy;
-      if (Math.hypot(dx, dy) > 4) movedRef.current = true;
-      // 1:1 direct camera tracking during drag — zero lag!
-      const nx = panStartRef.current.cx - dx / cam.zoom;
-      const ny = panStartRef.current.cy - dy / cam.zoom;
-      const now = performance.now();
-      const dt = Math.max(8, now - panVelRef.current.lastTime);
-      const stepDx = sx - panVelRef.current.lastSx;
-      const stepDy = sy - panVelRef.current.lastSy;
-      const scaleF = 16 / dt / cam.zoom;
-      panVelRef.current = {
-        vx: Math.max(-24, Math.min(24, -stepDx * scaleF)),
-        vy: Math.max(-24, Math.min(24, -stepDy * scaleF)),
-        lastSx: sx,
-        lastSy: sy,
-        lastTime: now,
-      };
-      cam.tx = nx;
-      cam.ty = ny;
-      cam.x = nx;
-      cam.y = ny;
+    if (dragRef.current.active) {
+      const dx = sx - dragRef.current.lastSx;
+      const dy = sy - dragRef.current.lastSy;
+      if (Math.hypot(dx, dy) > 3) movedRef.current = true;
+      dragRef.current.lastSx = sx;
+      dragRef.current.lastSy = sy;
+      cam.velYaw = dx * 0.0065;
+      cam.velPitch = dy * 0.0055;
+      cam.yaw += cam.velYaw;
+      cam.pitch = Math.max(-1.15, Math.min(1.15, cam.pitch + cam.velPitch));
     }
   };
 
@@ -1820,10 +1988,9 @@ export function StarSeaCanvas({
     if (!movedRef.current && !wasPinch) {
       const hit = hitTest(sx, sy);
       if (hit) focusStar(hit);
-      else clearFocus(); // Empty space click ONLY returns to overview — NEVER adds memory!
+      else clearFocus(); // Empty space click ONLY resets focus — NEVER adds memory!
     }
-    dragNodeRef.current = null;
-    panStartRef.current = null;
+    dragRef.current.active = false;
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
@@ -1832,13 +1999,12 @@ export function StarSeaCanvas({
   const handlePointerCancel = (e: React.PointerEvent<HTMLCanvasElement>) => {
     pointersRef.current.delete(e.pointerId);
     if (pointersRef.current.size < 2) pinchRef.current = null;
-    dragNodeRef.current = null;
-    panStartRef.current = null;
+    dragRef.current.active = false;
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     e.preventDefault();
-    adjustZoom(e.deltaY < 0 ? 0.14 : -0.14);
+    adjustZoom(e.deltaY < 0 ? 0.16 : -0.16);
   };
 
   const startInlineEdit = () => {
@@ -2037,30 +2203,15 @@ export function StarSeaCanvas({
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
-            onClick={() => {
-              const next = !flyMode;
-              setFlyMode(next);
-              if (!next) {
-                camRef.current.tx = 0;
-                camRef.current.ty = 0;
-                camRef.current.tzoom = 1;
-              } else if (selectedStar) {
-                const live = starsRef.current.find((x) => x.id === selectedStar.id);
-                if (live) {
-                  camRef.current.tx = live.x - sizeRef.current.W * 0.5;
-                  camRef.current.ty = live.y - sizeRef.current.H * 0.5;
-                  camRef.current.tzoom = 1.48;
-                }
-              }
-            }}
+            onClick={() => setAutoSpin((prev) => !prev)}
             className="mp-btn"
           >
-            {flyMode ? (
-              <Navigation className="w-3.5 h-3.5" strokeWidth={1.35} />
+            {autoSpin ? (
+              <Orbit className="w-3.5 h-3.5" strokeWidth={1.35} />
             ) : (
               <Compass className="w-3.5 h-3.5" strokeWidth={1.35} />
             )}
-            <span>{flyMode ? "交互：飞跃聚焦" : "交互：引力拖曳"}</span>
+            <span>{autoSpin ? "3D 自转：开" : "3D 自转：停"}</span>
           </button>
 
           <button
@@ -2086,10 +2237,10 @@ export function StarSeaCanvas({
             <span>{showLabels ? "隐藏文字" : "显示文字"}</span>
           </button>
 
-          <button type="button" onClick={() => adjustZoom(0.2)} className="mp-btn" title="放大">
+          <button type="button" onClick={() => adjustZoom(0.24)} className="mp-btn" title="放大">
             <Plus className="w-3.5 h-3.5" strokeWidth={1.35} />
           </button>
-          <button type="button" onClick={() => adjustZoom(-0.2)} className="mp-btn" title="缩小">
+          <button type="button" onClick={() => adjustZoom(-0.24)} className="mp-btn" title="缩小">
             <Minus className="w-3.5 h-3.5" strokeWidth={1.35} />
           </button>
           <button type="button" onClick={enterFullscreenPanorama} className="mp-btn">
@@ -2099,7 +2250,7 @@ export function StarSeaCanvas({
         </div>
       </div>
 
-      {/* Star Sea / Horology Stage (portaled to body in fullscreen to avoid shell transform/status-bar clipping) */}
+      {/* 3D Star Sea / Glowing Horology Stage */}
       {(() => {
         const stage = (
           <div
@@ -2115,10 +2266,8 @@ export function StarSeaCanvas({
               onPointerUp={handlePointerUp}
               onPointerCancel={handlePointerCancel}
               onPointerLeave={() => {
-                mouseRef.current = { x: -999, y: -999 };
                 if (pointersRef.current.size === 0) {
-                  dragNodeRef.current = null;
-                  panStartRef.current = null;
+                  dragRef.current.active = false;
                 }
               }}
               onWheel={handleWheel}
@@ -2127,15 +2276,15 @@ export function StarSeaCanvas({
 
             {/* Editorial Top-Left HUD */}
             <div
-              className={`pointer-events-none absolute left-3.5 space-y-0.5 max-w-[46%] ${
+              className={`pointer-events-none absolute left-3.5 space-y-0.5 max-w-[48%] ${
                 isFullscreen ? "mp-fs-hud-top" : "top-3"
               }`}
             >
-              <div className="mp-kicker">
-                {isDay ? "HOROLOGY SANCTUM · 白昼时计" : "CELESTIAL ABYSS · 黑夜星海"}
+              <div className="mp-kicker" style={isDay ? { color: "rgba(252,248,238,0.82)" } : undefined}>
+                {isDay ? "HOROLOGY SANCTUM · 雾光灰玉时计" : "CELESTIAL ORRERY · 3D 发光星穹"}
               </div>
-              <div className="mp-serif text-sm" style={{ color: "var(--mp-ink)" }}>
-                {isDay ? "白玉钟表殿 · 宝石时计" : "黑曜银河 · 深空星群"}
+              <div className="mp-serif text-sm" style={{ color: isDay ? "#FFFDF8" : "var(--mp-ink)" }}>
+                {isDay ? "雾光灰玉 · 发光钟表星仪" : "深空星仪 · 呼吸光学星海"}
               </div>
             </div>
 
@@ -2150,13 +2299,22 @@ export function StarSeaCanvas({
               </span>
             </div>
 
-            {/* Fullscreen Bottom Floating Toolbar (100% clear of top bar & status island) */}
+            {/* Fullscreen Bottom Floating Toolbar */}
             {isFullscreen && (
               <div
                 className="mp-fs-hud-bottom absolute right-3.5 left-3.5 flex flex-wrap items-center justify-end gap-2 pointer-events-none"
                 style={{ zIndex: 20 }}
               >
                 <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setAutoSpin((prev) => !prev)}
+                    className="mp-btn py-1.5 px-3 text-xs"
+                    style={{ background: "var(--mp-surface-solid)" }}
+                  >
+                    <Orbit className="w-3.5 h-3.5" strokeWidth={1.35} />
+                    <span>{autoSpin ? "自转：开" : "自转：停"}</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => setShowArchived((prev) => !prev)}
@@ -2200,346 +2358,347 @@ export function StarSeaCanvas({
               </div>
             )}
 
-        {/* Empty Constellation Banner */}
-        {builtStars.length === 0 && (
-          <div
-            className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center pointer-events-none"
-          >
-            <div
-              className="mp-card max-w-sm space-y-2.5 pointer-events-auto"
-              style={{ backdropFilter: "blur(12px)" }}
-            >
-              <div className="mp-serif text-sm">此座星宫尚无星辰</div>
-              <p className="text-xs leading-relaxed" style={{ color: "var(--mp-muted)" }}>
-                可通过上方「+ 记入星辰」手动种下记忆，或切换至「目录表格 → 一键迁移」梳理过往对话。
-              </p>
-              <div className="pt-1">
-                <button type="button" onClick={onOpenAddModal} className="mp-btn mp-btn-primary">
-                  <Plus className="w-3.5 h-3.5" strokeWidth={1.4} />
-                  <span>记入第一颗星辰</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Floating Translucent Inspector */}
-        {selectedStar && (
-          <div
-            className="absolute bottom-3 left-3 right-3 sm:left-auto sm:w-96 max-h-[82%] overflow-y-auto mp-card space-y-2.5"
-            style={{ backdropFilter: "blur(14px)", boxShadow: "0 10px 30px rgba(0,0,0,0.22)" }}
-          >
-            <div
-              className="flex items-start justify-between gap-2 pb-2"
-              style={{ borderBottom: "1px solid var(--mp-border)" }}
-            >
-              <div className="min-w-0">
-                <div className="mp-serif text-sm truncate" style={{ color: "var(--mp-accent)" }}>
-                  {selectedStar.title}
-                </div>
-                <div className="text-[11px]" style={{ color: "var(--mp-muted)" }}>
-                  {selectedStar.subtitle}
-                </div>
-              </div>
-              <div className="flex items-center gap-1 shrink-0">
-                {selectedStar.kind !== "daily" &&
-                  (selectedStar.kind !== "impression" || Boolean(onSaveImpression)) &&
-                  (selectedStar.kind !== "anchor" || Boolean(onSaveAnchor)) &&
-                  !isEditing && (
-                  <button
-                    type="button"
-                    onClick={startInlineEdit}
-                    className="mp-btn py-1 px-2 text-[11px]"
-                  >
-                    <Edit3 className="w-3 h-3" strokeWidth={1.35} />
-                    <span>修订</span>
-                  </button>
-                )}
-                {selectedStar.kind !== "plate" &&
-                  (selectedStar.kind !== "impression" || Boolean(onDeleteImpression)) &&
-                  (selectedStar.kind !== "anchor" || Boolean(onDeleteAnchor)) &&
-                  !isEditing &&
-                  !confirmDelete && (
-                  <button
-                    type="button"
-                    onClick={() => setConfirmDelete(true)}
-                    className="mp-btn mp-btn-danger py-1 px-2 text-[11px]"
-                  >
-                    <Trash2 className="w-3 h-3" strokeWidth={1.35} />
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={clearFocus}
-                  className="mp-btn py-1 px-1.5 text-[11px]"
-                  title="收起"
+            {/* Empty Constellation Banner */}
+            {builtStars.length === 0 && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center pointer-events-none">
+                <div
+                  className="mp-card max-w-sm space-y-2.5 pointer-events-auto"
+                  style={{ backdropFilter: "blur(12px)" }}
                 >
-                  <X className="w-3.5 h-3.5" strokeWidth={1.35} />
-                </button>
-              </div>
-            </div>
-
-            {confirmDelete && (
-              <div className="mp-subcard flex items-center justify-between gap-2 text-xs">
-                <span style={{ color: "var(--mp-conflict)" }}>确认从记忆宫殿移除此项？</span>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setConfirmDelete(false)}
-                    className="mp-btn py-0.5 px-2 text-[11px]"
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleConfirmDelete}
-                    disabled={saving}
-                    className="mp-btn mp-btn-danger py-0.5 px-2 text-[11px]"
-                  >
-                    {saving ? "移除中" : "确认移除"}
-                  </button>
+                  <div className="mp-serif text-sm">此座星宫尚无星辰</div>
+                  <p className="text-xs leading-relaxed" style={{ color: "var(--mp-muted)" }}>
+                    可通过上方「+ 记入星辰」手动种下记忆，或切换至「目录表格 → 一键迁移」梳理过往对话。
+                  </p>
+                  <div className="pt-1">
+                    <button type="button" onClick={onOpenAddModal} className="mp-btn mp-btn-primary">
+                      <Plus className="w-3.5 h-3.5" strokeWidth={1.4} />
+                      <span>记入第一颗星辰</span>
+                    </button>
+                  </div>
                 </div>
               </div>
             )}
 
-            {isEditing ? (
-              <div className="space-y-2 text-xs">
-                {selectedStar.rawPlate && (
-                  <div>
-                    <div className="text-[11px] mb-1" style={{ color: "var(--mp-muted)" }}>
-                      每行一条常驻铭牌条目（保存时同步重写原生镜像）
+            {/* Floating Translucent Inspector */}
+            {selectedStar && (
+              <div
+                className="absolute bottom-3 left-3 right-3 sm:left-auto sm:w-96 max-h-[82%] overflow-y-auto mp-card space-y-2.5"
+                style={{ backdropFilter: "blur(14px)", boxShadow: "0 10px 30px rgba(0,0,0,0.22)" }}
+              >
+                <div
+                  className="flex items-start justify-between gap-2 pb-2"
+                  style={{ borderBottom: "1px solid var(--mp-border)" }}
+                >
+                  <div className="min-w-0">
+                    <div className="mp-serif text-sm truncate" style={{ color: "var(--mp-accent)" }}>
+                      {selectedStar.title}
                     </div>
-                    <textarea
-                      rows={5}
-                      className="mp-textarea"
-                      value={editPlateLines}
-                      onChange={(e) => setEditPlateLines(e.target.value)}
-                    />
+                    <div className="text-[11px]" style={{ color: "var(--mp-muted)" }}>
+                      {selectedStar.subtitle}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {selectedStar.kind !== "daily" &&
+                      (selectedStar.kind !== "impression" || Boolean(onSaveImpression)) &&
+                      (selectedStar.kind !== "anchor" || Boolean(onSaveAnchor)) &&
+                      !isEditing && (
+                        <button
+                          type="button"
+                          onClick={startInlineEdit}
+                          className="mp-btn py-1 px-2 text-[11px]"
+                        >
+                          <Edit3 className="w-3 h-3" strokeWidth={1.35} />
+                          <span>修订</span>
+                        </button>
+                      )}
+                    {selectedStar.kind !== "plate" &&
+                      (selectedStar.kind !== "impression" || Boolean(onDeleteImpression)) &&
+                      (selectedStar.kind !== "anchor" || Boolean(onDeleteAnchor)) &&
+                      !isEditing &&
+                      !confirmDelete && (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDelete(true)}
+                          className="mp-btn mp-btn-danger py-1 px-2 text-[11px]"
+                        >
+                          <Trash2 className="w-3 h-3" strokeWidth={1.35} />
+                        </button>
+                      )}
+                    <button
+                      type="button"
+                      onClick={clearFocus}
+                      className="mp-btn py-1 px-1.5 text-[11px]"
+                      title="收起"
+                    >
+                      <X className="w-3.5 h-3.5" strokeWidth={1.35} />
+                    </button>
+                  </div>
+                </div>
+
+                {confirmDelete && (
+                  <div className="mp-subcard flex items-center justify-between gap-2 text-xs">
+                    <span style={{ color: "var(--mp-conflict)" }}>确认从记忆宫殿移除此项？</span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDelete(false)}
+                        className="mp-btn py-0.5 px-2 text-[11px]"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleConfirmDelete}
+                        disabled={saving}
+                        className="mp-btn mp-btn-danger py-0.5 px-2 text-[11px]"
+                      >
+                        {saving ? "移除中" : "确认移除"}
+                      </button>
+                    </div>
                   </div>
                 )}
 
-                {selectedStar.rawState && (
-                  <>
-                    <input
-                      className="mp-input"
-                      value={editTitle}
-                      onChange={(e) => setEditTitle(e.target.value)}
-                      placeholder="受约束对象"
-                    />
-                    <textarea
-                      rows={3}
-                      className="mp-textarea"
-                      value={editBody}
-                      onChange={(e) => setEditBody(e.target.value)}
-                      placeholder="当前现状描述"
-                    />
-                    <input
-                      className="mp-input"
-                      value={editAffects}
-                      onChange={(e) => setEditAffects(e.target.value)}
-                      placeholder="影响范围（顿号分隔，如：土豆粉、晚饭推荐）"
-                    />
-                    <input
-                      className="mp-input"
-                      value={editKeywords}
-                      onChange={(e) => setEditKeywords(e.target.value)}
-                      placeholder="触发关键词（顿号分隔）"
-                    />
-                    <div className="grid grid-cols-2 gap-1.5">
-                      <input
-                        type="date"
-                        className="mp-input"
-                        value={editValidUntil}
-                        onChange={(e) => setEditValidUntil(e.target.value)}
-                      />
-                      <select
-                        className="mp-select"
-                        value={editStatus}
-                        onChange={(e) => setEditStatus(e.target.value)}
+                {isEditing ? (
+                  <div className="space-y-2 text-xs">
+                    {selectedStar.rawPlate && (
+                      <div>
+                        <div className="text-[11px] mb-1" style={{ color: "var(--mp-muted)" }}>
+                          每行一条常驻铭牌条目（保存时保留锁定/置顶状态并同步镜像）
+                        </div>
+                        <textarea
+                          rows={5}
+                          className="mp-textarea"
+                          value={editPlateLines}
+                          onChange={(e) => setEditPlateLines(e.target.value)}
+                        />
+                      </div>
+                    )}
+
+                    {selectedStar.rawState && (
+                      <>
+                        <input
+                          className="mp-input"
+                          value={editTitle}
+                          onChange={(e) => setEditTitle(e.target.value)}
+                          placeholder="受约束对象"
+                        />
+                        <textarea
+                          rows={3}
+                          className="mp-textarea"
+                          value={editBody}
+                          onChange={(e) => setEditBody(e.target.value)}
+                          placeholder="当前现状描述"
+                        />
+                        <input
+                          className="mp-input"
+                          value={editAffects}
+                          onChange={(e) => setEditAffects(e.target.value)}
+                          placeholder="影响范围（顿号分隔，如：土豆粉、晚饭推荐）"
+                        />
+                        <input
+                          className="mp-input"
+                          value={editKeywords}
+                          onChange={(e) => setEditKeywords(e.target.value)}
+                          placeholder="触发关键词（顿号分隔）"
+                        />
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <input
+                            type="date"
+                            className="mp-input"
+                            value={editValidUntil}
+                            onChange={(e) => setEditValidUntil(e.target.value)}
+                          />
+                          <select
+                            className="mp-select"
+                            value={editStatus}
+                            onChange={(e) => setEditStatus(e.target.value)}
+                          >
+                            <option value="active">生效中</option>
+                            <option value="suspended">已暂停</option>
+                            <option value="expired">已到期</option>
+                          </select>
+                        </div>
+                      </>
+                    )}
+
+                    {selectedStar.rawBox && (
+                      <>
+                        <input
+                          className="mp-input"
+                          value={editTitle}
+                          onChange={(e) => setEditTitle(e.target.value)}
+                          placeholder="事件盒标题"
+                        />
+                        <textarea
+                          rows={4}
+                          className="mp-textarea"
+                          value={editBody}
+                          onChange={(e) => setEditBody(e.target.value)}
+                          placeholder="核心故事摘要"
+                        />
+                        <input
+                          className="mp-input"
+                          value={editEntities}
+                          onChange={(e) => setEditEntities(e.target.value)}
+                          placeholder="关联实体（顿号分隔）"
+                        />
+                        <select
+                          className="mp-select"
+                          value={editStatus}
+                          onChange={(e) => setEditStatus(e.target.value)}
+                        >
+                          <option value="active">活跃星团</option>
+                          <option value="dormant">休眠档案</option>
+                        </select>
+                      </>
+                    )}
+
+                    {(selectedStar.rawNode || selectedStar.rawTension) && (
+                      <>
+                        <textarea
+                          rows={3}
+                          className="mp-textarea"
+                          value={editBody}
+                          onChange={(e) => setEditBody(e.target.value)}
+                        />
+                        <input
+                          className="mp-input"
+                          value={editEntities}
+                          onChange={(e) => setEditEntities(e.target.value)}
+                          placeholder="关联实体（顿号分隔）"
+                        />
+                        {selectedStar.rawTension && (
+                          <select
+                            className="mp-select"
+                            value={editStatus}
+                            onChange={(e) => setEditStatus(e.target.value)}
+                          >
+                            <option value="active">进行中</option>
+                            <option value="resolved">已释怀</option>
+                            <option value="fulfilled">已实现</option>
+                            <option value="disappointed">已落空</option>
+                            <option value="faded">已淡去</option>
+                          </select>
+                        )}
+                      </>
+                    )}
+
+                    {(selectedStar.rawImpression || selectedStar.rawAnchor) && (
+                      <>
+                        <input
+                          className="mp-input"
+                          value={editTitle}
+                          onChange={(e) => setEditTitle(e.target.value)}
+                          placeholder={selectedStar.rawImpression ? "情绪滤镜底色" : "纪念日名称"}
+                        />
+                        <textarea
+                          rows={4}
+                          className="mp-textarea"
+                          value={editBody}
+                          onChange={(e) => setEditBody(e.target.value)}
+                          placeholder={selectedStar.rawImpression ? "这段时期的温柔回忆印象" : "纪念日回忆经过"}
+                        />
+                      </>
+                    )}
+
+                    <div className="flex justify-end gap-1.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setIsEditing(false)}
+                        className="mp-btn py-1 px-2.5"
                       >
-                        <option value="active">生效中</option>
-                        <option value="suspended">已暂停</option>
-                        <option value="expired">已到期</option>
-                      </select>
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        onClick={saveInlineEdit}
+                        disabled={saving}
+                        className="mp-btn mp-btn-primary py-1 px-2.5"
+                      >
+                        <Check className="w-3.5 h-3.5" strokeWidth={1.5} />
+                        <span>{saving ? "保存中" : "保存修订"}</span>
+                      </button>
                     </div>
-                  </>
-                )}
-
-                {selectedStar.rawBox && (
+                  </div>
+                ) : (
                   <>
-                    <input
-                      className="mp-input"
-                      value={editTitle}
-                      onChange={(e) => setEditTitle(e.target.value)}
-                      placeholder="事件盒标题"
-                    />
-                    <textarea
-                      rows={4}
-                      className="mp-textarea"
-                      value={editBody}
-                      onChange={(e) => setEditBody(e.target.value)}
-                      placeholder="核心故事摘要"
-                    />
-                    <input
-                      className="mp-input"
-                      value={editEntities}
-                      onChange={(e) => setEditEntities(e.target.value)}
-                      placeholder="关联实体（顿号分隔）"
-                    />
-                    <select
-                      className="mp-select"
-                      value={editStatus}
-                      onChange={(e) => setEditStatus(e.target.value)}
-                    >
-                      <option value="active">活跃星团</option>
-                      <option value="dormant">休眠档案</option>
-                    </select>
-                  </>
-                )}
+                    <div className="text-xs leading-relaxed whitespace-pre-wrap">
+                      {selectedStar.body}
+                    </div>
 
-                {(selectedStar.rawNode || selectedStar.rawTension) && (
-                  <>
-                    <textarea
-                      rows={3}
-                      className="mp-textarea"
-                      value={editBody}
-                      onChange={(e) => setEditBody(e.target.value)}
-                    />
-                    <input
-                      className="mp-input"
-                      value={editEntities}
-                      onChange={(e) => setEditEntities(e.target.value)}
-                      placeholder="关联实体（顿号分隔）"
-                    />
-                    {selectedStar.rawTension && (
-                      <select
-                        className="mp-select"
-                        value={editStatus}
-                        onChange={(e) => setEditStatus(e.target.value)}
+                    {selectedStar.entities.length > 0 && selectedStar.kind !== "plate" && (
+                      <div className="flex flex-wrap gap-1 pt-0.5">
+                        {selectedStar.entities.slice(0, 8).map((ent) => (
+                          <span key={ent} className="mp-badge">
+                            {ent}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    {selectedStar.rawBoxNodes && selectedStar.rawBoxNodes.length > 0 && (
+                      <div className="pt-1 space-y-1">
+                        <div className="text-[11px]" style={{ color: "var(--mp-muted)" }}>
+                          盒内片段（{selectedStar.rawBoxNodes.length}）
+                        </div>
+                        <div className="space-y-1 max-h-28 overflow-y-auto pr-0.5">
+                          {selectedStar.rawBoxNodes.slice(0, 6).map((cn) => (
+                            <div key={cn.id} className="mp-subcard text-[11px] leading-snug">
+                              <span style={{ color: "var(--mp-accent)" }}>[{cn.date}] </span>
+                              {cn.content}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {connectedEdges.length > 0 && (
+                      <div
+                        className="pt-1.5 space-y-1"
+                        style={{ borderTop: "1px solid var(--mp-border)" }}
                       >
-                        <option value="active">进行中</option>
-                        <option value="resolved">已释怀</option>
-                        <option value="fulfilled">已实现</option>
-                        <option value="disappointed">已落空</option>
-                        <option value="faded">已淡去</option>
-                      </select>
+                        <div className="text-[11px]" style={{ color: "var(--mp-muted)" }}>
+                          关联星辰（点击 3D 旋转聚焦）
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          {connectedEdges.slice(0, 8).map(({ edge, peer }) => (
+                            <button
+                              key={`${edge.a}-${edge.b}-${edge.kind}`}
+                              type="button"
+                              onClick={() => focusStar(peer)}
+                              className={`mp-badge cursor-pointer ${
+                                edge.kind === "conflict"
+                                  ? "mp-badge-conflict"
+                                  : edge.kind === "causal"
+                                    ? "mp-badge-accent"
+                                    : ""
+                              }`}
+                            >
+                              {edge.kind === "conflict"
+                                ? "约束 · "
+                                : edge.kind === "causal"
+                                  ? "因果 · "
+                                  : ""}
+                              {peer.title.replace(/^[^·]+·\s*/u, "").slice(0, 12)}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
                     )}
                   </>
                 )}
-
-                {(selectedStar.rawImpression || selectedStar.rawAnchor) && (
-                  <>
-                    <input
-                      className="mp-input"
-                      value={editTitle}
-                      onChange={(e) => setEditTitle(e.target.value)}
-                      placeholder={selectedStar.rawImpression ? "情绪滤镜底色" : "纪念日名称"}
-                    />
-                    <textarea
-                      rows={4}
-                      className="mp-textarea"
-                      value={editBody}
-                      onChange={(e) => setEditBody(e.target.value)}
-                      placeholder={selectedStar.rawImpression ? "这段时期的温柔回忆印象" : "纪念日回忆经过"}
-                    />
-                  </>
-                )}
-
-                <div className="flex justify-end gap-1.5 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => setIsEditing(false)}
-                    className="mp-btn py-1 px-2.5"
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="button"
-                    onClick={saveInlineEdit}
-                    disabled={saving}
-                    className="mp-btn mp-btn-primary py-1 px-2.5"
-                  >
-                    <Check className="w-3.5 h-3.5" strokeWidth={1.5} />
-                    <span>{saving ? "保存中" : "保存修订"}</span>
-                  </button>
-                </div>
               </div>
-            ) : (
-              <>
-                <div className="text-xs leading-relaxed whitespace-pre-wrap">
-                  {selectedStar.body}
-                </div>
-
-                {selectedStar.entities.length > 0 && selectedStar.kind !== "plate" && (
-                  <div className="flex flex-wrap gap-1 pt-0.5">
-                    {selectedStar.entities.slice(0, 8).map((ent) => (
-                      <span key={ent} className="mp-badge">
-                        {ent}
-                      </span>
-                    ))}
-                  </div>
-                )}
-
-                {selectedStar.rawBoxNodes && selectedStar.rawBoxNodes.length > 0 && (
-                  <div className="pt-1 space-y-1">
-                    <div className="text-[11px]" style={{ color: "var(--mp-muted)" }}>
-                      盒内片段（{selectedStar.rawBoxNodes.length}）
-                    </div>
-                    <div className="space-y-1 max-h-28 overflow-y-auto pr-0.5">
-                      {selectedStar.rawBoxNodes.slice(0, 6).map((cn) => (
-                        <div key={cn.id} className="mp-subcard text-[11px] leading-snug">
-                          <span style={{ color: "var(--mp-accent)" }}>[{cn.date}] </span>
-                          {cn.content}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {connectedEdges.length > 0 && (
-                  <div
-                    className="pt-1.5 space-y-1"
-                    style={{ borderTop: "1px solid var(--mp-border)" }}
-                  >
-                    <div className="text-[11px]" style={{ color: "var(--mp-muted)" }}>
-                      关联星辰（点击飞跃查看）
-                    </div>
-                    <div className="flex flex-wrap gap-1">
-                      {connectedEdges.slice(0, 8).map(({ edge, peer }) => (
-                        <button
-                          key={`${edge.a}-${edge.b}-${edge.kind}`}
-                          type="button"
-                          onClick={() => focusStar(peer)}
-                          className={`mp-badge cursor-pointer ${
-                            edge.kind === "conflict"
-                              ? "mp-badge-conflict"
-                              : edge.kind === "causal"
-                                ? "mp-badge-accent"
-                                : ""
-                          }`}
-                        >
-                          {edge.kind === "conflict"
-                            ? "约束 · "
-                            : edge.kind === "causal"
-                              ? "因果 · "
-                              : ""}
-                          {peer.title.replace(/^[^·]+·\s*/u, "").slice(0, 12)}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </>
             )}
-          </div>
-        )}
           </div>
         );
         if (isFullscreen && typeof document !== "undefined") {
           return (
             <>
-              <div className="mp-canvas-wrap flex items-center justify-center text-xs" style={{ color: "var(--mp-muted)" }}>
-                <span>正在全屏预览星海图谱…</span>
+              <div
+                className="mp-canvas-wrap flex items-center justify-center text-xs"
+                style={{ color: "var(--mp-muted)" }}
+              >
+                <span>正在全屏预览三维星海仪…</span>
               </div>
               {createPortal(stage, document.body)}
             </>
@@ -2552,10 +2711,10 @@ export function StarSeaCanvas({
       <div className="mp-card flex flex-wrap items-center justify-between gap-2 text-xs py-2">
         <span style={{ color: "var(--mp-ink)" }}>
           {isDay
-            ? "白昼：左右倾斜机械钟表符文 + 实心蓝宝石/红宝石/琥珀金/青瓷节点"
-            : "黑夜：520 颗光谱银河斜带 + 双层深空星云 + 偶发长尾流星"}
+            ? "白昼雾光灰玉：左右齿轮/锯齿双斜表盘 + 四重发光立体钟轨 + 呼吸光学星核"
+            : "黑夜深空星仪：真实三维旋转景深 + 呼吸微核长芒 + 四重低饱和发光钟轨"}
         </span>
-        <span style={{ color: "var(--mp-muted)" }}>点空白处只回全景 · 绝不误触添加</span>
+        <span style={{ color: "var(--mp-muted)" }}>拖拽 360° 旋转 · 双指缩放 · 点空白只复位</span>
       </div>
     </div>
   );
