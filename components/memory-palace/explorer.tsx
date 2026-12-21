@@ -95,10 +95,13 @@ import {
   savePalacePlate,
   savePalaceState,
   savePalaceTension,
+  scanPalaceMissingDates,
   setCharacterMemoryMode,
   skipCurrentFailedDayAndContinue,
+  startPalaceBackfillMissingDates,
   startPalaceMigration,
   upsertPalaceCalendarAnchor,
+  type PalaceMissingDatesScan,
 } from "@/lib/memory-palace";
 import { DEFAULT_PALACE_PROMPTS } from "@/lib/memory-palace/prompts";
 import type {
@@ -296,6 +299,7 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
   const [migStart, setMigStart] = useState<string>("");
   const [migEnd, setMigEnd] = useState<string>("");
   const [migWipe, setMigWipe] = useState<boolean>(false);
+  const [missingScan, setMissingScan] = useState<PalaceMissingDatesScan | null>(null);
   const [rewindDate, setRewindDate] = useState<string>("");
   const [confirmWipeChar, setConfirmWipeChar] = useState<boolean>(false);
 
@@ -1583,7 +1587,11 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                         try {
                           const res = await ensurePalaceImpressionsUpToDate(characterId, characterName);
                           await refreshData();
-                          setBanner(`周期印象梳理完成：新生成 ${res.generated} 份，向上折叠 ${res.folded} 份。`);
+                          if (res.error) {
+                            setBanner(`周期印象已暂停（未跳过）：${res.error}（本次已新生成 ${res.generated} 份、折叠 ${res.folded} 份，可稍后继续补全）`);
+                          } else {
+                            setBanner(`周期印象梳理完成：新生成 ${res.generated} 份，向上折叠 ${res.folded} 份。`);
+                          }
                         } finally {
                           setBusyAction("");
                         }
@@ -2567,6 +2575,106 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                   >
                     清除状态记录
                   </button>
+                )}
+              </div>
+
+              {/* 扫描并只补跑此前漏掉的日期 */}
+              <div className="mp-subcard space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="font-medium">补漏工具 · 扫描并仅补跑缺失日期</div>
+                    <div style={{ color: "var(--mp-muted)" }}>
+                      纯本地比对（不花额度）：已有提取的日期自动跳过提取只补日记/消化，缺提取的日期完整走事件盒与关联连线。
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={!characterId || busyAction === "scan_missing"}
+                    onClick={async () => {
+                      setBusyAction("scan_missing");
+                      try {
+                        const res = await scanPalaceMissingDates(characterId, {
+                          days: migDays,
+                          range: { start: migStart || undefined, end: migEnd || undefined },
+                        });
+                        setMissingScan(res);
+                        setBanner(
+                          res.allMissingDates.length === 0
+                            ? `扫描完成：所选 ${res.totalSourceDays} 天均已完整，没有遗漏日期。`
+                            : `扫描完成：共发现 ${res.allMissingDates.length} 天存在缺失（缺提取 ${res.missingExtractDates.length} 天 · 缺日记 ${res.missingDailyDates.length} 天）。`,
+                        );
+                      } finally {
+                        setBusyAction("");
+                      }
+                    }}
+                    className="mp-btn py-1 px-2.5"
+                  >
+                    <Search className="w-3.5 h-3.5" strokeWidth={1.35} />
+                    <span>{busyAction === "scan_missing" ? "扫描中..." : "扫描缺失日期"}</span>
+                  </button>
+                </div>
+
+                {missingScan && (
+                  <div className="space-y-1.5 pt-1" style={{ borderTop: "1px solid var(--mp-border)" }}>
+                    {missingScan.allMissingDates.length === 0 ? (
+                      <div style={{ color: "var(--mp-accent)" }}>
+                        所选 {missingScan.totalSourceDays} 天全部已有事件提取与日记，无任何遗漏。
+                      </div>
+                    ) : (
+                      <>
+                        {missingScan.missingExtractDates.length > 0 && (
+                          <div className="leading-relaxed">
+                            <span className="mp-badge mp-badge-conflict mr-1.5">
+                              缺事件提取（{missingScan.missingExtractDates.length} 天）
+                            </span>
+                            <span style={{ color: "var(--mp-muted)" }}>
+                              {missingScan.missingExtractDates.join("、")}
+                            </span>
+                          </div>
+                        )}
+                        {missingScan.missingDailyDates.length > 0 && (
+                          <div className="leading-relaxed">
+                            <span className="mp-badge mp-badge-accent mr-1.5">
+                              缺当日日记（{missingScan.missingDailyDates.length} 天）
+                            </span>
+                            <span style={{ color: "var(--mp-muted)" }}>
+                              {missingScan.missingDailyDates.join("、")}
+                            </span>
+                          </div>
+                        )}
+                        <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => setMissingScan(null)}
+                            className="mp-btn py-1 px-2"
+                          >
+                            收起清单
+                          </button>
+                          <button
+                            type="button"
+                            disabled={migration?.status === "running"}
+                            onClick={async () => {
+                              const res = await startPalaceBackfillMissingDates(
+                                characterId,
+                                characterName,
+                                missingScan.allMissingDates,
+                              );
+                              if (res.success && res.state) {
+                                setMigration(res.state);
+                                setBanner(`已启动缺失日补跑（共 ${missingScan.allMissingDates.length} 天，失败即暂停绝不跳过）。`);
+                              } else {
+                                setBanner(res.error || "启动补跑失败。");
+                              }
+                            }}
+                            className="mp-btn mp-btn-primary py-1 px-2.5"
+                          >
+                            <Play className="w-3.5 h-3.5" strokeWidth={1.35} />
+                            <span>仅补跑这 {missingScan.allMissingDates.length} 个缺失日</span>
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
                 )}
               </div>
 

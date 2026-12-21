@@ -253,9 +253,14 @@ export async function extractPalaceWindow(
   let nodesCreated = 0;
   let firstNodeId: string | undefined;
 
+  let boxCompressError: string | undefined;
+
   for (const rawNode of parsed.nodes ?? []) {
     const content = (rawNode.content || "").trim();
     if (!content) continue;
+    // 防断点重试产生重复节点
+    const dupSameDay = existingNodes.find((en) => en.date === anchorDate && en.content.trim() === content);
+    if (dupSameDay) continue;
     const indexText = (rawNode.indexText || content.slice(0, 80)).trim();
     const entities = Array.isArray(rawNode.entities) ? rawNode.entities.map(String).filter(Boolean) : [];
     const tags = Array.isArray(rawNode.tags) ? rawNode.tags.map(String).filter(Boolean) : [];
@@ -299,7 +304,10 @@ export async function extractPalaceWindow(
     };
 
     if (!firstNodeId) firstNodeId = node.id;
-    await assignNodeToBoxAndMaybeCompress(characterId, characterName, node, rawNode.boxAction, existingNodes);
+    const boxRes = await assignNodeToBoxAndMaybeCompress(characterId, characterName, node, rawNode.boxAction, existingNodes);
+    if (boxRes.compressError && !boxCompressError) {
+      boxCompressError = `事件盒「${boxRes.box.title}」整合失败：${boxRes.compressError}`;
+    }
     await buildNodeLinks(node, existingNodes);
     await savePalaceNode(node);
     existingNodes.push(node);
@@ -330,6 +338,16 @@ export async function extractPalaceWindow(
       updatedAt: anchorIso,
     };
     await savePalaceEmotion(nextEmotion);
+  }
+
+  if (boxCompressError) {
+    return {
+      success: false,
+      error: boxCompressError,
+      nodesCount: nodesCreated,
+      statesCount: savedStates.length,
+      tensionsCount,
+    };
   }
 
   return {
@@ -380,7 +398,6 @@ export async function runPalaceExtraction(
     const maxBatches = 10;
     let cursor = 0;
     let pendingLeft = ring.pendingCount;
-    let processedAny = false;
 
     for (let b = 0; b < maxBatches && cursor < processable.length; b++) {
       const remainingSlice = processable.slice(cursor);
@@ -388,9 +405,8 @@ export async function runPalaceExtraction(
       const batch = remainingSlice.slice(0, winSize);
       const res = await extractPalaceWindow(characterId, name, batch);
       if (!res.success) {
-        return processedAny ? { success: true } : { success: false, error: res.error };
+        return { success: false, error: res.error };
       }
-      processedAny = true;
       cursor += batch.length;
       pendingLeft = Math.max(0, pendingLeft - batch.length);
       const lastProcessed = batch[batch.length - 1];

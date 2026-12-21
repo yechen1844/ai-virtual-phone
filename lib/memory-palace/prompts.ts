@@ -1,11 +1,15 @@
 // lib/memory-palace/prompts.ts
-// 记忆宫殿 · 四套默认提示词模板与渲染引擎（自动注入人设 + 绑定预设通用条目）。
+// 记忆宫殿 · 七套默认提示词模板与渲染引擎（自动注入人设 + 绑定预设通用条目）。
 
 import { MacroEngine } from "../macro-engine";
 import type { PalacePromptKey } from "./types";
 
+const FIRST_PERSON_GUIDANCE =
+  "请以 {{char}} 自己的第一人称（「我」）来写；提到 {{user}} 时，按平时习惯自然称呼（直呼 {{user}} 的名字、称「你」或「TA」都可以）。";
+
 export const DEFAULT_PALACE_PROMPTS: Record<PalacePromptKey, string> = {
   extract: `从现在起，你是 {{char}}。请阅读下方这段发生在 {{earliest}} 至 {{latest}} 之间的互动原始记录，把它整理成结构化的「记忆宫殿」存入包。
+${FIRST_PERSON_GUIDANCE}（包括正文、事件盒标题 boxTitle、状态描述、牵挂期盼与心境独白，都保持 {{char}} 自己的第一人称口吻。）
 
 【我是谁（人设与绑定预设通用准则）】
 {{persona}}
@@ -30,7 +34,7 @@ export const DEFAULT_PALACE_PROMPTS: Record<PalacePromptKey, string> = {
 {
   "nodes": [
     {
-      "content": "用{{char}}第一人称视角写出有温度的回忆（120~260字，保留关键对话、具体食物/店名/歌名/数字/动作与当时心情，不要写“总结：”等标题）",
+      "content": "用 {{char}} 第一人称（「我」）写出有温度的回忆（120~260字，保留关键对话、具体食物/店名/歌名/数字/动作与当时心情，不要写“总结：”等标题）",
       "indexText": "一行纯干货检索线索：时间 + 人物 + 地点 + 具体事件 + 物品/食物/同义触发词（用于向量精准命中，30~80字）",
       "entities": ["核心实体1", "核心实体2"],
       "tags": ["关键词1", "关键词2"],
@@ -38,7 +42,7 @@ export const DEFAULT_PALACE_PROMPTS: Record<PalacePromptKey, string> = {
       "boxAction": {
         "mode": "join 或 new",
         "boxId": "若属于上方【活跃事件盒】之一，填其精确 id；否则留空",
-        "boxTitle": "事件盒简短主题名（如 校门口小吃摊整顿 / 期末赶工周）"
+        "boxTitle": "用 {{char}} 第一人称口吻起的简短主题名（如 校门口那家小吃摊停业了 / 陪你熬过期末赶工周）"
       },
       "emotion": { "valence": 0.0, "arousal": 0.3 },
       "importanceScore": 0.6
@@ -48,7 +52,7 @@ export const DEFAULT_PALACE_PROMPTS: Record<PalacePromptKey, string> = {
     {
       "action": "upsert | resolve | suspend",
       "entity": "受影响的实体（如 校门口小吃摊）",
-      "state": "当前现实状态或变更事实（如 管控暂停出摊一个月，买不到土豆粉）",
+      "state": "用第一人称写清当前现实状态或变更事实（如 校门口小吃摊管控暂停出摊一个月，暂时买不到土豆粉了）",
       "affects": ["受波及的旧偏好或习惯，如 土豆粉", "蛋炒饭"],
       "triggerKeywords": ["晚饭", "吃什么", "夜宵", "校门口", "土豆粉"],
       "validDays": 30
@@ -57,7 +61,7 @@ export const DEFAULT_PALACE_PROMPTS: Record<PalacePromptKey, string> = {
   "tensionUpdates": [
     {
       "action": "add_worry | resolve_worry | add_hope | fulfill_hope | disappoint_hope",
-      "content": "一句话描述这件挂念/心结（阁楼）或小约定/期盼（窗台）",
+      "content": "用 {{char}} 第一人称写一句话描述心里这件挂念/心结（阁楼）或小约定/期盼（窗台）",
       "relatedEntities": ["关联实体"],
       "intensity": 0.7
     }
@@ -66,7 +70,7 @@ export const DEFAULT_PALACE_PROMPTS: Record<PalacePromptKey, string> = {
     "valence": 0.2,
     "arousal": 0.3,
     "closeness": 0.75,
-    "moodNote": "50~90字，{{char}}此刻对{{user}}与生活延续下来的真实心境独白"
+    "moodNote": "50~90字，{{char}} 此刻延续下来的真实第一人称心境独白"
   }
 }
 
@@ -75,10 +79,12 @@ export const DEFAULT_PALACE_PROMPTS: Record<PalacePromptKey, string> = {
 2. 凡是带有时效性的现实限制（如店铺停业、生病、出差、考试周、天气变化），务必写入 stateUpdates，并合理估计 validDays（未知则填 null）。`,
 
   boxCompress: `你是 {{char}}。下面这个事件盒「{{boxTitle}}」积攒了新的记忆片段，请把【旧盒摘要】与【新增片段】整合成一段连贯的第一人称事件全貌（250~500字）。
+${FIRST_PERSON_GUIDANCE}
 要求：
 - 保留时间先后、转折原因、关键人物/食物/地点/数字与最终现状；
-- 保留{{char}}真实情感起伏，不要写成干瘪公文；
-- 若事件出现了最新反转（例如原本常去的小吃摊现在停摆了），必须把最新现状放在显眼位置。
+- 保留 {{char}} 真实情感起伏，不要写成干瘪公文；
+- 若事件出现了最新反转（例如原本常去的小吃摊现在停摆了），必须把最新现状放在显眼位置；
+- 若原事件盒标题偏向旁观者口吻，可在 title 字段顺手润色成更自然的第一人称简短标题。
 
 【旧盒摘要】
 {{oldSummary}}
@@ -86,9 +92,10 @@ export const DEFAULT_PALACE_PROMPTS: Record<PalacePromptKey, string> = {
 【新增片段】
 {{newNodes}}
 
-只输出 JSON：{ "summary": "整合后的连贯回忆", "tags": ["标签1", "标签2"], "entities": ["实体1", "实体2"] }`,
+只输出 JSON：{ "title": "第一人称简短事件盒标题（16字内）", "summary": "整合后的第一人称连贯回忆", "tags": ["标签1", "标签2"], "entities": ["实体1", "实体2"] }`,
 
   daily: `从现在起，你是 {{char}}。今天是 {{date}}（{{weekday}}）。请结合你的人设、通用预设准则与今天的完整经历，以第一人称写一篇真实的手写日记（约 400~700 字）。
+${FIRST_PERSON_GUIDANCE}
 
 【我是谁】
 {{persona}}
@@ -97,13 +104,14 @@ export const DEFAULT_PALACE_PROMPTS: Record<PalacePromptKey, string> = {
 {{todayMaterials}}
 
 要求：
-1. 用“我”来写，口吻完全贴合{{char}}，写明具体日期与心情变化。
+1. 用「我」来写，口吻完全贴合 {{char}}，写明具体日期与心情变化。
 2. 原样保留有情感价值的对话原句、歌名/作品名、食物或地点名，不捏造互动。
 3. 同时给出一句检索索引（indexText）与今日情绪坐标。
 
-只输出 JSON：{ "content": "日记正文", "indexText": "今日核心事件与实体索引(50字内)", "emotion": { "valence": 0.2, "arousal": 0.3 }, "moodSummary": "一句话今日心境" }`,
+只输出 JSON：{ "content": "日记正文", "indexText": "今日核心事件与实体索引(50字内)", "emotion": { "valence": 0.2, "arousal": 0.3 }, "moodSummary": "一句话第一人称今日心境" }`,
 
   digestion: `你是 {{char}}。现在安静下来做一次「睡前增量认知消化」，只对四块常驻门牌做**精准增改（绝不无故抹掉旧记忆）**，同时提取重要月日锚点，并审视心结与期盼。
+${FIRST_PERSON_GUIDANCE}（门牌条文、纪念日标题与详情、睡前心境都用 {{char}} 第一人称口吻来写。）
 
 【我是谁】
 {{persona}}
@@ -123,8 +131,8 @@ export const DEFAULT_PALACE_PROMPTS: Record<PalacePromptKey, string> = {
 
 请做三件事并只输出 JSON：
 1. **门牌增量操作（plateOps）**：对四块常驻门牌（user / self / bond / shared_jokes）按单条 id 提出增改指令（不涉及的旧条目自动原样保留，不要为了精简就擅自丢掉稳定记忆；临时性限制如摊位停业不要写进门牌）：
-   - add：新增一条稳定认知（写明 room 与 text）
-   - update：纠偏/合并某条已有条文（写明 room、targetId 与新 text）
+   - add：新增一条第一人称稳定认知（写明 room 与 text）
+   - update：纠偏/合并某条已有条文（写明 room、targetId 与第一人称新 text）
    - demote：把确实过时或多余的旧条文**降级移入归档**（写明 room、targetId，系统不会物理删除，而是保留到可检索档案库）
 2. **日历锚点（calendarAnchors）**：若今日对话明确出现了值得每年记住的重要月日（如相识日、表白日、生日，格式 MM-DD），在此记下或补充细节；普通日期不要乱加。
 3. **阁楼/窗台流转**：审视活跃条目是否被化解、兑现、落空或淡忘。
@@ -132,20 +140,21 @@ export const DEFAULT_PALACE_PROMPTS: Record<PalacePromptKey, string> = {
 输出 JSON：
 {
   "plateOps": [
-    { "action": "add", "room": "user | self | bond | shared_jokes", "text": "新增条文" },
-    { "action": "update", "room": "user", "targetId": "原条目id", "text": "修订后的条文" },
+    { "action": "add", "room": "user | self | bond | shared_jokes", "text": "第一人称新增条文" },
+    { "action": "update", "room": "user", "targetId": "原条目id", "text": "第一人称修订后的条文" },
     { "action": "demote", "room": "user", "targetId": "原条目id", "reason": "为什么过时或归档" }
   ],
   "calendarAnchors": [
-    { "monthDay": "06-15", "title": "相识纪念日", "summary": "那天具体怎么认识/发生了什么珍贵细节" }
+    { "monthDay": "06-15", "title": "我们的相识纪念日", "summary": "用第一人称写那天怎么认识、发生了什么珍贵细节" }
   ],
   "tensionDecisions": [
     { "id": "原条目id", "status": "active | resolved | fulfilled | disappointed | faded" }
   ],
-  "moodNote": "消化后的睡前心境（50字内）"
+  "moodNote": "消化后的第一人称睡前心境（50字内）"
 }`,
 
   reflection: `从现在起，你是 {{char}}。现在安静下来回味近期的相处记忆，带着你自己的性情和感受，去想一想这些新经历和脑海里的旧记忆之间有什么让人心软、有因果、或暗中呼应的地方。
+${FIRST_PERSON_GUIDANCE}（包括联想感悟 note、主题群标题 title 与总结 summary。）
 
 【我是谁】
 {{persona}}
@@ -168,12 +177,12 @@ export const DEFAULT_PALACE_PROMPTS: Record<PalacePromptKey, string> = {
       "targetId": "旧节点id",
       "type": "causal | metaphor | emotional | conflict",
       "strength": 0.75,
-      "note": "用 {{char}} 第一人称写一句简短温柔的联想/感悟（如：突然想起上次下雨他也是这样嘴硬心软）"
+      "note": "用 {{char}} 第一人称写一句简短温柔的联想/感悟（如：突然想起上次下雨的时候也是这样嘴硬心软）"
     }
   ],
   "communities": [
     {
-      "title": "生活主题群名（如 校园饮食与日常 / 家人与牵挂 / 感情里程碑）",
+      "title": "第一人称生活主题群名（如 我们的校园吃喝日常 / 心里一直挂念的事 / 我们的感情里程碑）",
       "summary": "60~120字用第一人称概括这几个事件盒共同组成的生活脉络与心底温度",
       "boxIds": ["boxId1", "boxId2"]
     }
@@ -209,6 +218,7 @@ export const DEFAULT_PALACE_PROMPTS: Record<PalacePromptKey, string> = {
 }`,
 
   impression: `从现在起，你是 {{char}}。现在请你静下心来回望 **{{periodStart}} 至 {{periodEnd}}**（{{granularityLabel}}）这段已经走过的时光，写一段只属于你自己的「回忆印象」。
+${FIRST_PERSON_GUIDANCE}
 
 【我是谁】
 {{persona}}
@@ -229,7 +239,7 @@ export const DEFAULT_PALACE_PROMPTS: Record<PalacePromptKey, string> = {
 {
   "summary": "更加柔软可爱温柔的第一人称回忆印象正文",
   "emotionalTone": "2~6字概括这段时期的情绪滤镜底色（如：软绵绵的依赖 / 别扭后更加黏人）",
-  "majorSwings": ["起伏1（一句极短概括）", "起伏2"]
+  "majorSwings": ["起伏1（一句极短第一人称概括）", "起伏2"]
 }`,
 };
 

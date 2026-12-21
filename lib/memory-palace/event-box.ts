@@ -67,7 +67,7 @@ export async function assignNodeToBoxAndMaybeCompress(
   node: PalaceNode,
   boxAction: BoxActionInput | undefined,
   allNodesInChar: PalaceNode[],
-): Promise<PalaceEventBox> {
+): Promise<{ box: PalaceEventBox; compressError?: string }> {
   const boxes = await loadPalaceBoxes(characterId);
   let target = findMatchingBox(boxes, boxAction, node.entities);
   const nowIso = node.timestamp || new Date().toISOString();
@@ -91,7 +91,7 @@ export async function assignNodeToBoxAndMaybeCompress(
     };
     node.boxId = target.id;
     await savePalaceBox(target);
-    return target;
+    return { box: target };
   }
 
   // 并入已有盒（若是休眠盒则自动唤醒！）
@@ -107,12 +107,15 @@ export async function assignNodeToBoxAndMaybeCompress(
 
   const pendingInBox = target.nodeIds.length - target.compressedNodeCount;
   if (pendingInBox >= BOX_COMPRESS_THRESHOLD) {
-    const compressed = await compressEventBox(characterId, characterName, target, [...allNodesInChar, node]);
-    if (compressed) return compressed;
+    const comp = await compressEventBox(characterId, characterName, target, [...allNodesInChar, node]);
+    if (comp.box) return { box: comp.box };
+    // 保存最新 nodeIds，但把整合失败原样上报给调用方，绝不静默跳过
+    await savePalaceBox(target);
+    return { box: target, compressError: comp.error };
   }
 
   await savePalaceBox(target);
-  return target;
+  return { box: target };
 }
 
 async function compressEventBox(
@@ -120,9 +123,9 @@ async function compressEventBox(
   characterName: string,
   box: PalaceEventBox,
   allNodes: PalaceNode[],
-): Promise<PalaceEventBox | null> {
+): Promise<{ box: PalaceEventBox | null; error?: string }> {
   const apiConfig = resolveAuxiliaryApiConfig("complexMemoryApiConfigId");
-  if (!apiConfig) return null;
+  if (!apiConfig) return { box: null, error: "未配置记忆生成 API" };
 
   const nodeMap = new Map(allNodes.map((n) => [n.id, n]));
   const tailIds = box.nodeIds.slice(Math.max(0, box.compressedNodeCount));
@@ -131,7 +134,7 @@ async function compressEventBox(
     .filter((n): n is PalaceNode => Boolean(n))
     .map((n) => `[${n.date}] ${n.content}`)
     .join("\n");
-  if (!newNodesText) return null;
+  if (!newNodesText) return { box: null };
 
   const cfg = loadPalaceConfig();
   const prompt = renderPalacePrompt(
@@ -158,15 +161,19 @@ async function compressEventBox(
     prompt,
     response: res.content || res.error || "",
     model: apiConfig.defaultModel,
-    ok: Boolean(res.content),
+    ok: Boolean(res.content) && !res.wasTruncated,
     error: res.error,
   });
 
-  if (!res.content || res.wasTruncated) return null;
-  const parsed = parseJsonSafe<{ summary?: string; tags?: string[]; entities?: string[] }>(res.content);
+  if (!res.content) return { box: null, error: res.error || "事件盒整合 API 调用失败" };
+  if (res.wasTruncated) return { box: null, error: "事件盒整合输出疑似截断" };
+  const parsed = parseJsonSafe<{ title?: string; summary?: string; tags?: string[]; entities?: string[] }>(res.content);
   const summary = parsed?.summary?.trim();
-  if (!summary) return null;
+  if (!summary) return { box: null, error: "事件盒整合输出非合法 JSON 或摘要为空" };
 
+  if (parsed?.title?.trim()) {
+    box.title = parsed.title.trim().slice(0, 40);
+  }
   box.summary = summary;
   box.compressedNodeCount = box.nodeIds.length;
   if (Array.isArray(parsed?.tags)) {
@@ -188,7 +195,7 @@ async function compressEventBox(
 
   box.updatedAt = new Date().toISOString();
   await savePalaceBox(box);
-  return box;
+  return { box };
 }
 
 /** 写入时快速建立双向关联边（同实体 / 因果近邻 / 同情绪 / 同日时间链）。 */

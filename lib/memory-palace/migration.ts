@@ -12,7 +12,12 @@ import {
   savePalaceCharacterState,
   updatePalaceRingBuffer,
 } from "./config";
-import { countPalaceByCharacter, deletePalaceCharacterAll } from "./db";
+import {
+  countPalaceByCharacter,
+  deletePalaceCharacterAll,
+  loadPalaceDailies,
+  loadPalaceNodes,
+} from "./db";
 import { runPalaceDailyAndDigestion } from "./digestion";
 import { extractPalaceWindow } from "./extraction";
 import { ensurePalaceImpressionsUpToDate } from "./impressions";
@@ -212,6 +217,84 @@ export function clearPalaceMigrationState(characterId: string): void {
   saveMigrationState(characterId, undefined);
 }
 
+export interface PalaceMissingDatesScan {
+  totalSourceDays: number;
+  missingExtractDates: string[];
+  missingDailyDates: string[];
+  allMissingDates: string[];
+}
+
+/** 扫描原始时间线中哪些日期在记忆宫殿里漏掉了「事件提取」或「当日日记」（纯本地比对，0 模型消耗）。 */
+export async function scanPalaceMissingDates(
+  characterId: string,
+  options: { days?: number; range?: { start?: string; end?: string } } = {},
+): Promise<PalaceMissingDatesScan> {
+  const allDates = computePalaceMigrationDates(characterId, options.days ?? 0, options.range);
+  const today = dateString(0);
+  const [nodes, dailies] = await Promise.all([
+    loadPalaceNodes(characterId),
+    loadPalaceDailies(characterId),
+  ]);
+  const nodeDateSet = new Set(nodes.map((n) => n.date));
+  const dailyDateSet = new Set(dailies.map((d) => d.date));
+
+  const missingExtractDates: string[] = [];
+  const missingDailyDates: string[] = [];
+  const allMissingSet = new Set<string>();
+
+  for (const d of allDates) {
+    if (!nodeDateSet.has(d)) {
+      missingExtractDates.push(d);
+      allMissingSet.add(d);
+    }
+    if (d < today && !dailyDateSet.has(d)) {
+      missingDailyDates.push(d);
+      allMissingSet.add(d);
+    }
+  }
+
+  return {
+    totalSourceDays: allDates.length,
+    missingExtractDates,
+    missingDailyDates,
+    allMissingDates: [...allMissingSet].sort(),
+  };
+}
+
+/** 仅补跑扫描出来的缺失日期（已有节点的日期跳过提取只补日记/消化，缺提取的日期完整走事件盒与关联连线）。 */
+export async function startPalaceBackfillMissingDates(
+  characterId: string,
+  characterName: string,
+  missingDates: string[],
+): Promise<{ success: boolean; error?: string; state?: PalaceMigrationState }> {
+  const uniqueSorted = Array.from(
+    new Set(missingDates.filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))),
+  ).sort();
+  if (uniqueSorted.length === 0) {
+    return { success: false, error: "没有需要补跑的缺失日期" };
+  }
+
+  const nowIso = new Date().toISOString();
+  const state: PalaceMigrationState = {
+    status: "running",
+    dates: uniqueSorted,
+    totalDays: uniqueSorted.length,
+    doneDays: 0,
+    dayIndex: 0,
+    timelineCursor: 0,
+    currentDate: uniqueSorted[0],
+    startedAt: nowIso,
+    updatedAt: nowIso,
+    llmCalls: 0,
+    failedDates: [],
+    skippedDates: [],
+    backfillOnlyMissing: true,
+  };
+  saveMigrationState(characterId, state);
+  void drivePalaceMigration(characterId, characterName);
+  return { success: true, state };
+}
+
 export async function runPalaceMigrationStep(
   characterId: string,
   characterName: string,
@@ -220,46 +303,82 @@ export async function runPalaceMigrationStep(
   const ms = getPalaceMigrationState(characterId);
   if (!ms || ms.status !== "running") return { success: true, done: true };
 
-  if (ms.dayIndex >= ms.dates.length) {
-    // 迁移收尾：跑全局关联沉思 + 按每月15日周期折叠历史月/季/半年/年度印象
-    await runPalaceDeepReflection(characterId, characterName, { recentLimit: 14 }).catch(() => {});
-    await ensurePalaceImpressionsUpToDate(characterId, characterName).catch(() => {});
-    const counts = await countPalaceByCharacter(characterId);
-    const timeline = loadSourceTimeline(characterId, { full: true });
-    const last = timeline[timeline.length - 1];
-    if (last) {
-      updatePalaceRingBuffer(characterId, {
-        watermarkEventId: last.id,
-        watermarkTimestamp: last.timestamp,
-        pendingCount: 0,
-      });
-    }
-    saveMigrationState(characterId, {
-      ...ms,
-      status: "done",
-      doneDays: ms.dates.length,
-      currentDate: null,
-      updatedAt: new Date().toISOString(),
-      report: {
-        nodes: counts.nodes,
-        boxes: counts.boxes,
-        states: counts.activeStates,
-        dailies: counts.dailies,
-        tensions: counts.activeTensions,
-        platesUpdated: counts.plates,
-        failedDates: ms.failedDates,
-        skippedDates: ms.skippedDates ?? [],
-      },
-    });
-    return { success: true, done: true };
-  }
-
-  stepBusy = true;
   const runStartedAt = ms.startedAt;
   const abortedByUser = (): boolean => {
     const newest = getPalaceMigrationState(characterId);
     return !newest || newest.status !== "running" || newest.startedAt !== runStartedAt;
   };
+
+  if (ms.dayIndex >= ms.dates.length) {
+    stepBusy = true;
+    try {
+      // 迁移/补跑收尾：全局关联沉思 + 周期岁月印象折叠（严禁静默吞错，失败立刻暂停）
+      const refRes = await runPalaceDeepReflection(characterId, characterName, { recentLimit: 14 });
+      if (abortedByUser()) return { success: false, error: "已手动暂停或重置" };
+      if (!refRes.success) {
+        const errMsg = `收尾关联沉思失败：${refRes.error || "未知错误"}`;
+        saveMigrationState(characterId, {
+          ...ms,
+          status: "paused",
+          failedStep: "reflection",
+          error: errMsg,
+          updatedAt: new Date().toISOString(),
+        });
+        return { success: false, error: errMsg };
+      }
+
+      const impRes = await ensurePalaceImpressionsUpToDate(characterId, characterName, { abortedByUser });
+      if (abortedByUser()) return { success: false, error: "已手动暂停或重置" };
+      if (impRes.error) {
+        const errMsg = `收尾岁月印象生成失败：${impRes.error}`;
+        saveMigrationState(characterId, {
+          ...ms,
+          status: "paused",
+          failedStep: "impression",
+          error: errMsg,
+          updatedAt: new Date().toISOString(),
+        });
+        return { success: false, error: errMsg };
+      }
+
+      const counts = await countPalaceByCharacter(characterId);
+      if (!ms.backfillOnlyMissing) {
+        const timeline = loadSourceTimeline(characterId, { full: true });
+        const last = timeline[timeline.length - 1];
+        if (last) {
+          updatePalaceRingBuffer(characterId, {
+            watermarkEventId: last.id,
+            watermarkTimestamp: last.timestamp,
+            pendingCount: 0,
+          });
+        }
+      }
+      saveMigrationState(characterId, {
+        ...ms,
+        status: "done",
+        doneDays: ms.dates.length,
+        currentDate: null,
+        failedStep: undefined,
+        error: undefined,
+        updatedAt: new Date().toISOString(),
+        report: {
+          nodes: counts.nodes,
+          boxes: counts.boxes,
+          states: counts.activeStates,
+          dailies: counts.dailies,
+          tensions: counts.activeTensions,
+          platesUpdated: counts.plates,
+          failedDates: ms.failedDates,
+          skippedDates: ms.skippedDates ?? [],
+        },
+      });
+      return { success: true, done: true };
+    } finally {
+      stepBusy = false;
+    }
+  }
+
+  stepBusy = true;
   try {
     const cfg = loadPalaceConfig();
     const targetDate = ms.dates[ms.dayIndex];
@@ -267,7 +386,16 @@ export async function runPalaceMigrationStep(
     const winSize = Math.max(12, cfg.eventWindowMaxEntries);
     let callCount = ms.llmCalls ?? 0;
 
-    if (dayEntries.length > 0 && ms.timelineCursor < dayEntries.length) {
+    // 补跑缺失日期模式：若该日已有提取节点，直接跳过提取，只补日记与睡前消化
+    let skipExtractForExisting = false;
+    if (ms.backfillOnlyMissing && ms.timelineCursor === 0 && dayEntries.length > 0) {
+      const existingNodes = await loadPalaceNodes(characterId);
+      if (existingNodes.some((n) => n.date === targetDate)) {
+        skipExtractForExisting = true;
+      }
+    }
+
+    if (!skipExtractForExisting && dayEntries.length > 0 && ms.timelineCursor < dayEntries.length) {
       const batch = dayEntries.slice(ms.timelineCursor, ms.timelineCursor + winSize);
       const anchorTs = batch[batch.length - 1].timestamp;
 
@@ -331,20 +459,31 @@ export async function runPalaceMigrationStep(
       }
     }
 
-    // 该日所有窗口已抽取完毕 → 执行当日日记与认知消化（沉淀门牌 / 清理过期状态 / 阁楼窗台流转）
+    // 该日所有窗口已抽取完毕 → 执行当日日记与认知消化（带重试，失败立刻暂停，绝不跳日）
     const today = dateString(0);
     if (targetDate < today) {
-      if (abortedByUser()) return { success: false, error: "已手动暂停或重置" };
-      callCount += 2; // daily + digestion
-      const digRes = await runPalaceDailyAndDigestion(characterId, characterName, targetDate, {
-        migrated: true,
-        skipLock: true,
-      });
-      if (abortedByUser()) return { success: false, error: "已手动暂停或重置" };
-      if (!digRes.success) {
-        // 同样禁止跳过：冻结在 daily 断点（timelineCursor 保持 dayEntries.length，恢复时不再重抽当天事件）
+      let digOk = false;
+      let digErr = "";
+      const maxTry = Math.max(1, cfg.retryCount + 1);
+      for (let attempt = 0; attempt < maxTry; attempt++) {
+        if (abortedByUser()) return { success: false, error: "已手动暂停或重置" };
+        callCount += 2; // daily + digestion
+        const digRes = await runPalaceDailyAndDigestion(characterId, characterName, targetDate, {
+          migrated: true,
+          skipLock: true,
+        });
+        if (abortedByUser()) return { success: false, error: "已手动暂停或重置" };
+        if (digRes.success) {
+          digOk = true;
+          break;
+        }
+        digErr = digRes.error || "未知错误";
+        if (isFatalApiError(digErr)) break;
+        if (attempt < maxTry - 1) await sleep(1500 * 2 ** attempt);
+      }
+      if (!digOk) {
         const failed = ms.failedDates.includes(targetDate) ? ms.failedDates : [...ms.failedDates, targetDate];
-        const errMsg = `${targetDate} 日记与睡前消化失败：${digRes.error || "未知错误"}`;
+        const errMsg = `${targetDate} 日记与睡前消化失败：${digErr}`;
         saveMigrationState(characterId, {
           ...ms,
           status: "paused",
@@ -361,12 +500,28 @@ export async function runPalaceMigrationStep(
     }
 
     const nextIdx = ms.dayIndex + 1;
-    // 每推进 7 天顺便做一次轻量沉思串联近一周脉络
+    // 每推进 7 天顺便做一次轻量沉思串联近一周脉络（同样禁止静默吞错）
     if (nextIdx % 7 === 0) {
       if (abortedByUser()) return { success: false, error: "已手动暂停或重置" };
       callCount += 1;
-      await runPalaceDeepReflection(characterId, characterName, { recentLimit: 8 }).catch(() => {});
+      const refRes = await runPalaceDeepReflection(characterId, characterName, { recentLimit: 8 });
       if (abortedByUser()) return { success: false, error: "已手动暂停或重置" };
+      if (!refRes.success) {
+        const failed = ms.failedDates.includes(targetDate) ? ms.failedDates : [...ms.failedDates, targetDate];
+        const errMsg = `${targetDate} 周期关联沉思失败：${refRes.error || "未知错误"}`;
+        saveMigrationState(characterId, {
+          ...ms,
+          status: "paused",
+          timelineCursor: dayEntries.length,
+          currentDate: targetDate,
+          failedDates: failed,
+          failedStep: "reflection",
+          llmCalls: callCount,
+          error: errMsg,
+          updatedAt: new Date().toISOString(),
+        });
+        return { success: false, error: errMsg };
+      }
     }
     const latest = getPalaceMigrationState(characterId);
     if (!latest || latest.status !== "running" || latest.startedAt !== runStartedAt) {

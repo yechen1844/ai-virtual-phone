@@ -82,7 +82,13 @@ async function executeCognitiveDigestionPass(params: {
   expiredStatesCount: number;
   dormantBoxesCount: number;
   summaryPrefix?: string;
-}): Promise<{ platesUpdated: number; tensionUpdatesCount: number; latestMoodNote: string }> {
+}): Promise<{
+  success: boolean;
+  error?: string;
+  platesUpdated: number;
+  tensionUpdatesCount: number;
+  latestMoodNote: string;
+}> {
   const {
     characterId,
     characterName,
@@ -171,52 +177,78 @@ async function executeCognitiveDigestionPass(params: {
       error: digRes.error,
     });
 
-    if (digRes.content && !digRes.wasTruncated) {
-      const parsed = parseJsonSafe<DigestionJson>(digRes.content);
-      if (parsed?.plateOps || parsed?.plates) {
-        const evoRes = await applyIncrementalPlateEvolution({
-          characterId,
-          date: targetDate,
-          nowIso: anchorIso,
-          reason: "digestion",
-          plateOps: parsed.plateOps,
-          legacyPlates: parsed.plates,
-        });
-        platesUpdated = evoRes.added + evoRes.updated + evoRes.demoted;
-      }
+    if (!digRes.content) {
+      return {
+        success: false,
+        error: digRes.error || "睡前认知消化 API 调用失败",
+        platesUpdated: 0,
+        tensionUpdatesCount: 0,
+        latestMoodNote,
+      };
+    }
+    if (digRes.wasTruncated) {
+      return {
+        success: false,
+        error: "睡前认知消化输出疑似截断",
+        platesUpdated: 0,
+        tensionUpdatesCount: 0,
+        latestMoodNote,
+      };
+    }
+    const parsed = parseJsonSafe<DigestionJson>(digRes.content);
+    if (!parsed) {
+      return {
+        success: false,
+        error: "睡前认知消化输出非合法 JSON",
+        platesUpdated: 0,
+        tensionUpdatesCount: 0,
+        latestMoodNote,
+      };
+    }
 
-      if (Array.isArray(parsed?.calendarAnchors)) {
-        for (const anch of parsed.calendarAnchors) {
-          await upsertPalaceCalendarAnchor(characterId, anch, anchorIso).catch(() => null);
+    if (parsed.plateOps || parsed.plates) {
+      const evoRes = await applyIncrementalPlateEvolution({
+        characterId,
+        date: targetDate,
+        nowIso: anchorIso,
+        reason: "digestion",
+        plateOps: parsed.plateOps,
+        legacyPlates: parsed.plates,
+      });
+      platesUpdated = evoRes.added + evoRes.updated + evoRes.demoted;
+    }
+
+    if (Array.isArray(parsed.calendarAnchors)) {
+      for (const anch of parsed.calendarAnchors) {
+        await upsertPalaceCalendarAnchor(characterId, anch, anchorIso).catch(() => null);
+      }
+    }
+
+    if (Array.isArray(parsed.tensionDecisions)) {
+      const updatedTensions: PalaceTensionItem[] = [];
+      for (const dec of parsed.tensionDecisions) {
+        if (!dec.id || !dec.status) continue;
+        const target = activeTensions.find((t) => t.id === dec.id);
+        if (target && target.status !== dec.status) {
+          updatedTensions.push({ ...target, status: dec.status, updatedAt: anchorIso });
         }
       }
-
-      if (Array.isArray(parsed?.tensionDecisions)) {
-        const updatedTensions: PalaceTensionItem[] = [];
-        for (const dec of parsed.tensionDecisions) {
-          if (!dec.id || !dec.status) continue;
-          const target = activeTensions.find((t) => t.id === dec.id);
-          if (target && target.status !== dec.status) {
-            updatedTensions.push({ ...target, status: dec.status, updatedAt: anchorIso });
-          }
-        }
-        if (updatedTensions.length > 0) {
-          await savePalaceTensions(updatedTensions);
-          tensionUpdatesCount = updatedTensions.length;
-        }
+      if (updatedTensions.length > 0) {
+        await savePalaceTensions(updatedTensions);
+        tensionUpdatesCount = updatedTensions.length;
       }
+    }
 
-      if (parsed?.moodNote?.trim()) {
-        latestMoodNote = parsed.moodNote.trim();
-        await savePalaceEmotion({
-          characterId,
-          valence: emotion?.valence ?? 0,
-          arousal: emotion?.arousal ?? 0.3,
-          closeness: emotion?.closeness ?? 0.65,
-          moodNote: latestMoodNote,
-          updatedAt: anchorIso,
-        });
-      }
+    if (parsed.moodNote?.trim()) {
+      latestMoodNote = parsed.moodNote.trim();
+      await savePalaceEmotion({
+        characterId,
+        valence: emotion?.valence ?? 0,
+        arousal: emotion?.arousal ?? 0.3,
+        closeness: emotion?.closeness ?? 0.65,
+        moodNote: latestMoodNote,
+        updatedAt: anchorIso,
+      });
     }
   }
 
@@ -234,7 +266,7 @@ async function executeCognitiveDigestionPass(params: {
   });
 
   await mirrorPalaceCoreToFloat(characterId).catch(() => {});
-  return { platesUpdated, tensionUpdatesCount, latestMoodNote };
+  return { success: true, platesUpdated, tensionUpdatesCount, latestMoodNote };
 }
 
 export async function runPalaceDailyAndDigestion(
@@ -314,48 +346,53 @@ export async function runPalaceDailyAndDigestion(
         error: dRes.error,
       });
 
-      if (dRes.content && !dRes.wasTruncated) {
-        const parsed = parseJsonSafe<DailyJson>(dRes.content);
-        const content = parsed?.content?.trim();
-        if (content) {
-          const indexText = (parsed?.indexText || content.slice(0, 70)).trim();
-          let contentEmbedding: number[] | undefined;
-          let indexEmbedding: number[] | undefined;
-          if (hasEmb && embConfig) {
-            const [cEmb, iEmb] = await Promise.all([
-              generateEmbedding(content, embConfig),
-              generateEmbedding(indexText, embConfig),
-            ]);
-            if (cEmb) contentEmbedding = cEmb;
-            if (iEmb) indexEmbedding = iEmb;
-          }
-          const daily: PalaceDaily = {
-            id: `pday_${characterId}_${targetDate.replace(/-/g, "")}`,
-            characterId,
-            date: targetDate,
-            content,
-            indexText,
-            emotion: {
-              valence: clampNum(parsed?.emotion?.valence, -1, 1, 0),
-              arousal: clampNum(parsed?.emotion?.arousal, 0, 1, 0.3),
-            },
-            moodSummary: parsed?.moodSummary?.trim(),
-            contentEmbedding,
-            indexEmbedding,
-            migrated: opts?.migrated,
-            createdAt: anchorIso,
-            updatedAt: anchorIso,
-          };
-          await savePalaceDaily(daily);
-        }
+      if (!dRes.content) {
+        return { success: false, error: dRes.error || "每日日记 API 调用失败", platesUpdated: 0 };
       }
+      if (dRes.wasTruncated) {
+        return { success: false, error: "每日日记输出疑似截断", platesUpdated: 0 };
+      }
+      const parsed = parseJsonSafe<DailyJson>(dRes.content);
+      const content = parsed?.content?.trim();
+      if (!content) {
+        return { success: false, error: "每日日记输出非合法 JSON 或正文为空", platesUpdated: 0 };
+      }
+      const indexText = (parsed?.indexText || content.slice(0, 70)).trim();
+      let contentEmbedding: number[] | undefined;
+      let indexEmbedding: number[] | undefined;
+      if (hasEmb && embConfig) {
+        const [cEmb, iEmb] = await Promise.all([
+          generateEmbedding(content, embConfig),
+          generateEmbedding(indexText, embConfig),
+        ]);
+        if (cEmb) contentEmbedding = cEmb;
+        if (iEmb) indexEmbedding = iEmb;
+      }
+      const daily: PalaceDaily = {
+        id: `pday_${characterId}_${targetDate.replace(/-/g, "")}`,
+        characterId,
+        date: targetDate,
+        content,
+        indexText,
+        emotion: {
+          valence: clampNum(parsed?.emotion?.valence, -1, 1, 0),
+          arousal: clampNum(parsed?.emotion?.arousal, 0, 1, 0.3),
+        },
+        moodSummary: parsed?.moodSummary?.trim(),
+        contentEmbedding,
+        indexEmbedding,
+        migrated: opts?.migrated,
+        createdAt: anchorIso,
+        updatedAt: anchorIso,
+      };
+      await savePalaceDaily(daily);
     }
 
     // 3. 睡前认知消化：增量更新常驻门牌 + 日历锚点 + 阁楼/窗台状态机 + 报告
     const recentNodes = (dayNodes.length > 0 ? dayNodes : allNodes.slice(-8)).map(
       (n) => `[${n.date}] ${n.content}`,
     );
-    const { platesUpdated } = await executeCognitiveDigestionPass({
+    const digestOut = await executeCognitiveDigestionPass({
       characterId,
       characterName,
       targetDate,
@@ -367,6 +404,10 @@ export async function runPalaceDailyAndDigestion(
       expiredStatesCount,
       dormantBoxesCount,
     });
+    if (!digestOut.success) {
+      return { success: false, error: digestOut.error || "睡前认知消化失败", platesUpdated: 0 };
+    }
+    const { platesUpdated } = digestOut;
 
     // 日常跨天消化时顺便跑一次关联沉思 + 检查是否到达新月份/季/半年/年印象节点
     if (!opts?.migrated && recentNodes.length > 0) {
@@ -418,7 +459,7 @@ export async function runPalaceStageDigestionAndReflection(
     const charCtx = buildPalaceCharacterContext(characterId);
     const userName = getUserName(characterId);
 
-    const { platesUpdated } = await executeCognitiveDigestionPass({
+    const digestOut = await executeCognitiveDigestionPass({
       characterId,
       characterName,
       targetDate,
@@ -431,17 +472,27 @@ export async function runPalaceStageDigestionAndReflection(
       dormantBoxesCount,
       summaryPrefix: "[阶段反刍与沉思] ",
     });
+    if (!digestOut.success) {
+      return {
+        success: false,
+        error: digestOut.error || "阶段消化失败",
+        platesUpdated: 0,
+        linksAdded: 0,
+        communitiesCount: 0,
+      };
+    }
 
     const refRes = await runPalaceDeepReflection(characterId, characterName, { recentLimit: 10 });
-
-    const st = loadPalaceCharacterState(characterId);
-    st.digestRoundCount = 0;
-    savePalaceCharacterState(st);
+    if (refRes.success) {
+      const st = loadPalaceCharacterState(characterId);
+      st.digestRoundCount = 0;
+      savePalaceCharacterState(st);
+    }
 
     return {
       success: refRes.success,
       error: refRes.error,
-      platesUpdated,
+      platesUpdated: digestOut.platesUpdated,
       linksAdded: refRes.linksAdded,
       communitiesCount: refRes.communitiesCount,
     };
@@ -474,16 +525,30 @@ export async function maybeTriggerPalaceDaily(
       ),
     ).sort();
 
+    let allOk = true;
     for (const d of dates) {
       const exists = await getPalaceDaily(characterId, d);
       if (!exists) {
-        await runPalaceDailyAndDigestion(characterId, characterName, d);
+        const res = await runPalaceDailyAndDigestion(characterId, characterName, d);
+        if (!res.success) {
+          allOk = false;
+          const cur = loadPalaceCharacterState(characterId);
+          cur.failedDailyDates = [
+            ...cur.failedDailyDates.filter((x) => x.date !== d),
+            { date: d, reason: res.error || "自动补写日记失败", at: new Date().toISOString() },
+          ].slice(-30);
+          savePalaceCharacterState(cur);
+          break;
+        }
       }
     }
 
-    const refreshed = loadPalaceCharacterState(characterId);
-    refreshed.lastDailyCheckDate = today;
-    savePalaceCharacterState(refreshed);
+    if (allOk) {
+      const refreshed = loadPalaceCharacterState(characterId);
+      refreshed.lastDailyCheckDate = today;
+      refreshed.failedDailyDates = refreshed.failedDailyDates.filter((x) => !dates.includes(x.date));
+      savePalaceCharacterState(refreshed);
+    }
   } finally {
     dailyInFlight.delete(characterId);
   }

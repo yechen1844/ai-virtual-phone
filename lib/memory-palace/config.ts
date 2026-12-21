@@ -24,7 +24,7 @@ registerDynamicPrefix(CONFIG_KEY);
 registerDynamicPrefix(STATE_PREFIX);
 
 export const DEFAULT_PALACE_CONFIG: PalaceConfig = {
-  configSchemaVersion: 3,
+  configSchemaVersion: 4,
   enabledCharacters: {},
   eventTriggerCount: 100,
   eventWindowMaxEntries: 200,
@@ -61,8 +61,26 @@ export function loadPalaceConfig(): PalaceConfig {
       (!p.configSchemaVersion || p.configSchemaVersion < 2) &&
       p.eventTriggerCount === 24 &&
       p.eventWindowMaxEntries === 40;
+    const shouldUpgradeV4Prompts = !p.configSchemaVersion || p.configSchemaVersion < 4;
+    const upgradePromptIfOldDefault = (key: PalacePromptKey, saved: string | undefined): string => {
+      if (!saved) return DEFAULT_PALACE_PROMPTS[key];
+      if (!shouldUpgradeV4Prompts || key === "linter") return saved;
+      if (saved.includes("请以 {{char}} 自己的第一人称")) return saved;
+      const oldDefaultMarkers: Record<Exclude<PalacePromptKey, "linter">, string> = {
+        extract: "校门口小吃摊整顿",
+        boxCompress: "整合后的连贯回忆",
+        daily: "今日核心事件与实体索引",
+        digestion: "睡前增量认知消化",
+        reflection: "他也是这样嘴硬心软",
+        impression: "这段时期的底稿材料",
+      };
+      if (saved.includes(oldDefaultMarkers[key]) || saved.includes("铁律：全文 100%")) {
+        return DEFAULT_PALACE_PROMPTS[key];
+      }
+      return saved;
+    };
     const loaded: PalaceConfig = {
-      configSchemaVersion: 3,
+      configSchemaVersion: 4,
       enabledCharacters:
         p.enabledCharacters && typeof p.enabledCharacters === "object" ? p.enabledCharacters : {},
       eventTriggerCount: shouldUpgradeV1
@@ -92,16 +110,16 @@ export function loadPalaceConfig(): PalaceConfig {
       migrationDefaultDays: num(p.migrationDefaultDays, 0, 0, 3650),
       customSupplement: typeof p.customSupplement === "string" ? p.customSupplement : "",
       prompts: {
-        extract: p.prompts?.extract || DEFAULT_PALACE_PROMPTS.extract,
-        boxCompress: p.prompts?.boxCompress || DEFAULT_PALACE_PROMPTS.boxCompress,
-        digestion: p.prompts?.digestion || DEFAULT_PALACE_PROMPTS.digestion,
-        daily: p.prompts?.daily || DEFAULT_PALACE_PROMPTS.daily,
-        reflection: p.prompts?.reflection || DEFAULT_PALACE_PROMPTS.reflection,
+        extract: upgradePromptIfOldDefault("extract", p.prompts?.extract),
+        boxCompress: upgradePromptIfOldDefault("boxCompress", p.prompts?.boxCompress),
+        digestion: upgradePromptIfOldDefault("digestion", p.prompts?.digestion),
+        daily: upgradePromptIfOldDefault("daily", p.prompts?.daily),
+        reflection: upgradePromptIfOldDefault("reflection", p.prompts?.reflection),
         linter: p.prompts?.linter || DEFAULT_PALACE_PROMPTS.linter,
-        impression: p.prompts?.impression || DEFAULT_PALACE_PROMPTS.impression,
+        impression: upgradePromptIfOldDefault("impression", p.prompts?.impression),
       },
     };
-    if (shouldUpgradeV1) {
+    if (shouldUpgradeV1 || shouldUpgradeV4Prompts) {
       kvSet(CONFIG_KEY, JSON.stringify(loaded));
     }
     return loaded;

@@ -265,10 +265,11 @@ export type PalaceMigrationState = {
   startedAt: string | null;
   updatedAt: string | null;
   error?: string;
-  failedStep?: "extract" | "daily" | "reflection";
+  failedStep?: "extract" | "daily" | "digestion" | "reflection" | "impression";
   llmCalls?: number;
   failedDates: string[];
   skippedDates?: string[];
+  backfillOnlyMissing?: boolean;
   report?: PalaceMigrationReport;
 };
 

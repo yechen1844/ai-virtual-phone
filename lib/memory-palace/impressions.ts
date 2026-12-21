@@ -98,9 +98,9 @@ async function generateImpressionText(params: {
   periodStart: string;
   periodEnd: string;
   materials: string;
-}): Promise<ImpressionJson | null> {
+}): Promise<{ ok: true; data: ImpressionJson } | { ok: false; error: string }> {
   const apiConfig = resolveAuxiliaryApiConfig("complexMemoryApiConfigId");
-  if (!apiConfig) return null;
+  if (!apiConfig) return { ok: false, error: "未配置记忆生成 API" };
 
   const cfg = loadPalaceConfig();
   const charCtx = buildPalaceCharacterContext(params.characterId);
@@ -139,8 +139,11 @@ async function generateImpressionText(params: {
     error: res.error,
   });
 
-  if (!res.content || res.wasTruncated) return null;
-  return parseJsonSafe<ImpressionJson>(res.content);
+  if (!res.content) return { ok: false, error: res.error || "岁月印象 API 调用失败" };
+  if (res.wasTruncated) return { ok: false, error: "岁月印象输出疑似截断" };
+  const parsed = parseJsonSafe<ImpressionJson>(res.content);
+  if (!parsed?.summary?.trim()) return { ok: false, error: "岁月印象输出非合法 JSON 或正文为空" };
+  return { ok: true, data: parsed };
 }
 
 function buildMonthMaterials(
@@ -198,7 +201,7 @@ export async function ensurePalaceImpressionsUpToDate(
   characterId: string,
   characterName: string,
   opts?: { abortedByUser?: () => boolean; upToDate?: string },
-): Promise<{ generated: number; folded: number }> {
+): Promise<{ generated: number; folded: number; error?: string }> {
   if (inFlightImpressions.has(characterId)) return { generated: 0, folded: 0 };
   inFlightImpressions.add(characterId);
 
@@ -267,7 +270,7 @@ export async function ensurePalaceImpressionsUpToDate(
         continue;
       }
 
-      const parsed = await generateImpressionText({
+      const genRes = await generateImpressionText({
         characterId,
         characterName,
         granularity: "month",
@@ -275,7 +278,14 @@ export async function ensurePalaceImpressionsUpToDate(
         periodEnd,
         materials: text,
       });
-      if (!parsed?.summary?.trim()) continue;
+      if (!genRes.ok) {
+        return {
+          generated,
+          folded,
+          error: `${periodStart} ~ ${periodEnd} 月度印象生成失败：${genRes.error}`,
+        };
+      }
+      const parsed = genRes.data;
 
       const rec: PalaceImpression = {
         id: makeImpId("month", periodStart),
@@ -284,7 +294,7 @@ export async function ensurePalaceImpressionsUpToDate(
         periodStart,
         periodEnd,
         cycleYearIndex,
-        summary: parsed.summary.trim(),
+        summary: parsed.summary!.trim(),
         emotionalTone: parsed.emotionalTone?.trim() || "温柔念想",
         majorSwings: (parsed.majorSwings ?? []).map((s) => s.trim()).filter(Boolean).slice(0, 4),
         sourceIds,
@@ -311,11 +321,13 @@ export async function ensurePalaceImpressionsUpToDate(
     );
     const maxYearIdx = Math.floor(totalMonthsEnded / 12);
 
+    let foldError: string | undefined;
     const foldPairOrGroup = async (
       granularity: PalaceImpressionGranularity,
       children: PalaceImpression[],
       cycleYearIndex: number,
     ): Promise<PalaceImpression | null> => {
+      if (foldError) return null;
       const periodStart = children[0].periodStart;
       const periodEnd = children[children.length - 1].periodEnd;
       const key = `${granularity}:${periodStart}:${periodEnd}`;
@@ -330,7 +342,7 @@ export async function ensurePalaceImpressionsUpToDate(
       let majorSwings: string[] = [];
 
       if (text.trim()) {
-        const parsed = await generateImpressionText({
+        const genRes = await generateImpressionText({
           characterId,
           characterName,
           granularity,
@@ -338,8 +350,12 @@ export async function ensurePalaceImpressionsUpToDate(
           periodEnd,
           materials: text,
         });
-        if (!parsed?.summary?.trim()) return null;
-        summary = parsed.summary.trim();
+        if (!genRes.ok) {
+          foldError = `${periodStart} ~ ${periodEnd} ${GRANULARITY_LABELS[granularity]}折叠失败：${genRes.error}`;
+          return null;
+        }
+        const parsed = genRes.data;
+        summary = parsed.summary!.trim();
         emotionalTone = parsed.emotionalTone?.trim() || "柔暖回甘";
         majorSwings = (parsed.majorSwings ?? []).map((s) => s.trim()).filter(Boolean).slice(0, 4);
         folded += 1;
@@ -403,9 +419,12 @@ export async function ensurePalaceImpressionsUpToDate(
       if (halfYears[0] && halfYears[1]) {
         await foldPairOrGroup("year", [halfYears[0], halfYears[1]], yIdx);
       }
+      if (foldError) {
+        return { generated, folded, error: foldError };
+      }
     }
 
-    return { generated, folded };
+    return { generated, folded, ...(foldError ? { error: foldError } : {}) };
   } finally {
     inFlightImpressions.delete(characterId);
   }

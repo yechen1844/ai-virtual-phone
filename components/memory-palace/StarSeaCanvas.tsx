@@ -49,6 +49,8 @@ type CanvasStarKind =
   | "hope"
   | "daily";
 
+type SpriteToneKey = "plate" | "impression" | "anchor" | "state" | "box" | "cool" | "dormant";
+
 interface CanvasStar {
   id: string;
   layer: StarLayerKey;
@@ -131,6 +133,26 @@ interface GlowingRingSpec {
   ticks: number;
 }
 
+interface PrecomputedRingUnit {
+  spec: GlowingRingSpec;
+  cosTX: number;
+  sinTX: number;
+  cosTZ: number;
+  sinTZ: number;
+  outerRadii: Float32Array;
+  thetas: Float32Array;
+}
+
+interface SpriteAtlas {
+  glow: Record<SpriteToneKey, HTMLCanvasElement>;
+  needle: Record<SpriteToneKey, HTMLCanvasElement>;
+  diag: Record<SpriteToneKey, HTMLCanvasElement>;
+  anamorphic: Record<SpriteToneKey, HTMLCanvasElement>;
+  coreNight: HTMLCanvasElement;
+  coreDay: HTMLCanvasElement;
+  nebula: [HTMLCanvasElement, HTMLCanvasElement];
+}
+
 const ROOM_TITLES: Record<PalacePlateRoom, string> = {
   user: "铭牌 · 关于你",
   self: "铭牌 · 关于我",
@@ -156,6 +178,51 @@ const TENSION_STATUS_LABEL: Record<PalaceTensionStatus, string> = {
 const ROMANS = ["XII", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI"];
 const DUST_COLORS = ["#FFFFFF", "#DAE6F8", "#EFE5D4", "#E6DDF2"];
 
+const OPTICAL_PALETTES: Record<SpriteToneKey, OpticalPalette> = {
+  plate: {
+    core: "#FFFFFF",
+    mid: "rgba(246,222,172,0.85)",
+    outer: "rgba(216,182,118,0.22)",
+    hex: "#F7E2B4",
+  },
+  impression: {
+    core: "#FFFFFF",
+    mid: "rgba(242,196,214,0.84)",
+    outer: "rgba(198,142,176,0.22)",
+    hex: "#F5CADB",
+  },
+  anchor: {
+    core: "#FFFFFF",
+    mid: "rgba(252,202,182,0.85)",
+    outer: "rgba(228,148,128,0.22)",
+    hex: "#FFD4C2",
+  },
+  state: {
+    core: "#FFF6F7",
+    mid: "rgba(248,108,126,0.88)",
+    outer: "rgba(212,56,78,0.25)",
+    hex: "#FF8596",
+  },
+  box: {
+    core: "#FFFFFF",
+    mid: "rgba(244,214,158,0.84)",
+    outer: "rgba(212,168,98,0.21)",
+    hex: "#F6DAA4",
+  },
+  cool: {
+    core: "#FFFFFF",
+    mid: "rgba(186,218,248,0.84)",
+    outer: "rgba(122,168,218,0.20)",
+    hex: "#CCE4FC",
+  },
+  dormant: {
+    core: "#EDF2FA",
+    mid: "rgba(172,186,212,0.45)",
+    outer: "rgba(128,144,176,0.12)",
+    hex: "#BCCAE2",
+  },
+};
+
 const GLOWING_RINGS: GlowingRingSpec[] = [
   // 1. Horizontal Equatorial Double-Rail Minute Ring (横着一道)
   {
@@ -167,9 +234,9 @@ const GLOWING_RINGS: GlowingRingSpec[] = [
     tiltX: 1.34,
     tiltZ: 0.0,
     speed: 0.055,
-    steps: 90,
+    steps: 84,
     tone: "champagne",
-    ticks: 45,
+    ticks: 42,
   },
   // 2. Tilted Double-Lined Square-Tooth Gear Clock Ring (双线方形齿轮环)
   {
@@ -181,7 +248,7 @@ const GLOWING_RINGS: GlowingRingSpec[] = [
     tiltX: 0.88,
     tiltZ: -0.44,
     speed: -0.075,
-    steps: 216,
+    steps: 180,
     tone: "silver",
     ticks: 12,
   },
@@ -195,7 +262,7 @@ const GLOWING_RINGS: GlowingRingSpec[] = [
     tiltX: 0.72,
     tiltZ: 0.54,
     speed: 0.095,
-    steps: 180,
+    steps: 150,
     tone: "champagne",
     ticks: 0,
   },
@@ -209,15 +276,263 @@ const GLOWING_RINGS: GlowingRingSpec[] = [
     tiltX: 0.25,
     tiltZ: 1.18,
     speed: -0.11,
-    steps: 84,
+    steps: 72,
     tone: "silver",
     ticks: 0,
   },
 ];
 
+function mechanicalRadius(
+  theta: number,
+  baseR: number,
+  profile: "smooth" | "gear" | "sawtooth" | "segmented",
+  teeth: number,
+  toothH: number,
+): number {
+  if (profile === "gear" && teeth > 0) {
+    const p = (((theta / (Math.PI * 2)) * teeth) % 1 + 1) % 1;
+    let h = 0;
+    if (p < 0.36) h = 1;
+    else if (p < 0.46) h = 1 - (p - 0.36) / 0.1;
+    else if (p < 0.9) h = 0;
+    else h = (p - 0.9) / 0.1;
+    return baseR * (1 + toothH * h);
+  }
+  if (profile === "sawtooth" && teeth > 0) {
+    const p = (((theta / (Math.PI * 2)) * teeth) % 1 + 1) % 1;
+    const h = p < 0.82 ? p / 0.82 : 1 - (p - 0.82) / 0.18;
+    return baseR * (1 + toothH * h);
+  }
+  return baseR;
+}
+
+const PRECOMPUTED_RINGS: PrecomputedRingUnit[] = GLOWING_RINGS.map((spec) => {
+  const outerRadii = new Float32Array(spec.steps + 1);
+  const thetas = new Float32Array(spec.steps + 1);
+  for (let i = 0; i <= spec.steps; i += 1) {
+    const th = (i / spec.steps) * Math.PI * 2;
+    thetas[i] = th;
+    outerRadii[i] = mechanicalRadius(th, spec.rad, spec.profile, spec.teeth, spec.toothH);
+  }
+  return {
+    spec,
+    cosTX: Math.cos(spec.tiltX),
+    sinTX: Math.sin(spec.tiltX),
+    cosTZ: Math.cos(spec.tiltZ),
+    sinTZ: Math.sin(spec.tiltZ),
+    outerRadii,
+    thetas,
+  };
+});
+
+function resolveSpriteTone(kind: CanvasStarKind, dormant?: boolean): SpriteToneKey {
+  if (dormant) return "dormant";
+  if (kind === "plate") return "plate";
+  if (kind === "impression") return "impression";
+  if (kind === "anchor") return "anchor";
+  if (kind === "state") return "state";
+  if (kind === "box" || kind === "hope") return "box";
+  return "cool";
+}
+
+function drawSpriteNeedle(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  len: number,
+  thick: number,
+  angle: number,
+  coreCol: string,
+  midCol: string,
+) {
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(angle);
+  const g = ctx.createLinearGradient(-len, 0, len, 0);
+  g.addColorStop(0, "rgba(255,255,255,0)");
+  g.addColorStop(0.28, midCol);
+  g.addColorStop(0.5, coreCol);
+  g.addColorStop(0.72, midCol);
+  g.addColorStop(1, "rgba(255,255,255,0)");
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.moveTo(-len, 0);
+  ctx.quadraticCurveTo(0, -thick, len, 0);
+  ctx.quadraticCurveTo(0, thick, -len, 0);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+function makeOffscreen(w: number, h: number): [HTMLCanvasElement, CanvasRenderingContext2D] {
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  return [c, c.getContext("2d")!];
+}
+
+let cachedAtlas: SpriteAtlas | null = null;
+
+/**
+ * Pre-bake all optical star veils, diffraction needles, diagonal rays, anamorphic shimmers,
+ * central core & nebula puffs ONCE onto tiny offscreen canvases -> ZERO per-frame gradient allocations!
+ */
+function getSpriteAtlas(): SpriteAtlas | null {
+  if (typeof document === "undefined") return null;
+  if (cachedAtlas) return cachedAtlas;
+
+  const glow = {} as Record<SpriteToneKey, HTMLCanvasElement>;
+  const needle = {} as Record<SpriteToneKey, HTMLCanvasElement>;
+  const diag = {} as Record<SpriteToneKey, HTMLCanvasElement>;
+  const anamorphic = {} as Record<SpriteToneKey, HTMLCanvasElement>;
+
+  for (const key of Object.keys(OPTICAL_PALETTES) as SpriteToneKey[]) {
+    const pal = OPTICAL_PALETTES[key];
+
+    // 1. Soft optical veil + Airy inner corona (96x96)
+    const [gc, gctx] = makeOffscreen(96, 96);
+    const halfG = 48;
+    const vg = gctx.createRadialGradient(halfG, halfG, 0, halfG, halfG, 46);
+    vg.addColorStop(0, pal.outer);
+    vg.addColorStop(0.32, pal.outer);
+    vg.addColorStop(0.65, "rgba(175, 198, 238, 0.035)");
+    vg.addColorStop(1, "rgba(0,0,0,0)");
+    gctx.globalAlpha = 0.62;
+    gctx.fillStyle = vg;
+    gctx.beginPath();
+    gctx.arc(halfG, halfG, 46, 0, Math.PI * 2);
+    gctx.fill();
+
+    const cg = gctx.createRadialGradient(halfG, halfG, 0, halfG, halfG, 22);
+    cg.addColorStop(0, "rgba(255,255,255,0.44)");
+    cg.addColorStop(0.22, pal.mid);
+    cg.addColorStop(0.58, pal.outer);
+    cg.addColorStop(1, "rgba(0,0,0,0)");
+    gctx.globalAlpha = 0.64;
+    gctx.fillStyle = cg;
+    gctx.beginPath();
+    gctx.arc(halfG, halfG, 22, 0, Math.PI * 2);
+    gctx.fill();
+    glow[key] = gc;
+
+    // 2. Vertical & horizontal gossamer needles + soft concave heart + micro pinpoint core (128x128)
+    const [nc, nctx] = makeOffscreen(128, 128);
+    const halfN = 64;
+    nctx.globalCompositeOperation = "lighter";
+    nctx.globalAlpha = 0.72;
+    drawSpriteNeedle(nctx, halfN, halfN, 58, 1.55, Math.PI / 2, "rgba(255,255,255,0.78)", pal.mid);
+    drawSpriteNeedle(nctx, halfN, halfN, 42, 1.32, 0, "rgba(255,255,255,0.78)", pal.mid);
+
+    // Whisper-soft concave heart
+    nctx.globalAlpha = 0.38;
+    const sg = nctx.createRadialGradient(halfN, halfN, 0, halfN, halfN, 16);
+    sg.addColorStop(0, "rgba(255,255,255,0.52)");
+    sg.addColorStop(0.45, pal.hex);
+    sg.addColorStop(1, "rgba(255,255,255,0)");
+    nctx.fillStyle = sg;
+    nctx.beginPath();
+    for (let i = 0; i < 4; i += 1) {
+      const a = i * (Math.PI / 2);
+      const rTip = i % 2 === 0 ? 16 : 12;
+      const nextA = (i + 1) * (Math.PI / 2);
+      const rNext = (i + 1) % 2 === 0 ? 16 : 12;
+      const midA = a + Math.PI / 4;
+      if (i === 0) nctx.moveTo(halfN + Math.cos(a) * rTip, halfN + Math.sin(a) * rTip);
+      nctx.quadraticCurveTo(
+        halfN + Math.cos(midA) * 2.2,
+        halfN + Math.sin(midA) * 2.2,
+        halfN + Math.cos(nextA) * rNext,
+        halfN + Math.sin(nextA) * rNext,
+      );
+    }
+    nctx.closePath();
+    nctx.fill();
+
+    // Delicate non-blinding pinpoint micro-core
+    nctx.globalAlpha = 0.58;
+    nctx.fillStyle = "#FFFFFF";
+    nctx.beginPath();
+    nctx.arc(halfN, halfN, 1.55, 0, Math.PI * 2);
+    nctx.fill();
+    needle[key] = nc;
+
+    // 3. 45-degree diagonal gossamer micro-needles (96x96)
+    const [dc, dctx] = makeOffscreen(96, 96);
+    dctx.globalAlpha = 0.68;
+    drawSpriteNeedle(dctx, 48, 48, 36, 1.0, Math.PI / 4, "rgba(255,255,255,0.62)", pal.outer);
+    drawSpriteNeedle(dctx, 48, 48, 36, 1.0, -Math.PI / 4, "rgba(255,255,255,0.62)", pal.outer);
+    diag[key] = dc;
+
+    // 4. Foreground anamorphic horizontal shimmer (128x24)
+    const [ac, actx] = makeOffscreen(128, 24);
+    actx.globalAlpha = 0.58;
+    drawSpriteNeedle(actx, 64, 12, 60, 0.95, 0, "rgba(255,255,255,0.72)", pal.outer);
+    anamorphic[key] = ac;
+  }
+
+  // 5. Central glowing sanctuary core sprites (night & day, 160x160)
+  const buildCoreSprite = (isDayCore: boolean): HTMLCanvasElement => {
+    const [cc, cctx] = makeOffscreen(160, 160);
+    const half = 80;
+    cctx.globalCompositeOperation = "lighter";
+    const g1 = cctx.createRadialGradient(half, half, 0, half, half, 74);
+    if (isDayCore) {
+      g1.addColorStop(0, "rgba(255, 253, 246, 0.44)");
+      g1.addColorStop(0.32, "rgba(248, 238, 216, 0.18)");
+      g1.addColorStop(1, "rgba(255, 255, 255, 0)");
+    } else {
+      g1.addColorStop(0, "rgba(255, 248, 232, 0.26)");
+      g1.addColorStop(0.28, "rgba(222, 208, 182, 0.11)");
+      g1.addColorStop(0.62, "rgba(162, 184, 218, 0.035)");
+      g1.addColorStop(1, "rgba(0, 0, 0, 0)");
+    }
+    cctx.fillStyle = g1;
+    cctx.beginPath();
+    cctx.arc(half, half, 74, 0, Math.PI * 2);
+    cctx.fill();
+
+    drawSpriteNeedle(cctx, half, half, 60, 1.2, 0, "rgba(255,255,255,0.75)", "rgba(255, 250, 238, 0.65)");
+    drawSpriteNeedle(cctx, half, half, 40, 1.0, Math.PI / 2, "rgba(255,255,255,0.75)", "rgba(255, 250, 238, 0.65)");
+
+    const coreG = cctx.createRadialGradient(half, half, 0, half, half, 14);
+    coreG.addColorStop(0, "rgba(255, 255, 255, 0.82)");
+    coreG.addColorStop(0.45, "rgba(255, 244, 220, 0.42)");
+    coreG.addColorStop(1, "rgba(255, 255, 255, 0)");
+    cctx.fillStyle = coreG;
+    cctx.beginPath();
+    cctx.arc(half, half, 14, 0, Math.PI * 2);
+    cctx.fill();
+    return cc;
+  };
+
+  // 6. Nebula puffs (96x96)
+  const buildNebula = (rgba: string): HTMLCanvasElement => {
+    const [nc, nctx] = makeOffscreen(96, 96);
+    const ng = nctx.createRadialGradient(48, 48, 2, 48, 48, 46);
+    ng.addColorStop(0, rgba);
+    ng.addColorStop(1, "rgba(0,0,0,0)");
+    nctx.fillStyle = ng;
+    nctx.beginPath();
+    nctx.arc(48, 48, 46, 0, Math.PI * 2);
+    nctx.fill();
+    return nc;
+  };
+
+  cachedAtlas = {
+    glow,
+    needle,
+    diag,
+    anamorphic,
+    coreNight: buildCoreSprite(false),
+    coreDay: buildCoreSprite(true),
+    nebula: [buildNebula("rgba(210,192,162,0.055)"), buildNebula("rgba(110,142,196,0.06)")],
+  };
+  return cachedAtlas;
+}
+
 function createDust3D(): DustStar3D[] {
   const arr: DustStar3D[] = [];
-  for (let i = 0; i < 220; i += 1) {
+  for (let i = 0; i < 180; i += 1) {
     const arm = i % 2;
     const rad = 0.28 + Math.pow(Math.random(), 0.8) * 1.25;
     const theta = arm * Math.PI + rad * 2.2 + (Math.random() - 0.5) * 0.85;
@@ -259,9 +574,6 @@ function hashSeed(input: string): number {
   return Math.abs(h);
 }
 
-/**
- * Place each star cleanly on layered 3D Fibonacci golden-angle shells (r >= 0.30 so the glowing sanctuary core at 0,0,0 breathes).
- */
 function computeSphereCoord3D(
   kind: CanvasStarKind,
   index: number,
@@ -286,7 +598,7 @@ function computeSphereCoord3D(
   }
   if (kind === "impression") {
     const theta = index * goldenAngle * 1.8 + 0.8 + jitterTheta;
-    const shellR = 0.50 + (index % 3) * 0.06;
+    const shellR = 0.5 + (index % 3) * 0.06;
     const wy = -0.34 - (index % 2) * 0.14;
     const hr = Math.sqrt(Math.max(0.08, shellR * shellR - wy * wy));
     return { wx: Math.cos(theta) * hr, wy, wz: Math.sin(theta) * hr };
@@ -294,7 +606,7 @@ function computeSphereCoord3D(
   if (kind === "anchor") {
     const theta = (index / safeTotal) * Math.PI * 2 + 1.1 + jitterTheta;
     const shellR = 0.58 + (index % 2) * 0.07;
-    const wy = -0.22 + (index % 3 - 1) * 0.14;
+    const wy = -0.22 + ((index % 3) - 1) * 0.14;
     const hr = Math.sqrt(Math.max(0.1, shellR * shellR - wy * wy));
     return { wx: Math.cos(theta) * hr, wy, wz: Math.sin(theta) * hr };
   }
@@ -315,11 +627,10 @@ function computeSphereCoord3D(
   if (kind === "daily") {
     const theta = index * goldenAngle * 2.2 + 1.7 + jitterTheta;
     const shellR = 0.66 + (index % 4) * 0.05;
-    const yNorm = 0.18 + u * 0.62; // lower southern sky hemisphere
+    const yNorm = 0.18 + u * 0.62;
     const hr = Math.sqrt(Math.max(0.04, 1 - yNorm * yNorm)) * shellR;
     return { wx: Math.cos(theta) * hr, wy: yNorm * shellR * 0.82, wz: Math.sin(theta) * hr };
   }
-  // box & orphan_node across lush middle 3D spherical shell
   const yNorm = 1 - u * 2;
   const shellR = (kind === "box" ? 0.45 : 0.62) + ((index * 13) % 10) * 0.032 + jitterR;
   const hr = Math.sqrt(Math.max(0.03, 1 - yNorm * yNorm)) * shellR;
@@ -331,54 +642,10 @@ function computeSphereCoord3D(
   };
 }
 
-function mechanicalRadius(
-  theta: number,
-  baseR: number,
-  profile: "smooth" | "gear" | "sawtooth" | "segmented",
-  teeth: number,
-  toothH: number,
-): number {
-  if (profile === "gear" && teeth > 0) {
-    const p = (((theta / (Math.PI * 2)) * teeth) % 1 + 1) % 1;
-    let h = 0;
-    if (p < 0.36) h = 1;
-    else if (p < 0.46) h = 1 - (p - 0.36) / 0.1;
-    else if (p < 0.9) h = 0;
-    else h = (p - 0.9) / 0.1;
-    return baseR * (1 + toothH * h);
-  }
-  if (profile === "sawtooth" && teeth > 0) {
-    const p = (((theta / (Math.PI * 2)) * teeth) % 1 + 1) % 1;
-    const h = p < 0.82 ? p / 0.82 : 1 - (p - 0.82) / 0.18;
-    return baseR * (1 + toothH * h);
-  }
-  return baseR;
-}
-
-function ring3DCoord(
-  theta: number,
-  rad: number,
-  tiltX: number,
-  tiltZ: number,
-  spin: number,
-): { x: number; y: number; z: number } {
-  const a = theta + spin;
-  const x = Math.cos(a) * rad;
-  const z = Math.sin(a) * rad;
-  const cx = Math.cos(tiltX);
-  const sx = Math.sin(tiltX);
-  const y1 = -z * sx;
-  const z1 = z * cx;
-  const cz = Math.cos(tiltZ);
-  const sz = Math.sin(tiltZ);
-  return {
-    x: x * cz - y1 * sz,
-    y: x * sz + y1 * cz,
-    z: z1,
-  };
-}
-
-function draw2DWatchWheel(
+/**
+ * Exact-vertex mechanical watch wheel (ZERO shadowBlur software Gaussian pass — uses fast 2-pass stroke!).
+ */
+function draw2DWatchWheelFast(
   ctx: CanvasRenderingContext2D,
   cx: number,
   cy: number,
@@ -388,51 +655,63 @@ function draw2DWatchWheel(
   profile: "gear" | "sawtooth",
   angle: number,
   strokeCol: string,
-  glowCol: string | null,
+  glowStrokeCol: string | null,
   lineW: number,
   spokes: number,
 ) {
   ctx.save();
   ctx.translate(cx, cy);
   ctx.rotate(angle);
-  const steps = teeth * 6;
 
-  if (glowCol) {
-    ctx.shadowColor = glowCol;
-    ctx.shadowBlur = 8;
+  const outerR = R * (1 + toothH);
+  const step = (Math.PI * 2) / teeth;
+
+  ctx.beginPath();
+  if (profile === "gear") {
+    for (let i = 0; i < teeth; i += 1) {
+      const a0 = i * step;
+      const a1 = a0 + step * 0.36;
+      const a2 = a0 + step * 0.46;
+      const a3 = a0 + step * 0.9;
+      if (i === 0) ctx.moveTo(Math.cos(a0) * outerR, Math.sin(a0) * outerR);
+      else ctx.lineTo(Math.cos(a0) * outerR, Math.sin(a0) * outerR);
+      ctx.lineTo(Math.cos(a1) * outerR, Math.sin(a1) * outerR);
+      ctx.lineTo(Math.cos(a2) * R, Math.sin(a2) * R);
+      ctx.lineTo(Math.cos(a3) * R, Math.sin(a3) * R);
+    }
+  } else {
+    for (let i = 0; i < teeth; i += 1) {
+      const a0 = i * step;
+      const aTip = a0 + step * 0.82;
+      if (i === 0) ctx.moveTo(Math.cos(a0) * R, Math.sin(a0) * R);
+      else ctx.lineTo(Math.cos(a0) * R, Math.sin(a0) * R);
+      ctx.lineTo(Math.cos(aTip) * outerR, Math.sin(aTip) * outerR);
+    }
+  }
+  ctx.closePath();
+
+  // Fast soft bloom stroke (replaces expensive ctx.shadowBlur = 8)
+  if (glowStrokeCol) {
+    ctx.strokeStyle = glowStrokeCol;
+    ctx.lineWidth = lineW * 3.4;
+    ctx.stroke();
   }
   ctx.strokeStyle = strokeCol;
   ctx.lineWidth = lineW;
-
-  // Outer toothed rim (Square-tooth gear or asymmetric sawtooth ratchet)
-  ctx.beginPath();
-  for (let i = 0; i <= steps; i += 1) {
-    const a = (i / steps) * Math.PI * 2;
-    const r = mechanicalRadius(a, R, profile, teeth, toothH);
-    if (i === 0) ctx.moveTo(Math.cos(a) * r, Math.sin(a) * r);
-    else ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
-  }
-  ctx.closePath();
   ctx.stroke();
 
-  // Double concentric inner rail lines
+  // Double concentric inner rail + spokes + hub in ONE batched stroke!
   ctx.beginPath();
   ctx.arc(0, 0, R * 0.93, 0, Math.PI * 2);
-  ctx.stroke();
-  ctx.beginPath();
+  ctx.moveTo(R * 0.86, 0);
   ctx.arc(0, 0, R * 0.86, 0, Math.PI * 2);
-  ctx.stroke();
-
-  ctx.shadowBlur = 0;
+  ctx.moveTo(R * 0.18, 0);
+  ctx.arc(0, 0, R * 0.18, 0, Math.PI * 2);
   for (let s = 0; s < spokes; s += 1) {
     const sa = (s / spokes) * Math.PI * 2;
-    ctx.beginPath();
     ctx.moveTo(Math.cos(sa) * R * 0.18, Math.sin(sa) * R * 0.18);
     ctx.lineTo(Math.cos(sa) * R * 0.86, Math.sin(sa) * R * 0.86);
-    ctx.stroke();
   }
-  ctx.beginPath();
-  ctx.arc(0, 0, R * 0.18, 0, Math.PI * 2);
   ctx.stroke();
   ctx.restore();
 }
@@ -446,7 +725,7 @@ function drawFlankingClockDials(
 ) {
   const mainStroke = isDay ? "rgba(248, 243, 234, 0.34)" : "rgba(206, 198, 184, 0.14)";
   const subStroke = isDay ? "rgba(228, 234, 242, 0.26)" : "rgba(176, 188, 206, 0.11)";
-  const dialGlow = isDay ? "rgba(255, 250, 238, 0.42)" : "rgba(235, 226, 206, 0.20)";
+  const glowStroke = isDay ? "rgba(255, 250, 238, 0.13)" : "rgba(235, 226, 206, 0.055)";
 
   // LEFT FLANK: Larger tilted Square-Tooth Gear Clock (齿轮钟表)
   const RL = Math.min(W, H) * 0.55;
@@ -455,7 +734,7 @@ function drawFlankingClockDials(
   ctx.rotate(-0.3);
   ctx.scale(0.68, 1.0);
 
-  draw2DWatchWheel(ctx, 0, 0, RL, 36, 0.042, "gear", t * 0.035, mainStroke, dialGlow, 1.1, 6);
+  draw2DWatchWheelFast(ctx, 0, 0, RL, 36, 0.042, "gear", t * 0.035, mainStroke, glowStroke, 1.1, 6);
 
   ctx.save();
   ctx.rotate(t * 0.035);
@@ -473,8 +752,8 @@ function drawFlankingClockDials(
   }
   ctx.restore();
 
-  draw2DWatchWheel(ctx, RL * 0.3, -RL * 0.24, RL * 0.26, 18, 0.07, "gear", -t * 0.16, subStroke, null, 0.9, 4);
-  draw2DWatchWheel(ctx, -RL * 0.22, RL * 0.28, RL * 0.2, 14, 0.08, "gear", t * 0.21, mainStroke, null, 0.85, 3);
+  draw2DWatchWheelFast(ctx, RL * 0.3, -RL * 0.24, RL * 0.26, 18, 0.07, "gear", -t * 0.16, subStroke, null, 0.9, 4);
+  draw2DWatchWheelFast(ctx, -RL * 0.22, RL * 0.28, RL * 0.2, 14, 0.08, "gear", t * 0.21, mainStroke, null, 0.85, 3);
 
   for (const [ang, len, lw] of [
     [t * 0.08, RL * 0.55, 1.6],
@@ -487,11 +766,8 @@ function drawFlankingClockDials(
     ctx.beginPath();
     ctx.moveTo(-RL * 0.12, 0);
     ctx.lineTo(len * 0.74, 0);
-    ctx.stroke();
-    ctx.beginPath();
+    ctx.moveTo(len * 0.8 + 3.4, 0);
     ctx.arc(len * 0.8, 0, 3.4, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.beginPath();
     ctx.moveTo(len * 0.86, 0);
     ctx.lineTo(len, 0);
     ctx.stroke();
@@ -506,18 +782,22 @@ function drawFlankingClockDials(
   ctx.rotate(0.34);
   ctx.scale(0.68, 1.0);
 
-  draw2DWatchWheel(ctx, 0, 0, RR, 28, 0.058, "sawtooth", -t * 0.07, mainStroke, dialGlow, 1.05, 5);
-  draw2DWatchWheel(ctx, 0, 0, RR * 0.54, 18, 0.075, "sawtooth", t * 0.19, subStroke, null, 0.9, 4);
+  draw2DWatchWheelFast(ctx, 0, 0, RR, 28, 0.058, "sawtooth", -t * 0.07, mainStroke, glowStroke, 1.05, 5);
+  draw2DWatchWheelFast(ctx, 0, 0, RR * 0.54, 18, 0.075, "sawtooth", t * 0.19, subStroke, null, 0.9, 4);
 
+  // Batch all 48 vernier ticks into ONE stroke
   ctx.strokeStyle = subStroke;
   ctx.lineWidth = 0.75;
+  ctx.beginPath();
   for (let k = 0; k < 48; k += 1) {
     const a = (k / 48) * Math.PI * 2;
-    ctx.beginPath();
-    ctx.moveTo(Math.cos(a) * RR * 0.72, Math.sin(a) * RR * 0.72);
-    ctx.lineTo(Math.cos(a) * RR * 0.78, Math.sin(a) * RR * 0.78);
-    ctx.stroke();
+    const ca = Math.cos(a);
+    const sa = Math.sin(a);
+    ctx.moveTo(ca * RR * 0.72, sa * RR * 0.72);
+    ctx.lineTo(ca * RR * 0.78, sa * RR * 0.78);
   }
+  ctx.stroke();
+
   ctx.save();
   ctx.rotate(-t * 0.55);
   ctx.strokeStyle = mainStroke;
@@ -527,300 +807,6 @@ function drawFlankingClockDials(
   ctx.lineTo(RR * 0.8, 0);
   ctx.stroke();
   ctx.restore();
-  ctx.restore();
-}
-
-function drawOpticalNeedle(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  len: number,
-  thick: number,
-  angle: number,
-  coreCol: string,
-  midCol: string,
-) {
-  ctx.save();
-  ctx.translate(x, y);
-  ctx.rotate(angle);
-  const g = ctx.createLinearGradient(-len, 0, len, 0);
-  g.addColorStop(0, "rgba(255,255,255,0)");
-  g.addColorStop(0.28, midCol);
-  g.addColorStop(0.5, coreCol);
-  g.addColorStop(0.72, midCol);
-  g.addColorStop(1, "rgba(255,255,255,0)");
-  ctx.fillStyle = g;
-  ctx.beginPath();
-  ctx.moveTo(-len, 0);
-  ctx.quadraticCurveTo(0, -thick, len, 0);
-  ctx.quadraticCurveTo(0, thick, -len, 0);
-  ctx.closePath();
-  ctx.fill();
-  ctx.restore();
-}
-
-function pathConcave4(
-  ctx: CanvasRenderingContext2D,
-  cx: number,
-  cy: number,
-  longR: number,
-  shortR: number,
-  waist: number,
-  rot: number,
-) {
-  ctx.beginPath();
-  for (let i = 0; i < 4; i += 1) {
-    const a = rot + i * (Math.PI / 2);
-    const rTip = i % 2 === 0 ? longR : shortR;
-    const nextA = rot + (i + 1) * (Math.PI / 2);
-    const rNext = (i + 1) % 2 === 0 ? longR : shortR;
-    const midA = a + Math.PI / 4;
-    if (i === 0) ctx.moveTo(cx + Math.cos(a) * rTip, cy + Math.sin(a) * rTip);
-    ctx.quadraticCurveTo(
-      cx + Math.cos(midA) * waist,
-      cy + Math.sin(midA) * waist,
-      cx + Math.cos(nextA) * rNext,
-      cy + Math.sin(nextA) * rNext,
-    );
-  }
-  ctx.closePath();
-}
-
-function opticalStarPalette(kind: CanvasStarKind, dormant?: boolean): OpticalPalette {
-  if (dormant) {
-    return {
-      core: "#EDF2FA",
-      mid: "rgba(172,186,212,0.45)",
-      outer: "rgba(128,144,176,0.12)",
-      hex: "#BCCAE2",
-    };
-  }
-  if (kind === "plate") {
-    return {
-      core: "#FFFFFF",
-      mid: "rgba(246,222,172,0.85)",
-      outer: "rgba(216,182,118,0.22)",
-      hex: "#F7E2B4",
-    };
-  }
-  if (kind === "impression") {
-    return {
-      core: "#FFFFFF",
-      mid: "rgba(242,196,214,0.84)",
-      outer: "rgba(198,142,176,0.22)",
-      hex: "#F5CADB",
-    };
-  }
-  if (kind === "anchor") {
-    return {
-      core: "#FFFFFF",
-      mid: "rgba(252,202,182,0.85)",
-      outer: "rgba(228,148,128,0.22)",
-      hex: "#FFD4C2",
-    };
-  }
-  if (kind === "state") {
-    return {
-      core: "#FFF6F7",
-      mid: "rgba(248,108,126,0.88)",
-      outer: "rgba(212,56,78,0.25)",
-      hex: "#FF8596",
-    };
-  }
-  if (kind === "box" || kind === "hope") {
-    return {
-      core: "#FFFFFF",
-      mid: "rgba(244,214,158,0.84)",
-      outer: "rgba(212,168,98,0.21)",
-      hex: "#F6DAA4",
-    };
-  }
-  return {
-    core: "#FFFFFF",
-    mid: "rgba(186,218,248,0.84)",
-    outer: "rgba(122,168,218,0.20)",
-    hex: "#CCE4FC",
-  };
-}
-
-function drawRealOpticalStar(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  R: number,
-  pal: OpticalPalette,
-  depthNorm: number,
-  t: number,
-  seed: number,
-  opts: {
-    longMul?: number;
-    shortMul?: number;
-    veilMul?: number;
-    diag?: boolean;
-    rot?: number;
-  } = {},
-) {
-  const sharpness = Math.max(0.24, 1.15 - depthNorm * 0.9);
-  const bokeh = 1 + Math.max(0, depthNorm - 0.55) * 0.85;
-  // Wide, velvety breathing luminescence per star (dim ember -> luminous bloom)
-  const rawWave =
-    0.72 * Math.sin(t * (0.95 + (seed % 0.55)) + seed) +
-    0.28 * Math.sin(t * 1.65 + seed * 1.63);
-  const breathWave = Math.max(0, Math.min(1, 0.5 + 0.5 * rawWave));
-  const smoothBreath = breathWave * breathWave * (3 - 2 * breathWave);
-  const breathGlow = 0.22 + 0.72 * smoothBreath;
-  const breathSpike = 0.54 + 0.76 * smoothBreath;
-  const breathCore = 0.24 + 0.62 * smoothBreath;
-
-  ctx.save();
-  ctx.globalCompositeOperation = "lighter";
-
-  // 1. Wide Soft Optical Attenuation Veil
-  const veilR = R * (opts.veilMul || 4.45) * bokeh * (0.8 + 0.34 * smoothBreath);
-  const vg = ctx.createRadialGradient(x, y, 0, x, y, veilR);
-  vg.addColorStop(0, pal.outer);
-  vg.addColorStop(0.32, pal.outer);
-  vg.addColorStop(0.65, "rgba(175, 198, 238, 0.035)");
-  vg.addColorStop(1, "rgba(0,0,0,0)");
-  ctx.save();
-  ctx.globalAlpha *= 0.62 * breathGlow;
-  ctx.fillStyle = vg;
-  ctx.beginPath();
-  ctx.arc(x, y, veilR, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.restore();
-
-  // 2. Foreground Anamorphic Horizontal Shimmer on close bright stars
-  if (sharpness > 0.68 && R > 3.8) {
-    ctx.save();
-    ctx.globalAlpha *= 0.58 * breathGlow;
-    drawOpticalNeedle(
-      ctx,
-      x,
-      y,
-      R * 5.0 * sharpness * breathSpike,
-      Math.max(0.35, R * 0.058),
-      0,
-      "rgba(255,255,255,0.72)",
-      pal.outer,
-    );
-    ctx.restore();
-  }
-
-  // 3. Soft Airy Inner Corona (restrained white core so additive stack stays soft)
-  const corR = R * 2.15 * bokeh * (0.82 + 0.3 * smoothBreath);
-  const cg = ctx.createRadialGradient(x, y, 0, x, y, corR);
-  cg.addColorStop(0, "rgba(255,255,255,0.44)");
-  cg.addColorStop(0.22, pal.mid);
-  cg.addColorStop(0.58, pal.outer);
-  cg.addColorStop(1, "rgba(0,0,0,0)");
-  ctx.save();
-  ctx.globalAlpha *= 0.64 * breathGlow;
-  ctx.fillStyle = cg;
-  ctx.beginPath();
-  ctx.arc(x, y, corR, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.restore();
-
-  // 4. Long Gossamer-Slender Tapered Optical Diffraction Needles
-  const rot = opts.rot || 0;
-  if (sharpness > 0.3) {
-    const longL = R * (opts.longMul || 3.75) * breathSpike * sharpness;
-    const shortL = R * (opts.shortMul || 2.65) * breathSpike * sharpness;
-    ctx.save();
-    ctx.globalAlpha *= 0.72 * breathGlow;
-    drawOpticalNeedle(ctx, x, y, longL, Math.max(0.46, R * 0.1), rot + Math.PI / 2, "rgba(255,255,255,0.78)", pal.mid);
-    drawOpticalNeedle(ctx, x, y, shortL, Math.max(0.42, R * 0.085), rot, "rgba(255,255,255,0.78)", pal.mid);
-    if (opts.diag || R >= 3.6) {
-      const diagScale = opts.diag ? 0.66 : 0.48;
-      drawOpticalNeedle(ctx, x, y, shortL * diagScale, Math.max(0.32, R * 0.06), rot + Math.PI / 4, "rgba(255,255,255,0.62)", pal.outer);
-      drawOpticalNeedle(ctx, x, y, shortL * diagScale, Math.max(0.32, R * 0.06), rot - Math.PI / 4, "rgba(255,255,255,0.62)", pal.outer);
-    }
-    ctx.restore();
-  }
-
-  // 5. Whisper-Soft Concave Star Heart
-  const sg = ctx.createRadialGradient(x, y, 0, x, y, R * 1.05);
-  sg.addColorStop(0, "rgba(255,255,255,0.52)");
-  sg.addColorStop(0.45, pal.hex);
-  sg.addColorStop(1, "rgba(255,255,255,0)");
-  ctx.save();
-  ctx.globalAlpha *= 0.38 * breathCore;
-  ctx.fillStyle = sg;
-  pathConcave4(ctx, x, y, R * 1.05 * breathSpike, R * 0.78 * breathSpike, R * 0.14, rot);
-  ctx.fill();
-  ctx.restore();
-
-  // 6. Delicate Pinpoint Micro-Core (breathing smoothly, never blinding)
-  ctx.save();
-  ctx.globalAlpha *= 0.58 * breathCore;
-  ctx.fillStyle = "#FFFFFF";
-  ctx.beginPath();
-  ctx.arc(x, y, Math.max(0.45, R * 0.095), 0, Math.PI * 2);
-  ctx.fill();
-  ctx.restore();
-
-  ctx.restore();
-}
-
-function drawGlowingCenterCore(
-  ctx: CanvasRenderingContext2D,
-  p: Projected3D,
-  t: number,
-  isDay: boolean,
-) {
-  const R = 16 * p.scale;
-  const coreBreath = 0.55 + 0.45 * Math.sin(t * 1.1);
-  const outerR = R * 4.2 * (0.88 + 0.18 * coreBreath);
-
-  ctx.save();
-  ctx.globalCompositeOperation = "lighter";
-
-  const g1 = ctx.createRadialGradient(p.sx, p.sy, 0, p.sx, p.sy, outerR);
-  if (isDay) {
-    g1.addColorStop(0, `rgba(255, 253, 246, ${0.44 * coreBreath})`);
-    g1.addColorStop(0.32, `rgba(248, 238, 216, ${0.18 * coreBreath})`);
-    g1.addColorStop(1, "rgba(255, 255, 255, 0)");
-  } else {
-    g1.addColorStop(0, `rgba(255, 248, 232, ${0.26 * coreBreath})`);
-    g1.addColorStop(0.28, `rgba(222, 208, 182, ${0.11 * coreBreath})`);
-    g1.addColorStop(0.62, "rgba(162, 184, 218, 0.035)");
-    g1.addColorStop(1, "rgba(0, 0, 0, 0)");
-  }
-  ctx.fillStyle = g1;
-  ctx.beginPath();
-  ctx.arc(p.sx, p.sy, outerR, 0, Math.PI * 2);
-  ctx.fill();
-
-  const ringCol = `rgba(250, 242, 226, ${0.26 + 0.24 * coreBreath})`;
-  for (const [rx, ry, rot] of [
-    [R * 1.45, R * 0.58, t * 0.45],
-    [R * 1.25, R * 0.52, -t * 0.38 + 1.05],
-  ]) {
-    ctx.save();
-    ctx.translate(p.sx, p.sy);
-    ctx.rotate(rot);
-    ctx.strokeStyle = ringCol;
-    ctx.lineWidth = 0.85;
-    ctx.beginPath();
-    ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.restore();
-  }
-
-  const needleCol = `rgba(255, 250, 238, ${0.42 + 0.32 * coreBreath})`;
-  drawOpticalNeedle(ctx, p.sx, p.sy, R * 3.2 * (0.82 + 0.28 * coreBreath), 1.0, 0, "rgba(255,255,255,0.75)", needleCol);
-  drawOpticalNeedle(ctx, p.sx, p.sy, R * 2.1 * (0.82 + 0.28 * coreBreath), 0.85, Math.PI / 2, "rgba(255,255,255,0.75)", needleCol);
-
-  const coreG = ctx.createRadialGradient(p.sx, p.sy, 0, p.sx, p.sy, R * 0.72);
-  coreG.addColorStop(0, `rgba(255, 255, 255, ${0.55 + 0.35 * coreBreath})`);
-  coreG.addColorStop(0.42, `rgba(255, 244, 220, ${0.45 * coreBreath})`);
-  coreG.addColorStop(1, "rgba(255, 255, 255, 0)");
-  ctx.fillStyle = coreG;
-  ctx.beginPath();
-  ctx.arc(p.sx, p.sy, R * 0.72, 0, Math.PI * 2);
-  ctx.fill();
-
   ctx.restore();
 }
 
@@ -912,7 +898,6 @@ export function StarSeaCanvas({
   const [editStatus, setEditStatus] = useState<string>("");
   const [editPlateLines, setEditPlateLines] = useState<string>("");
 
-  // Mutable 3D animation & camera refs for smooth 60fps loop
   const dustRef = useRef<DustStar3D[] | null>(null);
   if (!dustRef.current) dustRef.current = createDust3D();
   const nebulaRef = useRef<NebulaPuff3D[] | null>(null);
@@ -978,7 +963,7 @@ export function StarSeaCanvas({
     showLabelsRef.current = showLabels;
   }, [showLabels]);
 
-  // Build real constellation stars & edges from Memory Palace data (supports 100+ stars smoothly!)
+  // Build real constellation stars & edges from Memory Palace data
   const { builtStars, builtEdges } = useMemo(() => {
     const stars: CanvasStar[] = [];
     const edges: CanvasEdge[] = [];
@@ -1025,7 +1010,6 @@ export function StarSeaCanvas({
       : [];
     const visibleDailies = activeLayers.daily ? dailies.slice(0, 30) : [];
 
-    // 1. Plates
     visiblePlates.forEach((p, idx) => {
       const c3 = computeSphereCoord3D("plate", idx, visiblePlates.length, p.id);
       const h = hashSeed(p.id);
@@ -1046,7 +1030,6 @@ export function StarSeaCanvas({
       });
     });
 
-    // 1b. Time-Ladder Impressions
     const granLabelMap: Record<PalaceImpression["granularity"], string> = {
       year: "年度印象",
       half_year: "半年度印象",
@@ -1089,7 +1072,6 @@ export function StarSeaCanvas({
       });
     });
 
-    // 1c. Calendar Anchors
     visibleAnchors.forEach((anch, idx) => {
       const c3 = computeSphereCoord3D("anchor", idx, visibleAnchors.length, anch.id);
       const h = hashSeed(anch.id);
@@ -1113,7 +1095,6 @@ export function StarSeaCanvas({
       });
     });
 
-    // 2. Active Temporal States
     activeOrRecentStates.forEach((s, idx) => {
       const c3 = computeSphereCoord3D("state", idx, activeOrRecentStates.length, s.id);
       const h = hashSeed(s.id);
@@ -1135,7 +1116,6 @@ export function StarSeaCanvas({
       });
     });
 
-    // 3. EventBoxes (+ child nodes)
     const nodesByBox = new Map<string, PalaceNode[]>();
     for (const n of nodes) {
       if (!n.boxId) continue;
@@ -1170,7 +1150,6 @@ export function StarSeaCanvas({
       });
     });
 
-    // 3b. Orphan / Archived Nodes
     orphanNodes.forEach((n, idx) => {
       const c3 = computeSphereCoord3D("orphan_node", idx, orphanNodes.length, n.id);
       const h = hashSeed(n.id);
@@ -1195,7 +1174,6 @@ export function StarSeaCanvas({
       });
     });
 
-    // 4. Tensions (Attic worries & Windowsill hopes)
     const worries = visibleTensions.filter((t) => t.kind === "attic");
     const hopes = visibleTensions.filter((t) => t.kind === "windowsill");
     worries.forEach((t, idx) => {
@@ -1237,7 +1215,6 @@ export function StarSeaCanvas({
       });
     });
 
-    // 5. Recent Dailies
     visibleDailies.forEach((d, idx) => {
       const c3 = computeSphereCoord3D("daily", idx, visibleDailies.length, d.id);
       const h = hashSeed(d.id);
@@ -1258,7 +1235,6 @@ export function StarSeaCanvas({
       });
     });
 
-    // Build typed Constellation Edges (deduplicated)
     const edgeKeys = new Set<string>();
     const addEdge = (a: string, b: string, kind: PalaceLinkType, note?: string) => {
       if (a === b) return;
@@ -1375,14 +1351,15 @@ export function StarSeaCanvas({
     tensions,
   ]);
 
+  // Decoupled from selectedId so clicking a star NEVER triggers star/edge ref churn!
   useEffect(() => {
     starsRef.current = builtStars;
     edgesRef.current = builtEdges;
-    if (selectedId && !builtStars.some((s) => s.id === selectedId)) {
-      setSelectedId(null);
+    if (selectedIdRef.current && !builtStars.some((s) => s.id === selectedIdRef.current)) {
       selectedIdRef.current = null;
+      setSelectedId(null);
     }
-  }, [builtEdges, builtStars, selectedId]);
+  }, [builtEdges, builtStars]);
 
   const selectedStar = useMemo(
     () => builtStars.find((s) => s.id === selectedId) || null,
@@ -1407,7 +1384,6 @@ export function StarSeaCanvas({
     selectedIdRef.current = star.id;
     setIsEditing(false);
     setConfirmDelete(false);
-    // Smoothly 3D-rotate the celestial sphere so this star glides straight to the front focal plane!
     const cam = camRef.current;
     cam.targetYaw = Math.atan2(star.wx, -star.wz);
     const horiz = Math.hypot(star.wx, star.wz);
@@ -1456,7 +1432,6 @@ export function StarSeaCanvas({
     };
   }, [exitFullscreenPanorama, isFullscreen]);
 
-  // Helper: project a 3D world point (wx, wy, wz) onto 2D screen using live 3D camera
   const projectPoint = useCallback((wx: number, wy: number, wz: number): Projected3D => {
     const { W, H } = sizeRef.current;
     const S = Math.min(W * 0.36, H * 0.54);
@@ -1484,22 +1459,28 @@ export function StarSeaCanvas({
     };
   }, []);
 
-  // Main 60fps 3D Celestial & Glowing Horology Render Loop
+  // Main 60fps High-Performance Mobile Render Loop (Pre-baked Sprites + Batched 3D Rings)
   useEffect(() => {
     const canvas = canvasRef.current;
     const wrap = wrapRef.current;
     if (!canvas || !wrap) return;
-    const ctx = canvas.getContext("2d");
+    const ctx = canvas.getContext("2d", { alpha: false });
     if (!ctx) return;
+
+    const atlas = getSpriteAtlas();
+    const isMobileLike =
+      typeof window !== "undefined" &&
+      (window.innerWidth < 768 || (typeof navigator !== "undefined" && navigator.maxTouchPoints > 0));
+    const maxDpr = isMobileLike ? 1.5 : 2;
 
     const resize = () => {
       const rect = wrap.getBoundingClientRect();
-      const W = Math.max(300, rect.width);
-      const H = Math.max(300, rect.height);
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const W = Math.max(300, Math.round(rect.width));
+      const H = Math.max(300, Math.round(rect.height));
+      const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
       sizeRef.current = { W, H };
-      canvas.width = W * dpr;
-      canvas.height = H * dpr;
+      canvas.width = Math.round(W * dpr);
+      canvas.height = Math.round(H * dpr);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     };
 
@@ -1507,90 +1488,29 @@ export function StarSeaCanvas({
     const ro = new ResizeObserver(resize);
     ro.observe(wrap);
 
-    const drawGlowing3DRings = (t: number, dayNow: boolean, pass: "back" | "front") => {
-      for (const rg of GLOWING_RINGS) {
-        const spin = t * rg.speed;
-        const glowRgb = dayNow
-          ? rg.tone === "champagne"
-            ? "246, 238, 222"
-            : "226, 234, 244"
-          : rg.tone === "champagne"
-            ? "220, 210, 192"
-            : "182, 196, 214";
-        const coreRgb = dayNow
-          ? "255, 253, 248"
-          : rg.tone === "champagne"
-            ? "252, 247, 236"
-            : "236, 243, 252";
-        const baseAlpha = pass === "front" ? (dayNow ? 0.66 : 0.48) : dayNow ? 0.22 : 0.15;
+    // Reusable scratch buffers for ring projection (0 GC allocations per frame!)
+    const maxRingVerts = 220;
+    const rSx = new Float32Array(maxRingVerts);
+    const rSy = new Float32Array(maxRingVerts);
+    const rZ2 = new Float32Array(maxRingVerts);
+    const rCSx = new Float32Array(maxRingVerts);
+    const rCSy = new Float32Array(maxRingVerts);
 
-        ctx.save();
-        ctx.globalCompositeOperation = "lighter";
-
-        const strokeSubpath = (isCompanion: boolean) => {
-          for (let i = 0; i < rg.steps; i += 1) {
-            if (rg.profile === "segmented" && i % 6 === 5) continue;
-            const th0 = (i / rg.steps) * Math.PI * 2;
-            const th1 = ((i + 1) / rg.steps) * Math.PI * 2;
-            const r0 = isCompanion
-              ? rg.rad - rg.companionGap
-              : mechanicalRadius(th0, rg.rad, rg.profile, rg.teeth, rg.toothH);
-            const r1 = isCompanion
-              ? rg.rad - rg.companionGap
-              : mechanicalRadius(th1, rg.rad, rg.profile, rg.teeth, rg.toothH);
-
-            const w0 = ring3DCoord(th0, r0, rg.tiltX, rg.tiltZ, spin);
-            const w1 = ring3DCoord(th1, r1, rg.tiltX, rg.tiltZ, spin);
-            const p0 = projectPoint(w0.x, w0.y, w0.z);
-            const p1 = projectPoint(w1.x, w1.y, w1.z);
-            const midZ = (p0.z2 + p1.z2) * 0.5;
-            if (pass === "back" && midZ <= 0) continue;
-            if (pass === "front" && midZ > 0) continue;
-
-            const shimmerWave = 0.82 + 0.28 * Math.sin(th0 * 2 - t * 1.6);
-            const a = baseAlpha * (isCompanion ? 0.78 : 1) * shimmerWave;
-            const sc = (p0.scale + p1.scale) * 0.5;
-
-            // Wide soft bloom halo
-            ctx.strokeStyle = `rgba(${glowRgb}, ${a * 0.25})`;
-            ctx.lineWidth = (isCompanion ? 3.1 : 4.1) * sc;
-            ctx.beginPath();
-            ctx.moveTo(p0.sx, p0.sy);
-            ctx.lineTo(p1.sx, p1.sy);
-            ctx.stroke();
-
-            // Crisp glowing filament core
-            ctx.strokeStyle = `rgba(${coreRgb}, ${Math.min(0.95, a * 1.12)})`;
-            ctx.lineWidth = (isCompanion ? 0.72 : 0.92) * sc;
-            ctx.beginPath();
-            ctx.moveTo(p0.sx, p0.sy);
-            ctx.lineTo(p1.sx, p1.sy);
-            ctx.stroke();
-
-            if (!isCompanion && rg.ticks > 0 && i % Math.max(1, Math.round(rg.steps / rg.ticks)) === 0) {
-              const wi = ring3DCoord(th0, rg.rad - rg.companionGap, rg.tiltX, rg.tiltZ, spin);
-              const pi = projectPoint(wi.x, wi.y, wi.z);
-              ctx.strokeStyle = `rgba(${coreRgb}, ${a * 0.72})`;
-              ctx.lineWidth = 0.75 * sc;
-              ctx.beginPath();
-              ctx.moveTo(pi.sx, pi.sy);
-              ctx.lineTo(p0.sx, p0.sy);
-              ctx.stroke();
-            }
-          }
-        };
-
-        strokeSubpath(false);
-        if (rg.companionGap > 0) strokeSubpath(true);
-        ctx.restore();
-      }
-    };
-
+    let lastNow = performance.now();
     let rafId = 0;
-    const draw = () => {
-      timeRef.current += 0.016;
+
+    const draw = (now: number) => {
+      const dt = Math.min(0.05, Math.max(0.004, (now - lastNow) * 0.001));
+      lastNow = now;
+      timeRef.current += dt;
       const t = timeRef.current;
+
       const { W, H } = sizeRef.current;
+      const halfW = W * 0.5;
+      const halfH = H * 0.5;
+      const S = Math.min(W * 0.36, H * 0.54);
+      const invS = 1 / Math.max(1, S);
+
       const cam = camRef.current;
       const stars = starsRef.current;
       const edges = edgesRef.current;
@@ -1599,56 +1519,221 @@ export function StarSeaCanvas({
       const dustStars = dustRef.current || [];
       const nebulae = nebulaRef.current || [];
 
-      // Smooth camera zoom & 3D orbit motion
-      cam.zoom += (cam.targetZoom - cam.zoom) * 0.14;
+      // Frame-rate independent smooth 3D camera motion
+      const stepFactor = Math.min(1, dt * 60);
+      cam.zoom += (cam.targetZoom - cam.zoom) * Math.min(1, 0.14 * stepFactor);
       if (!dragRef.current.active && !pinchRef.current) {
         if (cam.targetYaw !== null && cam.targetPitch !== null) {
           let dy = cam.targetYaw - cam.yaw;
           while (dy > Math.PI) dy -= Math.PI * 2;
           while (dy < -Math.PI) dy += Math.PI * 2;
           const dp = cam.targetPitch - cam.pitch;
-          cam.yaw += dy * 0.09;
-          cam.pitch += dp * 0.09;
+          const lerp = Math.min(1, 0.09 * stepFactor);
+          cam.yaw += dy * lerp;
+          cam.pitch += dp * lerp;
           if (Math.abs(dy) < 0.003 && Math.abs(dp) < 0.003) {
             cam.targetYaw = null;
             cam.targetPitch = null;
           }
         } else if (Math.abs(cam.velYaw) > 0.0002 || Math.abs(cam.velPitch) > 0.0002) {
-          cam.yaw += cam.velYaw;
-          cam.pitch = Math.max(-1.15, Math.min(1.15, cam.pitch + cam.velPitch));
-          cam.velYaw *= 0.93;
-          cam.velPitch *= 0.93;
+          cam.yaw += cam.velYaw * stepFactor;
+          cam.pitch = Math.max(-1.15, Math.min(1.15, cam.pitch + cam.velPitch * stepFactor));
+          const damp = Math.pow(0.93, stepFactor);
+          cam.velYaw *= damp;
+          cam.velPitch *= damp;
         } else if (autoSpinRef.current) {
-          cam.yaw += 0.0024;
+          cam.yaw += 0.14 * dt;
           cam.pitch = 0.2 + Math.sin(t * 0.3) * 0.07;
         }
       }
 
-      // Offscreen static radial gradient backdrop cache
-      const curDpr = Math.min(window.devicePixelRatio || 1, 2);
+      // Compute camera rotation trig ONCE per frame!
+      const cosY = Math.cos(cam.yaw);
+      const sinY = Math.sin(cam.yaw);
+      const cosX = Math.cos(cam.pitch);
+      const sinX = Math.sin(cam.pitch);
+      const camDist = cam.dist / cam.zoom;
+      const fov = cam.fov;
+
+      const projFast = (wx: number, wy: number, wz: number): Projected3D => {
+        const X = wx * S;
+        const Y = wy * S;
+        const Z = wz * S;
+        const x1 = X * cosY + Z * sinY;
+        const z1 = -X * sinY + Z * cosY;
+        const y2 = Y * cosX - z1 * sinX;
+        const z2 = Y * sinX + z1 * cosX;
+        const scale = fov / Math.max(85, camDist + z2);
+        const depthNorm = Math.max(0, Math.min(1, (z2 * invS + 1.05) * 0.47619));
+        return { sx: halfW + x1 * scale, sy: halfH + y2 * scale, z2, scale, depthNorm };
+      };
+
+      // Batched 3D Glowing Clock Rings (~12 stroke calls total instead of 2,280!)
+      const drawBatched3DRings = (pass: "back" | "front") => {
+        const isFront = pass === "front";
+        const pulse = 0.88 + 0.12 * Math.sin(t * 1.4);
+        ctx.save();
+        ctx.globalCompositeOperation = "lighter";
+
+        for (let rIdx = 0; rIdx < PRECOMPUTED_RINGS.length; rIdx += 1) {
+          const unit = PRECOMPUTED_RINGS[rIdx];
+          const rg = unit.spec;
+          const steps = rg.steps;
+          const spin = t * rg.speed;
+          const cosS = Math.cos(spin);
+          const sinS = Math.sin(spin);
+          const { cosTX, sinTX, cosTZ, sinTZ, outerRadii, thetas } = unit;
+          const hasComp = rg.companionGap > 0;
+          const compR = rg.rad - rg.companionGap;
+
+          // Project all vertices of this ring in one tight numeric loop
+          for (let i = 0; i <= steps; i += 1) {
+            const th = thetas[i];
+            const cth = Math.cos(th);
+            const sth = Math.sin(th);
+            // cos(th + spin), sin(th + spin)
+            const ca = cth * cosS - sth * sinS;
+            const sa = sth * cosS + cth * sinS;
+
+            const r0 = outerRadii[i];
+            const lx = ca * r0;
+            const lz = sa * r0;
+            const y1 = -lz * sinTX;
+            const z1r = lz * cosTX;
+            const wx = lx * cosTZ - y1 * sinTZ;
+            const wy = lx * sinTZ + y1 * cosTZ;
+
+            const X = wx * S;
+            const Y = wy * S;
+            const Z = z1r * S;
+            const x1 = X * cosY + Z * sinY;
+            const z1 = -X * sinY + Z * cosY;
+            const y2 = Y * cosX - z1 * sinX;
+            const z2 = Y * sinX + z1 * cosX;
+            const sc = fov / Math.max(85, camDist + z2);
+            rSx[i] = halfW + x1 * sc;
+            rSy[i] = halfH + y2 * sc;
+            rZ2[i] = z2;
+
+            if (hasComp) {
+              const clx = ca * compR;
+              const clz = sa * compR;
+              const cy1 = -clz * sinTX;
+              const cz1r = clz * cosTX;
+              const cwx = clx * cosTZ - cy1 * sinTZ;
+              const cwy = clx * sinTZ + cy1 * cosTZ;
+              const cX = cwx * S;
+              const cY = cwy * S;
+              const cZ = cz1r * S;
+              const cx1 = cX * cosY + cZ * sinY;
+              const cz1 = -cX * sinY + cZ * cosY;
+              const cy2 = cY * cosX - cz1 * sinX;
+              const cz2 = cY * sinX + cz1 * cosX;
+              const csc = fov / Math.max(85, camDist + cz2);
+              rCSx[i] = halfW + cx1 * csc;
+              rCSy[i] = halfH + cy2 * csc;
+            }
+          }
+
+          const glowRgb = dayNow
+            ? rg.tone === "champagne"
+              ? "246, 238, 222"
+              : "226, 234, 244"
+            : rg.tone === "champagne"
+              ? "220, 210, 192"
+              : "182, 196, 214";
+          const coreRgb = dayNow
+            ? "255, 253, 248"
+            : rg.tone === "champagne"
+              ? "252, 247, 236"
+              : "236, 243, 252";
+          const baseAlpha = (isFront ? (dayNow ? 0.64 : 0.46) : dayNow ? 0.22 : 0.15) * pulse;
+          const avgScale = cam.zoom * 0.96;
+
+          // Build ONE batched path for outer rim (+ ticks + companion rim) in this Z half!
+          ctx.beginPath();
+          let penDown = false;
+          for (let i = 0; i < steps; i += 1) {
+            if (rg.profile === "segmented" && i % 6 === 5) {
+              penDown = false;
+              continue;
+            }
+            const midZ = (rZ2[i] + rZ2[i + 1]) * 0.5;
+            const inPass = isFront ? midZ <= 0 : midZ > 0;
+            if (!inPass) {
+              penDown = false;
+              continue;
+            }
+            if (!penDown) {
+              ctx.moveTo(rSx[i], rSy[i]);
+              penDown = true;
+            }
+            ctx.lineTo(rSx[i + 1], rSy[i + 1]);
+          }
+
+          if (hasComp) {
+            penDown = false;
+            for (let i = 0; i < steps; i += 1) {
+              const midZ = (rZ2[i] + rZ2[i + 1]) * 0.5;
+              const inPass = isFront ? midZ <= 0 : midZ > 0;
+              if (!inPass) {
+                penDown = false;
+                continue;
+              }
+              if (!penDown) {
+                ctx.moveTo(rCSx[i], rCSy[i]);
+                penDown = true;
+              }
+              ctx.lineTo(rCSx[i + 1], rCSy[i + 1]);
+            }
+          }
+
+          if (hasComp && rg.ticks > 0) {
+            const tickStride = Math.max(1, Math.round(steps / rg.ticks));
+            for (let i = 0; i < steps; i += tickStride) {
+              const inPass = isFront ? rZ2[i] <= 0 : rZ2[i] > 0;
+              if (!inPass) continue;
+              ctx.moveTo(rCSx[i], rCSy[i]);
+              ctx.lineTo(rSx[i], rSy[i]);
+            }
+          }
+
+          // Pass 1: Wide glowing bloom halo (1 stroke call for the entire ring!)
+          ctx.strokeStyle = `rgba(${glowRgb}, ${baseAlpha * 0.25})`;
+          ctx.lineWidth = 3.8 * avgScale;
+          ctx.stroke();
+
+          // Pass 2: Crisp glowing filament core (1 stroke call for the entire ring!)
+          ctx.strokeStyle = `rgba(${coreRgb}, ${Math.min(0.94, baseAlpha * 1.12)})`;
+          ctx.lineWidth = 0.88 * avgScale;
+          ctx.stroke();
+        }
+        ctx.restore();
+      };
+
+      // Static offscreen backdrop cache
+      const curDpr = Math.min(window.devicePixelRatio || 1, maxDpr);
       let cache = bgCacheRef.current;
       if (!cache || cache.W !== W || cache.H !== H || cache.dpr !== curDpr || cache.isDay !== dayNow) {
         const off = cache?.canvas ?? document.createElement("canvas");
-        off.width = W * curDpr;
-        off.height = H * curDpr;
+        off.width = Math.round(W * curDpr);
+        off.height = Math.round(H * curDpr);
         const octx = off.getContext("2d");
         if (octx) {
           octx.setTransform(curDpr, 0, 0, curDpr, 0, 0);
           const bg = octx.createRadialGradient(
-            W * 0.5,
+            halfW,
             H * 0.48,
             14,
-            W * 0.5,
-            H * 0.5,
+            halfW,
+            halfH,
             Math.max(W, H) * 0.88,
           );
           if (dayNow) {
-            // 雾光灰玉 (Misty Smoky-Alabaster / Warm Pewter Jade)
             bg.addColorStop(0, "#6E6A63");
             bg.addColorStop(0.52, "#868178");
             bg.addColorStop(1, "#A39D93");
           } else {
-            // Deep Celestial Abyss
             bg.addColorStop(0, "#101830");
             bg.addColorStop(0.54, "#070B16");
             bg.addColorStop(1, "#020409");
@@ -1659,27 +1744,17 @@ export function StarSeaCanvas({
           bgCacheRef.current = cache;
         }
       }
-
-      ctx.clearRect(0, 0, W, H);
       if (cache) ctx.drawImage(cache.canvas, 0, 0, W, H);
 
-      // Night 3D Volumetric Nebula Clouds
-      if (!dayNow) {
+      // Night 3D Volumetric Nebula Clouds (pre-baked sprite drawImage)
+      if (!dayNow && atlas) {
         ctx.save();
         ctx.globalCompositeOperation = "lighter";
-        for (const nb of nebulae) {
-          const np = projectPoint(nb.x, nb.y, nb.z);
+        for (let i = 0; i < nebulae.length; i += 1) {
+          const nb = nebulae[i];
+          const np = projFast(nb.x, nb.y, nb.z);
           const nr = nb.r * np.scale * 1.3;
-          const ng = ctx.createRadialGradient(np.sx, np.sy, 2, np.sx, np.sy, nr);
-          ng.addColorStop(
-            0,
-            nb.tone === 0 ? "rgba(210,192,162,0.055)" : "rgba(110,142,196,0.06)",
-          );
-          ng.addColorStop(1, "rgba(0,0,0,0)");
-          ctx.fillStyle = ng;
-          ctx.beginPath();
-          ctx.arc(np.sx, np.sy, nr, 0, Math.PI * 2);
-          ctx.fill();
+          ctx.drawImage(atlas.nebula[nb.tone], np.sx - nr, np.sy - nr, nr * 2, nr * 2);
         }
         ctx.restore();
       }
@@ -1688,18 +1763,28 @@ export function StarSeaCanvas({
       drawFlankingClockDials(ctx, W, H, t, dayNow);
 
       // Back halves (z2 > 0) of the 4 Glowing Low-Saturation 3D Clock Rings
-      drawGlowing3DRings(t, dayNow, "back");
+      drawBatched3DRings("back");
 
-      // 3D Deep-Space Stardust Field
-      for (const d of dustStars) {
-        const p = projectPoint(d.x, d.y, d.z);
-        if (p.sx < -10 || p.sx > W + 10 || p.sy < -10 || p.sy > H + 10) continue;
+      // 3D Deep-Space Stardust Field (fast fillRect for tiny specks)
+      for (let i = 0; i < dustStars.length; i += 1) {
+        const d = dustStars[i];
+        const X = d.x * S;
+        const Y = d.y * S;
+        const Z = d.z * S;
+        const x1 = X * cosY + Z * sinY;
+        const z1 = -X * sinY + Z * cosY;
+        const y2 = Y * cosX - z1 * sinX;
+        const z2 = Y * sinX + z1 * cosX;
+        const sc = fov / Math.max(85, camDist + z2);
+        const sx = halfW + x1 * sc;
+        const sy = halfH + y2 * sc;
+        if (sx < -6 || sx > W + 6 || sy < -6 || sy > H + 6) continue;
+        const depthNorm = Math.max(0, Math.min(1, (z2 * invS + 1.05) * 0.47619));
         const tw = 0.55 + 0.45 * Math.sin(t * 2.0 + d.phase);
-        ctx.globalAlpha = d.a * tw * 0.78 * (1.1 - p.depthNorm * 0.65);
+        ctx.globalAlpha = d.a * tw * 0.78 * (1.1 - depthNorm * 0.65);
         ctx.fillStyle = d.col;
-        ctx.beginPath();
-        ctx.arc(p.sx, p.sy, Math.max(0.35, d.r * p.scale), 0, Math.PI * 2);
-        ctx.fill();
+        const sz = Math.max(0.8, d.r * sc * 1.75);
+        ctx.fillRect(sx - sz * 0.5, sy - sz * 0.5, sz, sz);
       }
       ctx.globalAlpha = 1;
 
@@ -1707,7 +1792,8 @@ export function StarSeaCanvas({
       const connected = new Set<string>();
       if (selId) {
         connected.add(selId);
-        for (const e of edges) {
+        for (let i = 0; i < edges.length; i += 1) {
+          const e = edges[i];
           if (e.a === selId) connected.add(e.b);
           if (e.b === selId) connected.add(e.a);
         }
@@ -1721,11 +1807,12 @@ export function StarSeaCanvas({
       const projMap = new Map<string, { s: CanvasStar; p: Projected3D }>();
       const queue: QueueItem[] = [];
 
-      const coreProj = projectPoint(0, 0, 0);
+      const coreProj = projFast(0, 0, 0);
       queue.push({ isCore: true, z2: coreProj.z2, p: coreProj });
 
-      for (const s of stars) {
-        const p = projectPoint(s.wx, s.wy, s.wz);
+      for (let i = 0; i < stars.length; i += 1) {
+        const s = stars[i];
+        const p = projFast(s.wx, s.wy, s.wz);
         projMap.set(s.id, { s, p });
         queue.push({ isCore: false, z2: p.z2, s, p });
       }
@@ -1743,8 +1830,9 @@ export function StarSeaCanvas({
         const alpha =
           (selId ? (hot ? 0.72 : 0.06) : dense ? 0.16 : 0.26) *
           Math.max(0.25, 1.1 - avgD * 0.75);
+        if (alpha < 0.03) continue;
 
-        const pm = projectPoint(
+        const pm = projFast(
           (ia.s.wx + ib.s.wx) * 0.54,
           (ia.s.wy + ib.s.wy) * 0.54,
           (ia.s.wz + ib.s.wz) * 0.54,
@@ -1769,84 +1857,161 @@ export function StarSeaCanvas({
         ctx.restore();
       }
 
-      // Render Z-sorted Central Glowing Core + Real Optical Breathing Memory Stars
-      for (const item of queue) {
+      // Fast pre-baked optical star sprite blit (ZERO per-frame gradients!)
+      const blitOpticalStar = (
+        x: number,
+        y: number,
+        R: number,
+        tone: SpriteToneKey,
+        depthNorm: number,
+        seed: number,
+        baseAlpha: number,
+        spikeScale: number,
+        showDiag: boolean,
+        rot: number,
+      ) => {
+        if (!atlas) return;
+        const sharpness = Math.max(0.24, 1.15 - depthNorm * 0.9);
+        const bokeh = 1 + Math.max(0, depthNorm - 0.55) * 0.85;
+        const rawWave =
+          0.72 * Math.sin(t * (0.95 + (seed % 0.55)) + seed) +
+          0.28 * Math.sin(t * 1.65 + seed * 1.63);
+        const breathWave = Math.max(0, Math.min(1, 0.5 + 0.5 * rawWave));
+        const smoothBreath = breathWave * breathWave * (3 - 2 * breathWave);
+        const breathGlow = 0.22 + 0.72 * smoothBreath;
+        const breathSpike = 0.54 + 0.76 * smoothBreath;
+
+        // 1. Soft optical veil + Airy corona
+        const glowRad = R * 4.45 * bokeh * (0.8 + 0.34 * smoothBreath);
+        ctx.globalAlpha = baseAlpha * breathGlow;
+        ctx.drawImage(atlas.glow[tone], x - glowRad, y - glowRad, glowRad * 2, glowRad * 2);
+
+        // 2. Foreground anamorphic horizontal shimmer
+        if (sharpness > 0.68 && R > 3.8) {
+          const aw = R * 5.0 * sharpness * breathSpike;
+          const ah = Math.max(3.5, R * 0.9);
+          ctx.globalAlpha = baseAlpha * breathGlow * 0.92;
+          ctx.drawImage(atlas.anamorphic[tone], x - aw, y - ah, aw * 2, ah * 2);
+        }
+
+        // 3. Gossamer diffraction needles + micro pinpoint core
+        if (sharpness > 0.26) {
+          const nRad = R * spikeScale * breathSpike * sharpness;
+          ctx.globalAlpha = baseAlpha * Math.min(1, breathGlow * 1.05);
+          if (Math.abs(rot) > 0.03) {
+            ctx.save();
+            ctx.translate(x, y);
+            ctx.rotate(rot);
+            ctx.drawImage(atlas.needle[tone], -nRad, -nRad, nRad * 2, nRad * 2);
+            if (showDiag || R >= 3.6) {
+              const dRad = nRad * (showDiag ? 0.72 : 0.54);
+              ctx.drawImage(atlas.diag[tone], -dRad, -dRad, dRad * 2, dRad * 2);
+            }
+            ctx.restore();
+          } else {
+            ctx.drawImage(atlas.needle[tone], x - nRad, y - nRad, nRad * 2, nRad * 2);
+            if (showDiag || R >= 3.6) {
+              const dRad = nRad * (showDiag ? 0.72 : 0.54);
+              ctx.drawImage(atlas.diag[tone], x - dRad, y - dRad, dRad * 2, dRad * 2);
+            }
+          }
+        }
+      };
+
+      // Shared single-pass additive blit for ALL stars + central core!
+      const labelQueue: Array<{
+        text: string;
+        x: number;
+        y: number;
+        isSel: boolean;
+        dormant: boolean;
+        alpha: number;
+      }> = [];
+
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+
+      for (let i = 0; i < queue.length; i += 1) {
+        const item = queue[i];
         if (item.isCore) {
-          drawGlowingCenterCore(ctx, item.p, t, dayNow);
+          if (atlas) {
+            const p = item.p;
+            const R = 16 * p.scale;
+            const coreBreath = 0.55 + 0.45 * Math.sin(t * 1.1);
+            const drawR = R * 4.3 * (0.88 + 0.18 * coreBreath);
+            ctx.globalAlpha = 0.65 + 0.35 * coreBreath;
+            ctx.drawImage(
+              dayNow ? atlas.coreDay : atlas.coreNight,
+              p.sx - drawR,
+              p.sy - drawR,
+              drawR * 2,
+              drawR * 2,
+            );
+            // Counter-rotating double micro-gyroscope halo
+            ctx.strokeStyle = `rgba(250, 242, 226, ${0.26 + 0.24 * coreBreath})`;
+            ctx.lineWidth = 0.85;
+            ctx.globalAlpha = 1;
+            ctx.save();
+            ctx.translate(p.sx, p.sy);
+            ctx.rotate(t * 0.45);
+            ctx.beginPath();
+            ctx.ellipse(0, 0, R * 1.45, R * 0.58, 0, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.rotate(-t * 0.83 + 1.05);
+            ctx.beginPath();
+            ctx.ellipse(0, 0, R * 1.25, R * 0.52, 0, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.restore();
+          }
           continue;
         }
+
         const { s, p } = item;
+        if (p.sx < -40 || p.sx > W + 40 || p.sy < -40 || p.sy > H + 40) continue;
+
         const isSel = selId === s.id;
         const isConn = Boolean(selId && connected.has(s.id));
         const dim = Boolean(selId && !isConn);
-        const pal = opticalStarPalette(s.dormant && isSel ? "plate" : s.kind, s.dormant && !isSel);
+        const tone = resolveSpriteTone(s.dormant && isSel ? "plate" : s.kind, s.dormant && !isSel);
         const R = s.r * p.scale * (isSel ? 1.48 : 1);
+        const depthAlpha = s.dormant && !isSel ? 0.42 : Math.max(0.28, 1.16 - p.depthNorm * 0.72);
+        const baseAlpha = dim ? 0.16 : Math.min(1, depthAlpha);
         const gentleRot =
           Math.sin(t * 0.45 + s.seed) * 0.08 + (s.kind === "plate" ? 0 : t * s.rotDrift * 0.25);
 
-        ctx.save();
-        const depthAlpha = s.dormant && !isSel ? 0.42 : Math.max(0.28, 1.16 - p.depthNorm * 0.72);
-        ctx.globalAlpha = dim ? 0.16 : Math.min(1, depthAlpha);
-
         if (s.kind === "box" && !s.dormant) {
-          const subCount = Math.min(4, Math.max(2, s.rawBoxNodes?.length || 3));
+          const subCount = Math.min(3, Math.max(2, s.rawBoxNodes?.length || 2));
           for (let k = 0; k < subCount; k += 1) {
             const sa = k * 2.399 + s.seed + t * 0.22;
-            const sp = projectPoint(
+            const sp = projFast(
               s.wx + Math.cos(sa) * 0.046,
               s.wy + Math.sin(sa * 1.3) * 0.028,
               s.wz + Math.sin(sa) * 0.046,
             );
-            drawRealOpticalStar(ctx, sp.sx, sp.sy, R * 0.44, pal, sp.depthNorm, t, s.seed + k * 1.7, {
-              longMul: 2.8,
-              shortMul: 2.0,
-              veilMul: 3.1,
-            });
+            blitOpticalStar(sp.sx, sp.sy, R * 0.44, tone, sp.depthNorm, s.seed + k * 1.7, baseAlpha, 3.0, false, 0);
           }
-          drawRealOpticalStar(ctx, p.sx, p.sy, R * 0.96, pal, p.depthNorm, t, s.seed, {
-            longMul: 3.8,
-            shortMul: 2.7,
-            diag: true,
-            rot: gentleRot,
-          });
+          blitOpticalStar(p.sx, p.sy, R * 0.96, tone, p.depthNorm, s.seed, baseAlpha, 3.9, true, gentleRot);
         } else if (s.kind === "anchor") {
           const ang = t * 0.85 + s.seed;
           const off = 0.038;
-          const q1 = projectPoint(
+          const q1 = projFast(
             s.wx + Math.cos(ang) * off,
             s.wy + Math.sin(ang) * off * 0.4,
             s.wz + Math.sin(ang) * off * 0.85,
           );
-          const q2 = projectPoint(
+          const q2 = projFast(
             s.wx - Math.cos(ang) * off,
             s.wy - Math.sin(ang) * off * 0.4,
             s.wz - Math.sin(ang) * off * 0.85,
           );
-          drawRealOpticalStar(ctx, q1.sx, q1.sy, R * 0.82, pal, q1.depthNorm, t, s.seed, {
-            longMul: 3.4,
-            shortMul: 2.4,
-          });
-          drawRealOpticalStar(
-            ctx,
-            q2.sx,
-            q2.sy,
-            R * 0.58,
-            opticalStarPalette("impression"),
-            q2.depthNorm,
-            t,
-            s.seed + 2.0,
-            { longMul: 3.0, shortMul: 2.1 },
-          );
+          blitOpticalStar(q1.sx, q1.sy, R * 0.82, tone, q1.depthNorm, s.seed, baseAlpha, 3.5, false, 0);
+          blitOpticalStar(q2.sx, q2.sy, R * 0.58, "impression", q2.depthNorm, s.seed + 2.0, baseAlpha, 3.1, false, 0);
         } else {
-          drawRealOpticalStar(ctx, p.sx, p.sy, R, pal, p.depthNorm, t, s.seed, {
-            longMul: s.kind === "plate" ? 4.3 : s.dormant && !isSel ? 2.1 : 3.5,
-            shortMul: s.kind === "plate" ? 3.0 : s.dormant && !isSel ? 1.5 : 2.45,
-            diag: s.kind === "plate" || s.kind === "impression" || s.kind === "state",
-            rot: gentleRot,
-          });
+          const spikeMul = s.kind === "plate" ? 4.4 : s.dormant && !isSel ? 2.2 : 3.6;
+          const showDiag = s.kind === "plate" || s.kind === "impression" || s.kind === "state";
+          blitOpticalStar(p.sx, p.sy, R, tone, p.depthNorm, s.seed, baseAlpha, spikeMul, showDiag, gentleRot);
         }
 
-        // Smart depth-decluttered labels (always shows selected/connected, shows all when <= 36 stars or zoomed in)
         if (showLabelsRef.current) {
           const showThisLabel =
             isSel ||
@@ -1858,34 +2023,49 @@ export function StarSeaCanvas({
             (cam.zoom > 1.32 && p.depthNorm < 0.44 && !s.dormant);
 
           if (showThisLabel) {
-            const shortLabel = s.title.length > 15 ? `${s.title.slice(0, 15)}…` : s.title;
-            ctx.font = isSel
-              ? "600 12px Georgia, 'Songti SC', serif"
-              : s.dormant
-                ? "400 10px sans-serif"
-                : "500 11px sans-serif";
-            ctx.textAlign = "center";
-            const ly = p.sy + R * 2.0 + 11;
-            if (dayNow) {
-              ctx.strokeStyle = "rgba(68, 64, 58, 0.68)";
-              ctx.lineWidth = 2.4;
-              ctx.strokeText(shortLabel, p.sx, ly);
-              ctx.fillStyle = "#FFFDF8";
-            } else {
-              ctx.fillStyle = isSel
-                ? "#FFF8EB"
-                : s.dormant
-                  ? "rgba(200, 212, 232, 0.56)"
-                  : "rgba(232, 225, 212, 0.84)";
-            }
-            ctx.fillText(shortLabel, p.sx, ly);
+            labelQueue.push({
+              text: s.title.length > 15 ? `${s.title.slice(0, 15)}…` : s.title,
+              x: p.sx,
+              y: p.sy + R * 2.0 + 11,
+              isSel,
+              dormant: Boolean(s.dormant),
+              alpha: baseAlpha,
+            });
           }
         }
-        ctx.restore();
+      }
+      ctx.restore();
+
+      // Draw labels in one clean source-over pass
+      if (labelQueue.length > 0) {
+        ctx.textAlign = "center";
+        for (let i = 0; i < labelQueue.length; i += 1) {
+          const lb = labelQueue[i];
+          ctx.globalAlpha = lb.alpha;
+          ctx.font = lb.isSel
+            ? "600 12px Georgia, 'Songti SC', serif"
+            : lb.dormant
+              ? "400 10px sans-serif"
+              : "500 11px sans-serif";
+          if (dayNow) {
+            ctx.fillStyle = "rgba(52, 48, 42, 0.72)";
+            ctx.fillText(lb.text, lb.x + 0.8, lb.y + 0.8);
+            ctx.fillStyle = "#FFFDF8";
+            ctx.fillText(lb.text, lb.x, lb.y);
+          } else {
+            ctx.fillStyle = lb.isSel
+              ? "#FFF8EB"
+              : lb.dormant
+                ? "rgba(200, 212, 232, 0.56)"
+                : "rgba(232, 225, 212, 0.84)";
+            ctx.fillText(lb.text, lb.x, lb.y);
+          }
+        }
+        ctx.globalAlpha = 1;
       }
 
       // Front halves (z2 <= 0) of the 4 Glowing Low-Saturation 3D Clock Rings
-      drawGlowing3DRings(t, dayNow, "front");
+      drawBatched3DRings("front");
 
       rafId = requestAnimationFrame(draw);
     };
@@ -1896,7 +2076,7 @@ export function StarSeaCanvas({
       cancelAnimationFrame(rafId);
       ro.disconnect();
     };
-  }, [isFullscreen, projectPoint]);
+  }, [isFullscreen]);
 
   // 3D Hit-test (picks closest front-facing star)
   const hitTest = useCallback(
@@ -1988,7 +2168,7 @@ export function StarSeaCanvas({
     if (!movedRef.current && !wasPinch) {
       const hit = hitTest(sx, sy);
       if (hit) focusStar(hit);
-      else clearFocus(); // Empty space click ONLY resets focus — NEVER adds memory!
+      else clearFocus();
     }
     dragRef.current.active = false;
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
@@ -2172,6 +2352,19 @@ export function StarSeaCanvas({
   const toggleLayer = (key: StarLayerKey) => {
     setActiveLayers((prev) => ({ ...prev, [key]: !prev[key] }));
   };
+
+  // Translucent card surface without GPU-stalling backdrop-filter blur over live canvas
+  const floatingCardStyle: React.CSSProperties = isDay
+    ? {
+        background: "rgba(76, 72, 65, 0.92)",
+        color: "#FAF6EE",
+        borderColor: "rgba(246, 238, 222, 0.28)",
+        boxShadow: "0 10px 28px rgba(0,0,0,0.28)",
+      }
+    : {
+        background: "rgba(10, 15, 28, 0.90)",
+        boxShadow: "0 10px 28px rgba(0,0,0,0.34)",
+      };
 
   return (
     <div className="space-y-2.5 min-w-0 max-w-full">
@@ -2361,12 +2554,9 @@ export function StarSeaCanvas({
             {/* Empty Constellation Banner */}
             {builtStars.length === 0 && (
               <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center pointer-events-none">
-                <div
-                  className="mp-card max-w-sm space-y-2.5 pointer-events-auto"
-                  style={{ backdropFilter: "blur(12px)" }}
-                >
+                <div className="mp-card max-w-sm space-y-2.5 pointer-events-auto" style={floatingCardStyle}>
                   <div className="mp-serif text-sm">此座星宫尚无星辰</div>
-                  <p className="text-xs leading-relaxed" style={{ color: "var(--mp-muted)" }}>
+                  <p className="text-xs leading-relaxed" style={{ color: isDay ? "rgba(250,246,238,0.78)" : "var(--mp-muted)" }}>
                     可通过上方「+ 记入星辰」手动种下记忆，或切换至「目录表格 → 一键迁移」梳理过往对话。
                   </p>
                   <div className="pt-1">
@@ -2379,21 +2569,21 @@ export function StarSeaCanvas({
               </div>
             )}
 
-            {/* Floating Translucent Inspector */}
+            {/* Floating Translucent Inspector (zero backdrop-blur stall over live 60fps canvas) */}
             {selectedStar && (
               <div
                 className="absolute bottom-3 left-3 right-3 sm:left-auto sm:w-96 max-h-[82%] overflow-y-auto mp-card space-y-2.5"
-                style={{ backdropFilter: "blur(14px)", boxShadow: "0 10px 30px rgba(0,0,0,0.22)" }}
+                style={floatingCardStyle}
               >
                 <div
                   className="flex items-start justify-between gap-2 pb-2"
                   style={{ borderBottom: "1px solid var(--mp-border)" }}
                 >
                   <div className="min-w-0">
-                    <div className="mp-serif text-sm truncate" style={{ color: "var(--mp-accent)" }}>
+                    <div className="mp-serif text-sm truncate" style={{ color: isDay ? "#F7E2B4" : "var(--mp-accent)" }}>
                       {selectedStar.title}
                     </div>
-                    <div className="text-[11px]" style={{ color: "var(--mp-muted)" }}>
+                    <div className="text-[11px]" style={{ color: isDay ? "rgba(250,246,238,0.75)" : "var(--mp-muted)" }}>
                       {selectedStar.subtitle}
                     </div>
                   </div>
@@ -2462,7 +2652,7 @@ export function StarSeaCanvas({
                   <div className="space-y-2 text-xs">
                     {selectedStar.rawPlate && (
                       <div>
-                        <div className="text-[11px] mb-1" style={{ color: "var(--mp-muted)" }}>
+                        <div className="text-[11px] mb-1" style={{ color: isDay ? "rgba(250,246,238,0.75)" : "var(--mp-muted)" }}>
                           每行一条常驻铭牌条目（保存时保留锁定/置顶状态并同步镜像）
                         </div>
                         <textarea
@@ -2638,13 +2828,13 @@ export function StarSeaCanvas({
 
                     {selectedStar.rawBoxNodes && selectedStar.rawBoxNodes.length > 0 && (
                       <div className="pt-1 space-y-1">
-                        <div className="text-[11px]" style={{ color: "var(--mp-muted)" }}>
+                        <div className="text-[11px]" style={{ color: isDay ? "rgba(250,246,238,0.75)" : "var(--mp-muted)" }}>
                           盒内片段（{selectedStar.rawBoxNodes.length}）
                         </div>
                         <div className="space-y-1 max-h-28 overflow-y-auto pr-0.5">
                           {selectedStar.rawBoxNodes.slice(0, 6).map((cn) => (
                             <div key={cn.id} className="mp-subcard text-[11px] leading-snug">
-                              <span style={{ color: "var(--mp-accent)" }}>[{cn.date}] </span>
+                              <span style={{ color: isDay ? "#F7E2B4" : "var(--mp-accent)" }}>[{cn.date}] </span>
                               {cn.content}
                             </div>
                           ))}
@@ -2657,7 +2847,7 @@ export function StarSeaCanvas({
                         className="pt-1.5 space-y-1"
                         style={{ borderTop: "1px solid var(--mp-border)" }}
                       >
-                        <div className="text-[11px]" style={{ color: "var(--mp-muted)" }}>
+                        <div className="text-[11px]" style={{ color: isDay ? "rgba(250,246,238,0.75)" : "var(--mp-muted)" }}>
                           关联星辰（点击 3D 旋转聚焦）
                         </div>
                         <div className="flex flex-wrap gap-1">
