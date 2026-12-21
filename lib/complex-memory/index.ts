@@ -29,3 +29,4 @@ export {
   editCoreEntry,
 } from "./core-builder";
 export * from "./scheduler";
+export * from "./embedding-backfill";

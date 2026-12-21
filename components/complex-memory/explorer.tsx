@@ -129,6 +129,14 @@ import {
   type CleanupSnapshot,
 } from "@/lib/complex-memory/cleanup";
 import { boostedVoltage, effectiveVoltage, rechargeCharacterVoltage } from "@/lib/complex-memory/voltage";
+import {
+  backfillComplexEmbeddings,
+  buildPeriodEmbeddingText,
+  countMissingComplexEmbeddings,
+  embedSingleComplexItem,
+  type BackfillComplexProgress,
+  type MissingComplexEmbeddingsCount,
+} from "@/lib/complex-memory/embedding-backfill";
 import type {
   ComplexCoreEntry,
   ComplexCoreSnapshot,
@@ -357,11 +365,51 @@ const CORE_TRIGGER_LABEL: Record<string, string> = {
 type EntryEditor = { mode: "add" } | { mode: "edit"; entry: ComplexCoreEntry };
 
 // ── 向量化标志 + 原始记录折叠（供四类记忆卡片复用） ──
-function VecBadge({ embedding }: { embedding?: number[] }) {
-  return embedding && embedding.length > 0 ? (
-    <span className="cm-badge cm-badge-soft" title="已向量化，可参与向量召回">已向量化</span>
-  ) : (
-    <span className="cm-badge cm-badge-warn" title="未向量化">未向量化</span>
+function VecBadge({
+  embedding,
+  onBackfill,
+  busy,
+}: {
+  embedding?: number[];
+  onBackfill?: () => void;
+  busy?: boolean;
+}) {
+  if (embedding && embedding.length > 0) {
+    return (
+      <span className="cm-badge cm-badge-soft" title="已向量化，可参与向量召回">
+        已向量化
+      </span>
+    );
+  }
+  if (onBackfill) {
+    return (
+      <span
+        role="button"
+        tabIndex={0}
+        className="cm-badge cm-badge-warn"
+        style={{ cursor: busy ? "wait" : "pointer", display: "inline-flex", alignItems: "center", gap: 3 }}
+        title="点击立即为该条补生成向量"
+        onClick={(ev) => {
+          ev.stopPropagation();
+          if (!busy) onBackfill();
+        }}
+        onKeyDown={(ev) => {
+          if ((ev.key === "Enter" || ev.key === " ") && !busy) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            onBackfill();
+          }
+        }}
+      >
+        {busy ? <Loader2 size={10} className="animate-spin" /> : null}
+        {busy ? "补向量中" : "未向量化 · 点此补"}
+      </span>
+    );
+  }
+  return (
+    <span className="cm-badge cm-badge-warn" title="未向量化">
+      未向量化
+    </span>
   );
 }
 
@@ -705,6 +753,9 @@ function DailyTab({ characterId, characterName, notify, refresh }: {
   const [editing, setEditing] = useState<ComplexDaily | null>(null);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
+  const [vecBusy, setVecBusy] = useState(false);
+  const [vecProg, setVecProg] = useState<BackfillComplexProgress | null>(null);
+  const [vecSingleId, setVecSingleId] = useState<string | null>(null);
   const [selectMode, setSelectMode] = useState(false);
   const [selectedDailies, setSelectedDailies] = useState<Set<string>>(new Set());
   // 按日期范围总结（对范围内有聊天的每一天生成/补生成）
@@ -769,11 +820,62 @@ function DailyTab({ characterId, characterName, notify, refresh }: {
   const handleSaveEdit = async () => {
     if (!editing) return;
     setBusy(true);
-    await saveDaily({ ...editing, content: draft });
+    const updated: ComplexDaily = { ...editing, content: draft };
+    await saveDaily(updated);
+    const embRes = await embedSingleComplexItem("daily", updated);
     setBusy(false);
     setEditing(null);
-    notify({ kind: "ok", text: "日记已更新" });
+    notify({
+      kind: "ok",
+      text: embRes.success ? "日记已更新并刷新向量" : "日记已更新",
+    });
     await load();
+  };
+
+  const missingDailyVecCount = useMemo(
+    () => dailies.filter((d) => !(d.embedding && d.embedding.length > 0) && d.content.trim().length > 0).length,
+    [dailies],
+  );
+
+  const handleBackfillDailies = async () => {
+    setVecBusy(true);
+    setVecProg(null);
+    try {
+      const res = await backfillComplexEmbeddings(characterId, {
+        scopes: ["daily"],
+        onProgress: (p) => setVecProg(p),
+      });
+      await load();
+      refresh();
+      if (res.total === 0 && !res.error) {
+        notify({ kind: "ok", text: "全部日记均已向量化，无需补充" });
+      } else if (res.success) {
+        notify({ kind: "ok", text: `日记补向量完成：成功 ${res.succeeded} 篇` });
+      } else {
+        notify({
+          kind: "err",
+          text: `日记补向量：成功 ${res.succeeded}，失败 ${res.failed}（${res.error || "请检查向量模型配置"}）`,
+        });
+      }
+    } finally {
+      setVecBusy(false);
+      setVecProg(null);
+    }
+  };
+
+  const handleEmbedSingleDaily = async (d: ComplexDaily) => {
+    setVecSingleId(d.id);
+    try {
+      const res = await embedSingleComplexItem("daily", d);
+      if (res.success) {
+        notify({ kind: "ok", text: `「${d.date}」日记已补齐向量` });
+        await load();
+      } else {
+        notify({ kind: "err", text: res.error || "补向量失败" });
+      }
+    } finally {
+      setVecSingleId(null);
+    }
   };
 
   const handleDelete = async (d: ComplexDaily) => {
@@ -884,6 +986,18 @@ function DailyTab({ characterId, characterName, notify, refresh }: {
               <button type="button" className="ui-btn ui-btn-outline ts-12" onClick={() => setRangeOpen((v) => !v)}>
                 <CalendarRange size={14} /> 按日期总结
               </button>
+              {missingDailyVecCount > 0 && (
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-outline ts-12"
+                  onClick={() => void handleBackfillDailies()}
+                  disabled={vecBusy || busy}
+                  title="为所有缺少向量的日记补生成向量（不重跑总结、不影响正文）"
+                >
+                  {vecBusy ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}
+                  {vecBusy && vecProg ? `补向量 ${vecProg.done}/${vecProg.total}` : `补向量 (${missingDailyVecCount})`}
+                </button>
+              )}
             </>
           )}
           <div className="cm-view-toggle" role="group" aria-label="视图切换">
@@ -1004,7 +1118,11 @@ function DailyTab({ characterId, characterName, notify, refresh }: {
                 <span className="cm-daily-periods">
                   {d.belongsToPeriods.map((pid) => periods.find((p) => p.id === pid)?.title).filter(Boolean).join("、") || "无周期"}
                 </span>
-                <VecBadge embedding={d.embedding} />
+                <VecBadge
+                  embedding={d.embedding}
+                  busy={vecSingleId === d.id}
+                  onBackfill={() => void handleEmbedSingleDaily(d)}
+                />
                 <span className="cm-daily-voltage">电压 {voltagePct(effectiveVoltage(d, { kind: "daily", special: d.special === true }))}</span>
                 {expandedId === d.id ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
               </button>
@@ -1063,6 +1181,9 @@ function PeriodTab({ characterId, characterName, notify, refresh }: {
   const [dailies, setDailies] = useState<ComplexDaily[]>([]);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [vecBusy, setVecBusy] = useState(false);
+  const [vecProg, setVecProg] = useState<BackfillComplexProgress | null>(null);
+  const [vecSingleId, setVecSingleId] = useState<string | null>(null);
   // 周期手动化 + 时间轴（M6）
   const [viewMode, setViewMode] = useState<"list" | "timeline">("list");
   const [showCreate, setShowCreate] = useState(false);
@@ -1131,17 +1252,73 @@ function PeriodTab({ characterId, characterName, notify, refresh }: {
   };
 
   const handleSaveTitle = async (p: ComplexPeriod) => {
-    await savePeriod({ ...p, title: titleDraft.trim() || p.title });
+    const updated: ComplexPeriod = { ...p, title: titleDraft.trim() || p.title, updatedAt: new Date().toISOString() };
+    await savePeriod(updated);
+    await embedSingleComplexItem("period", updated);
     setEditingTitleId(null);
     notify({ kind: "ok", text: "周期主线已更新" });
     await load();
   };
 
   const handleSaveSummary = async (p: ComplexPeriod) => {
-    await savePeriod({ ...p, summary: summaryDraft });
+    const updated: ComplexPeriod = { ...p, summary: summaryDraft, updatedAt: new Date().toISOString() };
+    await savePeriod(updated);
+    const embRes = await embedSingleComplexItem("period", updated);
     setEditingSummaryId(null);
-    notify({ kind: "ok", text: "周期总结已保存" });
+    notify({
+      kind: "ok",
+      text: embRes.success ? "周期总结已保存并刷新向量" : "周期总结已保存",
+    });
     await load();
+  };
+
+  const missingPeriodVecCount = useMemo(
+    () => periods.filter((p) => !(p.embedding && p.embedding.length > 0) && buildPeriodEmbeddingText(p).length > 0).length,
+    [periods],
+  );
+
+  const handleBackfillPeriods = async () => {
+    setVecBusy(true);
+    setVecProg(null);
+    try {
+      const res = await backfillComplexEmbeddings(characterId, {
+        scopes: ["period"],
+        onProgress: (p) => setVecProg(p),
+      });
+      await load();
+      refresh();
+      if (res.total === 0 && !res.error) {
+        notify({ kind: "ok", text: "全部有内容的周期均已向量化，无需补充" });
+      } else if (res.success) {
+        notify({
+          kind: "ok",
+          text: `周期补向量完成：成功 ${res.succeeded} 个${res.skippedEmpty ? `（跳过空内容 ${res.skippedEmpty} 个）` : ""}`,
+        });
+      } else {
+        notify({
+          kind: "err",
+          text: `周期补向量：成功 ${res.succeeded}，失败 ${res.failed}（${res.error || "请检查向量模型配置"}）`,
+        });
+      }
+    } finally {
+      setVecBusy(false);
+      setVecProg(null);
+    }
+  };
+
+  const handleEmbedSinglePeriod = async (p: ComplexPeriod) => {
+    setVecSingleId(p.id);
+    try {
+      const res = await embedSingleComplexItem("period", p);
+      if (res.success) {
+        notify({ kind: "ok", text: `周期「${p.title}」已补齐向量` });
+        await load();
+      } else {
+        notify({ kind: "err", text: res.error || "补向量失败" });
+      }
+    } finally {
+      setVecSingleId(null);
+    }
   };
 
   const handleLinkDaily = async (p: ComplexPeriod, daily: ComplexDaily, link: boolean) => {
@@ -1242,6 +1419,18 @@ function PeriodTab({ characterId, characterName, notify, refresh }: {
           <button type="button" className="ui-btn ui-btn-outline ts-12" onClick={() => setShowCreate((v) => !v)}>
             <Plus size={14} /> 新建周期
           </button>
+          {missingPeriodVecCount > 0 && (
+            <button
+              type="button"
+              className="ui-btn ui-btn-outline ts-12"
+              onClick={() => void handleBackfillPeriods()}
+              disabled={vecBusy || busy}
+              title="为所有缺少向量的周期补生成向量（活跃期周期用标题与滚动进展向量化）"
+            >
+              {vecBusy ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}
+              {vecBusy && vecProg ? `补向量 ${vecProg.done}/${vecProg.total}` : `补向量 (${missingPeriodVecCount})`}
+            </button>
+          )}
         </div>
       </div>
 
@@ -1371,7 +1560,11 @@ function PeriodTab({ characterId, characterName, notify, refresh }: {
                 <span className={`cm-status-dot is-${p.status}`} />
                 <span className="cm-period-title">{p.title}</span>
                 <span className="cm-period-range">{p.startTime} ~ {p.endTime ?? "至今"}</span>
-                <VecBadge embedding={p.embedding} />
+                <VecBadge
+                  embedding={p.embedding}
+                  busy={vecSingleId === p.id}
+                  onBackfill={() => void handleEmbedSinglePeriod(p)}
+                />
                 <span className="cm-badge cm-badge-soft">{statusLabel[p.status]}</span>
                 {expandedId === p.id ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
               </button>
@@ -1507,6 +1700,9 @@ function EventTab({ characterId, characterName, notify, refresh }: {
   const [saveLog, setSaveLog] = useState<Array<{ id: string; timestamp: string; content: string; at: string }>>([]);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [vecBusy, setVecBusy] = useState(false);
+  const [vecProg, setVecProg] = useState<BackfillComplexProgress | null>(null);
+  const [vecSingleId, setVecSingleId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const [selectMode, setSelectMode] = useState(false);
@@ -1644,11 +1840,62 @@ function EventTab({ characterId, characterName, notify, refresh }: {
 
   const handleSaveEdit = async (e: ComplexEvent) => {
     setBusy(true);
-    await saveEvent({ ...e, content: draft.trim() || e.content });
+    const updated: ComplexEvent = { ...e, content: draft.trim() || e.content };
+    await saveEvent(updated);
+    const embRes = await embedSingleComplexItem("event", updated);
     setBusy(false);
     setEditingId(null);
-    notify({ kind: "ok", text: "事件已更新" });
+    notify({
+      kind: "ok",
+      text: embRes.success ? "事件已更新并刷新向量" : "事件已更新",
+    });
     await load();
+  };
+
+  const missingEventVecCount = useMemo(
+    () => events.filter((e) => !(e.embedding && e.embedding.length > 0) && e.content.trim().length > 0).length,
+    [events],
+  );
+
+  const handleBackfillEvents = async () => {
+    setVecBusy(true);
+    setVecProg(null);
+    try {
+      const res = await backfillComplexEmbeddings(characterId, {
+        scopes: ["event"],
+        onProgress: (p) => setVecProg(p),
+      });
+      await load();
+      refresh();
+      if (res.total === 0 && !res.error) {
+        notify({ kind: "ok", text: "全部事件记忆均已向量化，无需补充" });
+      } else if (res.success) {
+        notify({ kind: "ok", text: `事件补向量完成：成功 ${res.succeeded} 条` });
+      } else {
+        notify({
+          kind: "err",
+          text: `事件补向量：成功 ${res.succeeded}，失败 ${res.failed}（${res.error || "请检查向量模型配置"}）`,
+        });
+      }
+    } finally {
+      setVecBusy(false);
+      setVecProg(null);
+    }
+  };
+
+  const handleEmbedSingleEvent = async (e: ComplexEvent) => {
+    setVecSingleId(e.id);
+    try {
+      const res = await embedSingleComplexItem("event", e);
+      if (res.success) {
+        notify({ kind: "ok", text: "该条事件记忆已补齐向量" });
+        await load();
+      } else {
+        notify({ kind: "err", text: res.error || "补向量失败" });
+      }
+    } finally {
+      setVecSingleId(null);
+    }
   };
 
   const handleDelete = async (e: ComplexEvent) => {
@@ -1711,6 +1958,18 @@ function EventTab({ characterId, characterName, notify, refresh }: {
           <button type="button" className="ui-btn ui-btn-outline ts-12" onClick={() => void handleRechargeAll()} disabled={busy} title="把所有电压不足 60% 的记忆（事件/日记/周期）统一拉到 60%">
             {busy ? <Loader2 size={14} className="animate-spin" /> : <Flame size={14} />} 一键补电 60%
           </button>
+          {missingEventVecCount > 0 && (
+            <button
+              type="button"
+              className="ui-btn ui-btn-outline ts-12"
+              onClick={() => void handleBackfillEvents()}
+              disabled={vecBusy || busy}
+              title="为所有缺少向量的事件记忆补生成向量，并同步更新原生镜像"
+            >
+              {vecBusy ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}
+              {vecBusy && vecProg ? `补向量 ${vecProg.done}/${vecProg.total}` : `补向量 (${missingEventVecCount})`}
+            </button>
+          )}
         </div>
       </div>
 
@@ -1786,7 +2045,11 @@ function EventTab({ characterId, characterName, notify, refresh }: {
                 <button type="button" className="cm-event-head" onClick={() => { if (selectMode) { toggleSelectEvent(e.id); return; } setExpandedId(expandedId === e.id ? null : e.id); }}>
                   <span className="cm-event-time">{e.timestamp.slice(0, 16).replace("T", " ")}</span>
                   <span className="cm-event-importance">重要 {Math.round(e.importanceScore * 100)}%</span>
-                  <VecBadge embedding={e.embedding} />
+                  <VecBadge
+                    embedding={e.embedding}
+                    busy={vecSingleId === e.id}
+                    onBackfill={() => void handleEmbedSingleEvent(e)}
+                  />
                   {pendingErase && <span className="cm-badge cm-badge-warn">待消磨</span>}
                   {e.coveredByPeriod && <span className="cm-badge cm-badge-soft">已覆盖</span>}
                   <span className="cm-event-voltage">
@@ -2932,6 +3195,45 @@ function ConfigTab({ characterId, notify }: { characterId: string; notify: (n: N
   const [promptDraft, setPromptDraft] = useState<string>(() => getMemoryPrompt("core"));
   const [unknownVars, setUnknownVars] = useState<string[]>([]);
   const [rulesDraft, setRulesDraft] = useState<string>(() => loadCharacterRules(characterId));
+  const [missingVec, setMissingVec] = useState<MissingComplexEmbeddingsCount | null>(null);
+  const [vecBusy, setVecBusy] = useState(false);
+  const [vecProg, setVecProg] = useState<BackfillComplexProgress | null>(null);
+
+  const refreshMissingVec = useCallback(async () => {
+    setMissingVec(await countMissingComplexEmbeddings(characterId));
+  }, [characterId]);
+
+  useEffect(() => {
+    void refreshMissingVec();
+  }, [refreshMissingVec]);
+
+  const handleBackfillAll = async () => {
+    setVecBusy(true);
+    setVecProg(null);
+    try {
+      const res = await backfillComplexEmbeddings(characterId, {
+        scopes: ["event", "daily", "period"],
+        onProgress: (p) => setVecProg(p),
+      });
+      await refreshMissingVec();
+      if (res.total === 0 && !res.error) {
+        notify({ kind: "ok", text: "当前角色所有事件、日记与周期均已向量化，无需补充" });
+      } else if (res.success) {
+        notify({
+          kind: "ok",
+          text: `补向量完成：共补齐 ${res.succeeded} 条（事件 ${res.byKind.event} / 日记 ${res.byKind.daily} / 周期 ${res.byKind.period}）`,
+        });
+      } else {
+        notify({
+          kind: "err",
+          text: `补向量部分失败：成功 ${res.succeeded}，失败 ${res.failed}（${res.error || "请检查向量模型配置"}）`,
+        });
+      }
+    } finally {
+      setVecBusy(false);
+      setVecProg(null);
+    }
+  };
 
   const saveRules = () => {
     saveCharacterRules(characterId, rulesDraft);
@@ -3011,6 +3313,27 @@ function ConfigTab({ characterId, notify }: { characterId: string; notify: (n: N
         <span className="cm-spacer" />
         <button type="button" className="ui-btn ui-btn-primary ts-12" onClick={handleRecallBoost}>
           <Flame size={14} /> 一键召回增强
+        </button>
+      </div>
+      <div className="cm-card cm-card-actions" style={{ marginBottom: 10, flexWrap: "wrap", gap: 8 }}>
+        <span className="cm-meta-text">
+          {missingVec
+            ? missingVec.total > 0
+              ? `缺失向量统计：事件 ${missingVec.events} 条 · 日记 ${missingVec.dailies} 篇 · 周期 ${missingVec.periods} 个（共 ${missingVec.total} 条）`
+              : "缺失向量统计：当前角色事件、日记、周期均已全部向量化"
+            : "正在统计缺失向量…"}
+        </span>
+        <span className="cm-spacer" />
+        <button
+          type="button"
+          className="ui-btn ui-btn-primary ts-12"
+          onClick={() => void handleBackfillAll()}
+          disabled={vecBusy || (missingVec !== null && missingVec.total === 0)}
+        >
+          {vecBusy ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}
+          {vecBusy && vecProg
+            ? `补向量中 ${vecProg.done}/${vecProg.total}（${vecProg.currentLabel}）`
+            : "一键补齐全部缺失向量"}
         </button>
       </div>
       <div className="cm-card cm-config-grid">
