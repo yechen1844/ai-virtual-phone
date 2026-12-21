@@ -142,6 +142,9 @@ export type RegexConfig = SettingItemMeta & {
 };
 
 // --- ApiConfig (migrated from api-settings.tsx) ---
+/** 思考档位：default = 不发送任何档位参数；其余档位按服务商自动以对应方式注入 */
+export type ThinkingLevel = "default" | "minimal" | "low" | "medium" | "high";
+
 export type ApiConfig = {
     id: string;
     name?: string;
@@ -153,6 +156,8 @@ export type ApiConfig = {
     enableImageRecognition: boolean;
     enableImageGeneration: boolean;
     preventEmptyGenerateRambling?: boolean;
+    /** 思考档位（缺省为 default，保持现状） */
+    thinkingLevel?: ThinkingLevel;
 };
 
 // --- VoiceApiConfig (migrated from voice-settings.tsx) ---

@@ -632,8 +632,13 @@ type LegacyApiConfig = ApiConfig & {
 function normalizeApiConfig(config: LegacyApiConfig): ApiConfig {
     const rest: Partial<LegacyApiConfig> = { ...config };
     delete rest.toolProtocol;
+    const rawLevel = rest.thinkingLevel;
+    const thinkingLevel = rawLevel === "default" || rawLevel === "minimal" || rawLevel === "low" || rawLevel === "medium" || rawLevel === "high"
+        ? rawLevel
+        : undefined;
     return {
         ...(rest as ApiConfig),
+        thinkingLevel,
         enableNativeTools: typeof config.enableNativeTools === "boolean"
             ? config.enableNativeTools
             : true,

@@ -721,7 +721,7 @@ function buildAssistantTurnRecallMap(
         const turnOffset = -(revIdx + 1);
         map.set(
             b.anchorIdx,
-            `<recent_turn_thought turn="${turnOffset}">\n${parts.join("\n")}\n（仅作上一轮内心与状态延续参考；请勿照抄旧格式或复用旧独白，本轮按当前实际重新生成）\n</recent_turn_thought>`,
+            `<recent_turn_thought turn="${turnOffset}">\n${parts.join("\n")}\n</recent_turn_thought>`,
         );
     });
 

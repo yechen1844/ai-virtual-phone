@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useCallback, useContext } from "react";
-import { Plus, RefreshCw, Rss, AlertCircle, FileEdit, Trash2, X, Check } from "lucide-react";
+import { Plus, RefreshCw, Rss, AlertCircle, FileEdit, Trash2, X, Check, Copy } from "lucide-react";
 import { SettingsContext } from "../phone-settings-app";
 import type { ApiConfig } from "@/lib/settings-types";
 import { loadApiConfigs, removeApiConfigReferences, saveApiConfigs } from "@/lib/settings-storage";
@@ -97,6 +97,17 @@ export function ApiSettings() {
     const updateConfig = (id: string, updates: Partial<ApiConfig>) => {
         persist(configs.map(c => c.id === id ? { ...c, ...updates } : c));
     };
+
+    const duplicateConfig = useCallback((id: string) => {
+        const source = configs.find(c => c.id === id);
+        if (!source) return;
+        const copy: ApiConfig = {
+            ...source,
+            id: `config-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            name: `${source.name || source.provider || "配置"} 副本`,
+        };
+        persist([...configs, copy]);
+    }, [configs, persist]);
 
     const removeConfig = (id: string) => {
         persist(configs.filter(c => c.id !== id));
@@ -275,6 +286,18 @@ export function ApiSettings() {
                                     type="button"
                                     onClick={(event) => {
                                         event.stopPropagation();
+                                        duplicateConfig(config.id);
+                                    }}
+                                    className="ui-link-btn"
+                                    title="复制这份配置"
+                                    aria-label={`复制 ${config.name || config.provider}`}
+                                >
+                                    <Copy size={18} />
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={(event) => {
+                                        event.stopPropagation();
                                         setEditingId(config.id);
                                     }}
                                     className="ui-link-btn"
@@ -402,6 +425,42 @@ export function ApiSettings() {
                                                     />
                                                 )}
                                             </div>
+                                        </div>
+
+                                        <div className="flex flex-col gap-1">
+                                            <label className="menu-desc ml-1">思考档位 (Thinking Level)</label>
+                                            <select
+                                                value={config.thinkingLevel && config.thinkingLevel !== "default" ? config.thinkingLevel : "default"}
+                                                onChange={(e) => updateConfig(config.id, {
+                                                    thinkingLevel: e.target.value === "default"
+                                                        ? undefined
+                                                        : e.target.value as ApiConfig["thinkingLevel"],
+                                                })}
+                                                className="ui-select"
+                                            >
+                                                <option value="default">默认（不设置）</option>
+                                                <option value="minimal">minimal（最低）</option>
+                                                <option value="low">low（低，推荐慢模型）</option>
+                                                <option value="medium">medium（中）</option>
+                                                <option value="high">high（高）</option>
+                                            </select>
+                                            <span className="menu-desc ml-1" style={{ lineHeight: 1.5 }}>
+                                                {(() => {
+                                                    const lvl = config.thinkingLevel && config.thinkingLevel !== "default" ? config.thinkingLevel : "";
+                                                    if (!lvl) return "不发送任何思考档位参数，保持现状。";
+                                                    if (/^pg-/i.test((config.defaultModel || "").trim())) {
+                                                        return `将在请求里以模型名后缀发送：${config.defaultModel}-${lvl}（不会改动已保存的模型名）`;
+                                                    }
+                                                    if (config.provider === "Google") {
+                                                        const m = (config.defaultModel || "").toLowerCase();
+                                                        if (/gemini-(3|4)/.test(m) || /(neon|carbon|hydrogen|helium)/.test(m)) {
+                                                            return `将写入 generationConfig.thinkingConfig.thinkingLevel = "${lvl.toUpperCase()}"`;
+                                                        }
+                                                        return "当前模型不在 Gemini 3/4 系列，暂不会发送档位（避免不支持的字段导致报错）。";
+                                                    }
+                                                    return `将发送 reasoning_effort: "${lvl}"；若中转不支持可能报错，可改回默认。`;
+                                                })()}
+                                            </span>
                                         </div>
 
                                         <div className="flex gap-3 mt-1">

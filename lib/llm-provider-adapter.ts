@@ -1,5 +1,5 @@
 import type { LLMContentPart, LLMMessage } from "./llm-prompt-assembler";
-import type { ApiConfig, PresetConfig } from "./settings-types";
+import type { ApiConfig, PresetConfig, ThinkingLevel } from "./settings-types";
 import {
     buildChatCompletionsUrl,
     buildRequestHeaders,
@@ -671,6 +671,38 @@ function matchesSplitMarker(actualMarker: string | undefined, targetMarker: stri
     return actualMarker.split(" | ").includes(targetMarker);
 }
 
+function resolveThinkingLevel(config: ApiConfig): Exclude<ThinkingLevel, "default"> | null {
+    const level = config.thinkingLevel;
+    if (!level || level === "default") return null;
+    if (level === "minimal" || level === "low" || level === "medium" || level === "high") return level;
+    return null;
+}
+
+/** GG 网关模型统一带 pg- 前缀，思考档位以模型名后缀下发（不修改已保存的模型名） */
+function isGgGatewayModel(model: string): boolean {
+    return /^pg-/i.test(model.trim());
+}
+
+function applyOpenAiCompatibleThinkingLevel(config: ApiConfig, body: Record<string, unknown>): void {
+    const level = resolveThinkingLevel(config);
+    if (!level) return;
+    if (isGgGatewayModel(config.defaultModel)) {
+        body.model = `${config.defaultModel}-${level}`;
+        return;
+    }
+    body.reasoning_effort = level;
+}
+
+function applyGeminiThinkingLevel(config: ApiConfig, generationConfig: Record<string, unknown>): void {
+    const level = resolveThinkingLevel(config);
+    if (!level) return;
+    const model = config.defaultModel.toLowerCase();
+    // 仅 Gemini 3/4 系列使用 thinkingLevel；旧模型/未知模型不发送，避免 400
+    if (!/gemini-(3|4)/.test(model) && !/(neon|carbon|hydrogen|helium)/.test(model)) return;
+    const existing = (generationConfig.thinkingConfig as Record<string, unknown> | undefined) ?? {};
+    generationConfig.thinkingConfig = { ...existing, thinkingLevel: level.toUpperCase() };
+}
+
 function buildOpenAICompatibleRequest(
     config: ApiConfig,
     preset: PresetConfig | null,
@@ -735,6 +767,7 @@ function buildOpenAICompatibleRequest(
     const splitIdx = options.splitBeforeMarker
         ? messages.findIndex((m) => matchesSplitMarker(m.marker, options.splitBeforeMarker))
         : -1;
+    applyOpenAiCompatibleThinkingLevel(config, body);
     return {
         url: buildChatCompletionsUrl(baseUrl),
         headers: buildRequestHeaders(config, baseUrl),
@@ -878,6 +911,7 @@ function buildGeminiRequest(
             { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" },
         ],
     };
+    applyGeminiThinkingLevel(config, generationConfig);
     if (Object.keys(generationConfig).length > 0) body.generationConfig = generationConfig;
     if (systemText) body.systemInstruction = { parts: [{ text: systemText }] };
     if (options.tools?.length) {
