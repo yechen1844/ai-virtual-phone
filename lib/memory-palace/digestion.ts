@@ -26,6 +26,7 @@ import {
 } from "./context-builder";
 import {
   getPalaceDaily,
+  loadPalaceBoxes,
   loadPalaceCalendarAnchors,
   loadPalaceEmotion,
   loadPalaceImpressions,
@@ -53,6 +54,12 @@ import { mirrorPalaceCoreToFloat } from "./mirror";
 import { DEFAULT_PALACE_PROMPTS, renderPalacePrompt } from "./prompts";
 import { runPalaceDeepReflection } from "./reflection";
 import { expireOutdatedStates } from "./state-ledger";
+import {
+  buildRelatedContextForTensionBatch,
+  clusterPalaceTensions,
+  ensureTensionEmbeddings,
+  packClustersIntoBatches,
+} from "./tension-cluster";
 import type {
   PalaceDaily,
   PalacePlateRoom,
@@ -87,19 +94,20 @@ const ARCHIVABLE_TENSION_STATUSES = new Set<PalaceTensionStatus>([
 
 type TensionBatchReviewJson = {
   tensionDecisions?: Array<{ id?: string; status?: PalaceTensionStatus }>;
-  duplicateMerges?: Array<{ keepId?: string; archiveIds?: string[] }>;
+  duplicateMerges?: Array<{ keepId?: string; archiveIds?: string[]; mergedText?: string }>;
 };
 
-function formatTensionForPrompt(t: PalaceTensionItem) {
+function formatTensionForPrompt(t: PalaceTensionItem, clusterLabel?: string) {
   return {
     id: t.id,
     kind: t.kind,
+    ...(clusterLabel ? { cluster: clusterLabel } : {}),
     createdDate: dateFromTimestamp(t.createdAt),
     content: t.content,
   };
 }
 
-/** 分批审视一组活跃阁楼牵挂/窗台期盼（带记录日期与当前日期，支持归并语义重复条目，严禁静默吞错）。 */
+/** 分批审视一组活跃阁楼牵挂/窗台期盼（附带记录日期、相似组标签与相关后续经历，支持归并重复与合并表述，严禁静默吞错）。 */
 async function reviewPalaceTensionBatch(params: {
   characterId: string;
   characterName: string;
@@ -110,7 +118,8 @@ async function reviewPalaceTensionBatch(params: {
   charCtx: ReturnType<typeof buildPalaceCharacterContext>;
   coreMemory: string;
   batch: PalaceTensionItem[];
-  recentContextText: string;
+  clusterLabels?: Map<string, string>;
+  relatedContextText: string;
   allowDuplicateMerge?: boolean;
 }): Promise<{
   ok: boolean;
@@ -128,20 +137,21 @@ async function reviewPalaceTensionBatch(params: {
     charCtx,
     coreMemory,
     batch,
-    recentContextText,
+    clusterLabels,
+    relatedContextText,
     allowDuplicateMerge = false,
   } = params;
   if (batch.length === 0) return { ok: true, archivedCount: 0, mergedCount: 0 };
 
   const mergeInstruction = allowDuplicateMerge
-    ? `\n2. 若本批中有多条表达同一件事的重复活跃条目，可在 duplicateMerges 中保留更完整的一条（keepId），将其余重复项填入 archiveIds 归并收起（系统会自动保留最早记录日期）。`
+    ? `\n2. 若本批中有多条表达同一件事的重复活跃条目（尤其是同一个 cluster 内的条目），请在 duplicateMerges 中保留一条作为 keepId（若需把多条里的细节融合成一句更完整的 {{char}} 第一人称表述，可填 mergedText，否则留空沿用原句），其余重复项填入 archiveIds 归并收起（系统会自动保留最早记录日期与合并后的关联实体）。`
     : "";
   const mergeSchema = allowDuplicateMerge
-    ? `,\n  "duplicateMerges": [\n    { "keepId": "保留的条目id", "archiveIds": ["重复条目id"] }\n  ]`
+    ? `,\n  "duplicateMerges": [\n    { "keepId": "保留的条目id", "archiveIds": ["重复条目id"], "mergedText": "可选，合并后的第一人称表述" }\n  ]`
     : "";
 
   const prompt = renderPalacePrompt(
-    `你是 {{char}}。今天是 {{date}}（{{weekday}}）。请结合你的人设、核心记忆、近期经历与每条记录的日期（createdDate），审视下方这批当前处于活跃状态的阁楼牵挂与窗台期盼。
+    `你是 {{char}}。今天是 {{date}}（{{weekday}}）。请结合你的人设、核心记忆、每条记录的日期（createdDate）以及下方检索到的相关后续经历，审视这批当前处于活跃状态的阁楼牵挂与窗台期盼。
 
 【我是谁】
 {{persona}}
@@ -150,14 +160,14 @@ async function reviewPalaceTensionBatch(params: {
 {{userPersona}}
 {{coreMemory}}
 
-【近期记忆参考】
-{{recentNodes}}
+【相关后续记忆与事件盒（按时间与关联线索检索）】
+{{relatedContext}}
 
-【待审视活跃条目（每条均附带 createdDate 记录日期）】
+【待审视活跃条目（每条均附带 createdDate；标注了相同 cluster 的条目已被算法初步归拢为相似组）】
 {{tensionsJson}}
 
 审视准则：
-1. 结合当前日期与近期经历审视活跃条目，只把切实已释怀（resolved）、已实现（fulfilled）、已落空（disappointed）或已经淡化（faded）的条目输出状态标记；仍在牵挂或期盼的保持活跃，无需输出。${mergeInstruction}
+1. 结合当前日期、记录日期与相关后续经历审视活跃条目，只把切实已释怀（resolved）、已实现（fulfilled）、已落空（disappointed）或已经淡化（faded）的条目输出状态标记；仍在牵挂或期盼的保持活跃，无需输出。${mergeInstruction}
 
 请严格只输出 JSON（不要额外解释）：
 {
@@ -174,8 +184,12 @@ async function reviewPalaceTensionBatch(params: {
       customSupplement: charCtx.customSupplement ? `【额外补充规则】\n${charCtx.customSupplement}` : "",
       userPersona: charCtx.userPersona,
       coreMemory: coreMemory ? `【核心记忆（门牌 · 纪念日 · 岁月印象）】\n${coreMemory}` : "",
-      recentNodes: recentContextText || "（暂无近期新增片段）",
-      tensionsJson: JSON.stringify(batch.map(formatTensionForPrompt), null, 2),
+      relatedContext: relatedContextText || "（暂无相关后续片段）",
+      tensionsJson: JSON.stringify(
+        batch.map((t) => formatTensionForPrompt(t, clusterLabels?.get(t.id))),
+        null,
+        2,
+      ),
     },
     anchorIso,
   );
@@ -226,6 +240,10 @@ async function reviewPalaceTensionBatch(params: {
   }
 
   if (allowDuplicateMerge && Array.isArray(parsed.duplicateMerges)) {
+    const cfg = loadPalaceConfig();
+    const embCfg = cfg.vectorRecallEnabled ? resolveAuxiliaryApiConfig("embeddingApiConfigId") : null;
+    const canEmb = Boolean(embCfg && resolveEmbeddingModel(embCfg));
+
     for (const grp of parsed.duplicateMerges) {
       if (!grp.keepId || !Array.isArray(grp.archiveIds) || grp.archiveIds.length === 0) continue;
       const keeper = batchMap.get(grp.keepId);
@@ -252,6 +270,17 @@ async function reviewPalaceTensionBatch(params: {
       if (anyArchivedInGroup) {
         keeper.createdAt = earliestCreated;
         keeper.relatedEntities = [...mergedEntities].slice(0, 8);
+        const mergedText = typeof grp.mergedText === "string" ? grp.mergedText.trim() : "";
+        if (mergedText && mergedText !== keeper.content) {
+          keeper.content = mergedText;
+          if (canEmb && embCfg) {
+            const refreshedEmb = await generateEmbedding(
+              [mergedText, ...keeper.relatedEntities].join(" "),
+              embCfg,
+            ).catch(() => null);
+            if (refreshedEmb && refreshedEmb.length > 0) keeper.embedding = refreshedEmb;
+          }
+        }
         keeper.updatedAt = anchorIso;
         toSave.set(keeper.id, keeper);
       }
@@ -376,7 +405,7 @@ async function executeCognitiveDigestionPass(params: {
                 2,
               )
             : "（暂无活跃时效状态）",
-        tensionsJson: JSON.stringify(firstTensionChunk.map(formatTensionForPrompt), null, 2),
+        tensionsJson: JSON.stringify(firstTensionChunk.map((t) => formatTensionForPrompt(t)), null, 2),
         recentNodes: recentNodes.join("\n"),
       },
       anchorIso,
@@ -489,11 +518,28 @@ async function executeCognitiveDigestionPass(params: {
       });
     }
 
-    // 若活跃牵挂/期盼超过单批 30 条，自动继续按每批 30 条逐批审视完，不漏看也不撑爆单次上下文
+    // 若活跃牵挂/期盼超过单批 30 条，先按相似簇归拢，再附带相关后续经历逐批审视完
     if (activeTensions.length > TENSION_REVIEW_BATCH_SIZE) {
-      const recentContextText = recentNodes.join("\n");
-      for (let offset = TENSION_REVIEW_BATCH_SIZE; offset < activeTensions.length; offset += TENSION_REVIEW_BATCH_SIZE) {
-        const extraBatch = activeTensions.slice(offset, offset + TENSION_REVIEW_BATCH_SIZE);
+      const [allNodesForCtx, allBoxesForCtx] = await Promise.all([
+        loadPalaceNodes(characterId),
+        loadPalaceBoxes(characterId),
+      ]);
+      const extraCandidates = activeTensions.slice(TENSION_REVIEW_BATCH_SIZE);
+      const { items: embeddedExtras } = await ensureTensionEmbeddings(extraCandidates);
+      const extraClusters = clusterPalaceTensions(embeddedExtras);
+      const extraBatches = packClustersIntoBatches(extraClusters, TENSION_REVIEW_BATCH_SIZE);
+
+      for (const packed of extraBatches) {
+        const extraBatch = packed.map((x) => x.item);
+        const clusterLabels = new Map<string, string>();
+        for (const p of packed) {
+          if (p.clusterLabel) clusterLabels.set(p.item.id, p.clusterLabel);
+        }
+        const relatedContextText = buildRelatedContextForTensionBatch(
+          extraBatch,
+          allNodesForCtx,
+          allBoxesForCtx,
+        );
         const batchOut = await reviewPalaceTensionBatch({
           characterId,
           characterName,
@@ -504,7 +550,9 @@ async function executeCognitiveDigestionPass(params: {
           charCtx,
           coreMemory,
           batch: extraBatch,
-          recentContextText,
+          clusterLabels,
+          relatedContextText,
+          allowDuplicateMerge: true,
         });
         if (!batchOut.ok) {
           return {
@@ -515,7 +563,7 @@ async function executeCognitiveDigestionPass(params: {
             latestMoodNote,
           };
         }
-        tensionUpdatesCount += batchOut.archivedCount;
+        tensionUpdatesCount += batchOut.archivedCount + batchOut.mergedCount;
       }
     }
   }
@@ -831,16 +879,22 @@ export interface PalaceTensionBatchProgress {
   totalBatches: number;
   archivedCount: number;
   mergedCount: number;
+  clustersCount: number;
 }
 
 /**
- * 手动分批梳理当前角色的所有活跃阁楼牵挂与窗台期盼（每批默认 30 条，附带各自记录日期与近期记忆，支持暂停，报错立即停止绝不跳过）。
+ * 手动分批梳理当前角色的所有活跃（或用户勾选的 targetIds）阁楼牵挂与窗台期盼：
+ * 1) 先补齐缺失的轻量向量（0 LLM 消耗）；
+ * 2) 按同类别做向量 + 实体/关键词聚类，把跨月重复项尽量装进同一批；
+ * 3) 为每批检索各自记下时间之后的相关事件盒与记忆片段；
+ * 4) 支持暂停，任意一批报错立即停止绝不跳过。
  */
 export async function runPalaceBatchTensionReview(
   characterId: string,
   characterName: string,
   opts?: {
     batchSize?: number;
+    targetIds?: string[];
     shouldStop?: () => boolean;
     onProgress?: (progress: PalaceTensionBatchProgress) => Promise<void> | void;
   },
@@ -852,6 +906,7 @@ export async function runPalaceBatchTensionReview(
   totalBatches: number;
   archivedCount: number;
   mergedCount: number;
+  clustersCount: number;
 }> {
   if (!acquirePalaceLock(characterId, "digestion")) {
     return {
@@ -861,6 +916,7 @@ export async function runPalaceBatchTensionReview(
       totalBatches: 0,
       archivedCount: 0,
       mergedCount: 0,
+      clustersCount: 0,
     };
   }
 
@@ -874,38 +930,43 @@ export async function runPalaceBatchTensionReview(
         totalBatches: 0,
         archivedCount: 0,
         mergedCount: 0,
+        clustersCount: 0,
       };
     }
 
-    const [tensions, allNodes] = await Promise.all([
+    const [tensions, allNodes, allBoxes] = await Promise.all([
       loadPalaceTensions(characterId),
       loadPalaceNodes(characterId),
+      loadPalaceBoxes(characterId),
     ]);
 
-    // 按创建时间正序排列，让相邻日期记下的重复项更容易落在同一批被一并归并
-    const activeList = tensions
-      .filter((t) => t.status === "active")
+    const targetIdSet = opts?.targetIds?.length ? new Set(opts.targetIds) : null;
+    const rawActiveList = tensions
+      .filter((t) => t.status === "active" && (!targetIdSet || targetIdSet.has(t.id)))
       .slice()
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 
-    if (activeList.length === 0) {
+    if (rawActiveList.length === 0) {
       return {
         success: true,
         doneBatches: 0,
         totalBatches: 0,
         archivedCount: 0,
         mergedCount: 0,
+        clustersCount: 0,
       };
     }
 
+    // 先补齐缺失向量（仅走向量模型，0 LLM 消耗），再按相似组归拢装批
+    const { items: embeddedList } = await ensureTensionEmbeddings(rawActiveList);
+    const clusters = clusterPalaceTensions(embeddedList);
+    const clustersCount = clusters.filter((c) => c.items.length >= 2).length;
+
     const batchSize = Math.max(10, Math.min(40, opts?.batchSize ?? TENSION_REVIEW_BATCH_SIZE));
-    const totalBatches = Math.ceil(activeList.length / batchSize);
+    const packedBatches = packClustersIntoBatches(clusters, batchSize);
+    const totalBatches = packedBatches.length;
     const targetDate = dateString(0);
     const anchorIso = new Date().toISOString();
-    const recentContextText = allNodes
-      .slice(-24)
-      .map((n) => `[${n.date}] ${n.content}`)
-      .join("\n");
     const charCtx = buildPalaceCharacterContext(characterId);
     const coreMemory = await buildPalaceCoreMemoryContext(characterId);
     const userName = getUserName(characterId);
@@ -923,9 +984,16 @@ export async function runPalaceBatchTensionReview(
           totalBatches,
           archivedCount,
           mergedCount,
+          clustersCount,
         };
       }
-      const batch = activeList.slice(i * batchSize, (i + 1) * batchSize);
+      const packed = packedBatches[i];
+      const batch = packed.map((x) => x.item);
+      const clusterLabels = new Map<string, string>();
+      for (const p of packed) {
+        if (p.clusterLabel) clusterLabels.set(p.item.id, p.clusterLabel);
+      }
+      const relatedContextText = buildRelatedContextForTensionBatch(batch, allNodes, allBoxes);
       const out = await reviewPalaceTensionBatch({
         characterId,
         characterName,
@@ -936,7 +1004,8 @@ export async function runPalaceBatchTensionReview(
         charCtx,
         coreMemory,
         batch,
-        recentContextText,
+        clusterLabels,
+        relatedContextText,
         allowDuplicateMerge: true,
       });
 
@@ -948,13 +1017,14 @@ export async function runPalaceBatchTensionReview(
           totalBatches,
           archivedCount,
           mergedCount,
+          clustersCount,
         };
       }
 
       doneBatches += 1;
       archivedCount += out.archivedCount;
       mergedCount += out.mergedCount;
-      await opts?.onProgress?.({ doneBatches, totalBatches, archivedCount, mergedCount });
+      await opts?.onProgress?.({ doneBatches, totalBatches, archivedCount, mergedCount, clustersCount });
     }
 
     return {
@@ -963,6 +1033,7 @@ export async function runPalaceBatchTensionReview(
       totalBatches,
       archivedCount,
       mergedCount,
+      clustersCount,
     };
   } finally {
     releasePalaceLock(characterId);

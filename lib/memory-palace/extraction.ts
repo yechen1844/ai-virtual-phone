@@ -8,7 +8,7 @@
 //   5) 投喂审计留档 + 原生镜像（仅活跃态写镜像）
 
 import { simpleLLMCallWithMediaFallback } from "../api-helpers";
-import { generateEmbedding, keywordOverlapRatio, resolveEmbeddingModel } from "../memory-embedding";
+import { cosineSimilarity, generateEmbedding, keywordOverlapRatio, resolveEmbeddingModel } from "../memory-embedding";
 import { buildMultimodalTimelineForMemory } from "../memory-multimodal";
 import { resolveAuxiliaryApiConfig } from "../settings-storage";
 import { formatTimelineEntryForSummarization, type NativeTimelineEntry } from "../short-term-assembler";
@@ -96,10 +96,12 @@ async function applyTensionUpdates(
   characterId: string,
   updates: TensionUpdateInput[] | undefined,
   anchorIso: string,
+  embConfig?: NonNullable<ReturnType<typeof resolveAuxiliaryApiConfig>> | null,
 ): Promise<number> {
   if (!updates || updates.length === 0) return 0;
   const existing = await loadPalaceTensions(characterId);
   const toSave = new Map<string, PalaceTensionItem>();
+  const canEmb = Boolean(embConfig && resolveEmbeddingModel(embConfig));
 
   for (const upd of updates) {
     const content = (upd.content || "").trim();
@@ -107,6 +109,14 @@ async function applyTensionUpdates(
     if (upd.action === "add_worry" || upd.action === "add_hope") {
       if (!content) continue;
       const kind = upd.action === "add_worry" ? "attic" : "windowsill";
+      const cleanedEntities = Array.isArray(upd.relatedEntities)
+        ? upd.relatedEntities.map((x) => String(x).trim()).filter(Boolean).slice(0, 8)
+        : [];
+      let newEmb: number[] | undefined;
+      if (canEmb && embConfig) {
+        const emb = await generateEmbedding([content, ...cleanedEntities].join(" "), embConfig).catch(() => null);
+        if (emb && emb.length > 0) newEmb = emb;
+      }
       const normNew = normalizeEntityKey(content);
       const dup = existing.find((t) => {
         if (t.status !== "active") return false;
@@ -114,19 +124,20 @@ async function applyTensionUpdates(
         if (t.kind !== kind) return false;
         const normOld = normalizeEntityKey(t.content);
         if (normOld && normNew && (normOld.includes(normNew) || normNew.includes(normOld))) return true;
+        if (newEmb && t.embedding?.length === newEmb.length && cosineSimilarity(newEmb, t.embedding) >= 0.78) {
+          return true;
+        }
         return keywordOverlapRatio(content, t.content) >= 0.72;
       });
       if (dup) {
         const mergedEntities = Array.from(
-          new Set([
-            ...dup.relatedEntities,
-            ...(Array.isArray(upd.relatedEntities) ? upd.relatedEntities.map((x) => String(x).trim()).filter(Boolean) : []),
-          ]),
+          new Set([...dup.relatedEntities, ...cleanedEntities]),
         ).slice(0, 8);
         const refreshed: PalaceTensionItem = {
           ...dup,
           relatedEntities: mergedEntities,
           intensity: Math.max(dup.intensity, clampNum(upd.intensity, 0.1, 1, dup.intensity)),
+          embedding: dup.embedding?.length ? dup.embedding : newEmb,
           updatedAt: anchorIso,
         };
         Object.assign(dup, refreshed);
@@ -138,11 +149,10 @@ async function applyTensionUpdates(
         characterId,
         kind,
         content,
-        relatedEntities: Array.isArray(upd.relatedEntities)
-          ? upd.relatedEntities.map((x) => String(x).trim()).filter(Boolean).slice(0, 8)
-          : [],
+        relatedEntities: cleanedEntities,
         status: "active",
         intensity: clampNum(upd.intensity, 0.1, 1, 0.65),
+        embedding: newEmb,
         createdAt: anchorIso,
         updatedAt: anchorIso,
       };
@@ -398,7 +408,7 @@ export async function extractPalaceWindow(
     await mirrorPalaceCoreToFloat(characterId).catch(() => {});
   }
 
-  const tensionsCount = await applyTensionUpdates(characterId, parsed.tensionUpdates, anchorIso);
+  const tensionsCount = await applyTensionUpdates(characterId, parsed.tensionUpdates, anchorIso, hasEmb ? embConfig : null);
 
   if (parsed.moodDelta) {
     const prev = emotion;

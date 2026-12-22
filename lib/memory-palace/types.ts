@@ -142,6 +142,7 @@ export type PalaceTensionItem = {
   relatedEntities: string[];
   status: PalaceTensionStatus;
   intensity: number; // 0 ~ 1
+  embedding?: number[];
   createdAt: string;
   updatedAt: string;
 };

@@ -48,6 +48,7 @@ import {
   clearPalaceFeedAudit,
   clearPalaceMigrationState,
   clearPalaceRecallReceipts,
+  clusterPalaceTensions,
   computePalaceMigrationDates,
   countPalaceByCharacter,
   createPalaceCoreSnapshot,
@@ -104,6 +105,7 @@ import {
   savePalacePlate,
   savePalaceState,
   savePalaceTension,
+  savePalaceTensions,
   scanPalaceMissingEmbeddings,
   scanPalaceMissingDates,
   setCharacterMemoryMode,
@@ -324,6 +326,8 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
   const [standalonePage, setStandalonePage] = useState(1);
   const [tensionPage, setTensionPage] = useState(1);
   const [tensionStatusFilter, setTensionStatusFilter] = useState<"active" | "archived" | "all">("active");
+  const [tensionClusterView, setTensionClusterView] = useState<boolean>(false);
+  const [selectedTensionIds, setSelectedTensionIds] = useState<string[]>([]);
   const [tensionBatchProgress, setTensionBatchProgress] = useState<PalaceTensionBatchProgress | null>(null);
   const tensionBatchStopRef = useRef(false);
   const [missingEmbStats, setMissingEmbStats] = useState<PalaceMissingEmbeddingStats>({
@@ -840,6 +844,7 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
               setStatePage(1);
               setBoxPage(1);
               setTensionPage(1);
+              setSelectedTensionIds([]);
               setDailyPage(1);
               setReceiptPage(1);
               setAuditPage(1);
@@ -2430,16 +2435,31 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                 )}
               </div>
 
-              {/* Tensions (Attic / Windowsill with Status Filter, Batch Review & Pagination) */}
+              {/* Tensions (Attic / Windowsill with Status Filter, Cluster Preview, Multi-Select, Batch Review & Pagination) */}
               <div className="mp-card space-y-2.5">
                 {(() => {
                   const activeTensionCount = tensions.filter((t) => t.status === "active").length;
                   const archivedTensionCount = tensions.length - activeTensionCount;
-                  const filteredTensions = tensions.filter((t) => {
+                  const filteredBase = tensions.filter((t) => {
                     if (tensionStatusFilter === "active" && t.status !== "active") return false;
                     if (tensionStatusFilter === "archived" && t.status === "active") return false;
                     return matchesQuery(t.content, t.relatedEntities, dateFromTimestamp(t.createdAt));
                   });
+                  const clusters = tensionClusterView ? clusterPalaceTensions(filteredBase) : [];
+                  const clusterLabelMap = new Map<string, string>();
+                  const clusterSizeMap = new Map<string, number>();
+                  const multiClusterCount = clusters.filter((c) => c.items.length >= 2).length;
+                  const filteredTensions = tensionClusterView
+                    ? clusters.flatMap((c) => {
+                        if (c.clusterLabel) {
+                          for (const it of c.items) {
+                            clusterLabelMap.set(it.id, c.clusterLabel);
+                            clusterSizeMap.set(it.id, c.items.length);
+                          }
+                        }
+                        return c.items;
+                      })
+                    : filteredBase;
                   const statusLabelMap: Record<PalaceTensionStatus, string> = {
                     active: "活跃",
                     resolved: "已释怀",
@@ -2449,6 +2469,73 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                   };
                   const pageSize = 8;
                   const pagedTensions = filteredTensions.slice((tensionPage - 1) * pageSize, tensionPage * pageSize);
+                  const selectedSet = new Set(selectedTensionIds);
+                  const selectedItems = tensions.filter((t) => selectedSet.has(t.id));
+                  const selectedActiveIds = selectedItems.filter((t) => t.status === "active").map((t) => t.id);
+
+                  const applyBatchTensionStatus = async (nextStatus: PalaceTensionStatus) => {
+                    if (!characterId || selectedItems.length === 0 || busyAction) return;
+                    setBusyAction("tension_status");
+                    try {
+                      const nowIso = new Date().toISOString();
+                      await savePalaceTensions(
+                        selectedItems.map((it) => ({ ...it, status: nextStatus, updatedAt: nowIso })),
+                      );
+                      const count = selectedItems.length;
+                      setSelectedTensionIds([]);
+                      await refreshData();
+                      setBanner(`已将选中的 ${count} 条标记为「${statusLabelMap[nextStatus]}」。`);
+                    } finally {
+                      setBusyAction("");
+                    }
+                  };
+
+                  const startTensionReviewRun = async (targetIds?: string[]) => {
+                    if (!characterId || busyAction) return;
+                    const countToReview = targetIds ? targetIds.length : activeTensionCount;
+                    if (countToReview === 0) return;
+                    tensionBatchStopRef.current = false;
+                    setBusyAction("tension_batch");
+                    setTensionBatchProgress({
+                      doneBatches: 0,
+                      totalBatches: Math.ceil(countToReview / 30),
+                      archivedCount: 0,
+                      mergedCount: 0,
+                      clustersCount: 0,
+                    });
+                    try {
+                      const res = await runPalaceBatchTensionReview(characterId, characterName, {
+                        batchSize: 30,
+                        targetIds,
+                        shouldStop: () => tensionBatchStopRef.current,
+                        onProgress: async (prog) => {
+                          setTensionBatchProgress(prog);
+                          await refreshData();
+                        },
+                      });
+                      if (targetIds) setSelectedTensionIds([]);
+                      await refreshData();
+                      setTensionPage(1);
+                      const prefix = targetIds ? `选中项（${targetIds.length} 条）梳理` : "归拢分批梳理";
+                      if (!res.success) {
+                        setBanner(
+                          `${res.error || `${prefix}中断`}（此前已完成 ${res.doneBatches}/${res.totalBatches} 批，识别相似组 ${res.clustersCount} 组，归档 ${res.archivedCount} 条、归并重复 ${res.mergedCount} 条）`,
+                        );
+                      } else if (res.stopped) {
+                        setBanner(
+                          `已暂停${prefix}：已完成 ${res.doneBatches}/${res.totalBatches} 批，识别相似组 ${res.clustersCount} 组，归档 ${res.archivedCount} 条、归并重复 ${res.mergedCount} 条。`,
+                        );
+                      } else {
+                        setBanner(
+                          `${prefix}完成（共 ${res.doneBatches} 批，识别相似组 ${res.clustersCount} 组）：标记释怀/实现/落空/淡化 ${res.archivedCount} 条，归并重复项 ${res.mergedCount} 条。`,
+                        );
+                      }
+                    } finally {
+                      setBusyAction("");
+                      setTensionBatchProgress(null);
+                      tensionBatchStopRef.current = false;
+                    }
+                  };
 
                   return (
                     <>
@@ -2481,50 +2568,11 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                             <button
                               type="button"
                               disabled={!characterId || activeTensionCount === 0 || Boolean(busyAction)}
-                              onClick={async () => {
-                                if (!characterId || busyAction) return;
-                                tensionBatchStopRef.current = false;
-                                setBusyAction("tension_batch");
-                                setTensionBatchProgress({
-                                  doneBatches: 0,
-                                  totalBatches: Math.ceil(activeTensionCount / 30),
-                                  archivedCount: 0,
-                                  mergedCount: 0,
-                                });
-                                try {
-                                  const res = await runPalaceBatchTensionReview(characterId, characterName, {
-                                    batchSize: 30,
-                                    shouldStop: () => tensionBatchStopRef.current,
-                                    onProgress: async (prog) => {
-                                      setTensionBatchProgress(prog);
-                                      await refreshData();
-                                    },
-                                  });
-                                  await refreshData();
-                                  setTensionPage(1);
-                                  if (!res.success) {
-                                    setBanner(
-                                      `${res.error || "分批梳理中断"}（此前已完成 ${res.doneBatches}/${res.totalBatches} 批，归档 ${res.archivedCount} 条、归并重复 ${res.mergedCount} 条，可随时继续梳理剩余活跃条目）`,
-                                    );
-                                  } else if (res.stopped) {
-                                    setBanner(
-                                      `已按请求暂停梳理：已完成 ${res.doneBatches}/${res.totalBatches} 批，归档 ${res.archivedCount} 条、归并重复 ${res.mergedCount} 条。`,
-                                    );
-                                  } else {
-                                    setBanner(
-                                      `分批梳理完成（共 ${res.doneBatches} 批）：标记释怀/实现/落空/淡化 ${res.archivedCount} 条，归并重复活跃项 ${res.mergedCount} 条。`,
-                                    );
-                                  }
-                                } finally {
-                                  setBusyAction("");
-                                  setTensionBatchProgress(null);
-                                  tensionBatchStopRef.current = false;
-                                }
-                              }}
+                              onClick={() => startTensionReviewRun(undefined)}
                               className="mp-btn"
                             >
                               <Sparkles className="w-3.5 h-3.5" strokeWidth={1.4} />
-                              <span>分批梳理现有活跃牵挂</span>
+                              <span>归拢并分批梳理全部活跃</span>
                             </button>
                           )}
                           <button
@@ -2540,33 +2588,141 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                       </div>
 
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="mp-seg" role="group" aria-label="牵挂状态筛选">
-                          {(
-                            [
-                              ["active", `仅看活跃 (${activeTensionCount})`],
-                              ["archived", `已归档 (${archivedTensionCount})`],
-                              ["all", `全部 (${tensions.length})`],
-                            ] as const
-                          ).map(([fKey, fLabel]) => (
-                            <button
-                              key={fKey}
-                              type="button"
-                              onClick={() => {
-                                setTensionStatusFilter(fKey);
-                                setTensionPage(1);
-                              }}
-                              className={`mp-seg-btn ${tensionStatusFilter === fKey ? "is-active" : ""}`}
-                            >
-                              {fLabel}
-                            </button>
-                          ))}
+                        <div className="flex flex-wrap items-center gap-2">
+                          <div className="mp-seg" role="group" aria-label="牵挂状态筛选">
+                            {(
+                              [
+                                ["active", `仅看活跃 (${activeTensionCount})`],
+                                ["archived", `已归档 (${archivedTensionCount})`],
+                                ["all", `全部 (${tensions.length})`],
+                              ] as const
+                            ).map(([fKey, fLabel]) => (
+                              <button
+                                key={fKey}
+                                type="button"
+                                onClick={() => {
+                                  setTensionStatusFilter(fKey);
+                                  setTensionPage(1);
+                                }}
+                                className={`mp-seg-btn ${tensionStatusFilter === fKey ? "is-active" : ""}`}
+                              >
+                                {fLabel}
+                              </button>
+                            ))}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTensionClusterView((v) => !v);
+                              setTensionPage(1);
+                            }}
+                            className={`mp-btn py-1 px-2.5 text-[11px] ${tensionClusterView ? "mp-btn-primary" : ""}`}
+                          >
+                            <Layers className="w-3 h-3" strokeWidth={1.35} />
+                            <span>
+                              {tensionClusterView
+                                ? `已按相似归拢 (${multiClusterCount} 组重合)`
+                                : "相似聚组预览"}
+                            </span>
+                          </button>
                         </div>
                         {tensionBatchProgress && (
                           <span className="text-xs" style={{ color: "var(--mp-accent)" }}>
-                            正在按每批 30 条梳理：已完成 {tensionBatchProgress.doneBatches}/{tensionBatchProgress.totalBatches} 批 · 已归档 {tensionBatchProgress.archivedCount} 条 · 归并重复 {tensionBatchProgress.mergedCount} 条
+                            已完成 {tensionBatchProgress.doneBatches}/{tensionBatchProgress.totalBatches} 批 · 相似组 {tensionBatchProgress.clustersCount} 组 · 归档 {tensionBatchProgress.archivedCount} 条 · 归并 {tensionBatchProgress.mergedCount} 条
                           </span>
                         )}
                       </div>
+
+                      {filteredTensions.length > 0 && (
+                        <div className="mp-subcard flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const pageIds = pagedTensions.map((t) => t.id);
+                                const allOnPageSelected = pageIds.every((id) => selectedSet.has(id));
+                                if (allOnPageSelected) {
+                                  setSelectedTensionIds((prev) => prev.filter((id) => !pageIds.includes(id)));
+                                } else {
+                                  setSelectedTensionIds((prev) => Array.from(new Set([...prev, ...pageIds])));
+                                }
+                              }}
+                              className="mp-btn py-0.5 px-2 text-[11px]"
+                            >
+                              {pagedTensions.length > 0 && pagedTensions.every((t) => selectedSet.has(t.id))
+                                ? "取消当前页"
+                                : "全选当前页"}
+                            </button>
+                            {selectedTensionIds.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setSelectedTensionIds([])}
+                                className="mp-btn py-0.5 px-2 text-[11px]"
+                              >
+                                清空选择 ({selectedTensionIds.length})
+                              </button>
+                            )}
+                            {selectedTensionIds.length === 0 && (
+                              <span style={{ color: "var(--mp-muted)" }}>
+                                勾选多条后可一键交由模型梳理归并，或直接批量修改状态。
+                              </span>
+                            )}
+                          </div>
+                          {selectedTensionIds.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={Boolean(busyAction) || selectedActiveIds.length === 0}
+                                onClick={() => startTensionReviewRun(selectedActiveIds)}
+                                className="mp-btn mp-btn-primary py-0.5 px-2 text-[11px]"
+                              >
+                                <Sparkles className="w-3 h-3" strokeWidth={1.35} />
+                                <span>一键梳理选中活跃 ({selectedActiveIds.length})</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={Boolean(busyAction)}
+                                onClick={() => applyBatchTensionStatus("resolved")}
+                                className="mp-btn py-0.5 px-2 text-[11px]"
+                              >
+                                已释怀
+                              </button>
+                              <button
+                                type="button"
+                                disabled={Boolean(busyAction)}
+                                onClick={() => applyBatchTensionStatus("fulfilled")}
+                                className="mp-btn py-0.5 px-2 text-[11px]"
+                              >
+                                已实现
+                              </button>
+                              <button
+                                type="button"
+                                disabled={Boolean(busyAction)}
+                                onClick={() => applyBatchTensionStatus("disappointed")}
+                                className="mp-btn py-0.5 px-2 text-[11px]"
+                              >
+                                已落空
+                              </button>
+                              <button
+                                type="button"
+                                disabled={Boolean(busyAction)}
+                                onClick={() => applyBatchTensionStatus("faded")}
+                                className="mp-btn py-0.5 px-2 text-[11px]"
+                              >
+                                已淡化
+                              </button>
+                              <button
+                                type="button"
+                                disabled={Boolean(busyAction)}
+                                onClick={() => applyBatchTensionStatus("active")}
+                                className="mp-btn py-0.5 px-2 text-[11px]"
+                              >
+                                恢复活跃
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                       {filteredTensions.length === 0 ? (
                         <div className="text-xs py-2" style={{ color: "var(--mp-muted)" }}>
@@ -2577,13 +2733,37 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                           <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
                             {pagedTensions.map((tn) => {
                               const isEdit = editingKey === `tension:${tn.id}`;
+                              const isSelected = selectedSet.has(tn.id);
+                              const cLabel = clusterLabelMap.get(tn.id);
+                              const cSize = clusterSizeMap.get(tn.id);
                               return (
-                                <div key={tn.id} className="mp-subcard text-xs space-y-1.5">
+                                <div
+                                  key={tn.id}
+                                  className="mp-subcard text-xs space-y-1.5"
+                                  style={isSelected ? { borderColor: "var(--mp-accent)" } : undefined}
+                                >
                                   <div className="flex items-center justify-between gap-2">
                                     <div className="flex flex-wrap items-center gap-1.5">
+                                      <input
+                                        type="checkbox"
+                                        checked={isSelected}
+                                        onChange={(e) => {
+                                          setSelectedTensionIds((prev) =>
+                                            e.target.checked
+                                              ? Array.from(new Set([...prev, tn.id]))
+                                              : prev.filter((id) => id !== tn.id),
+                                          );
+                                        }}
+                                        aria-label="勾选此条牵挂或期盼"
+                                      />
                                       <span className={`mp-badge ${tn.kind === "windowsill" ? "mp-badge-accent" : "mp-badge-conflict"}`}>
                                         {tn.kind === "attic" ? "阁楼牵挂" : "窗台期盼"}
                                       </span>
+                                      {cLabel && (
+                                        <span className="mp-badge mp-badge-accent">
+                                          相似{cLabel} ({cSize})
+                                        </span>
+                                      )}
                                       <span className="mp-badge">
                                         {statusLabelMap[tn.status] || tn.status}
                                       </span>
