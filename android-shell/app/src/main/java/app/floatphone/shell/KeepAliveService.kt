@@ -1102,10 +1102,22 @@ class KeepAliveService : Service() {
                             if (visibleBubbles.length() == 0 && visiblePreview.isBlank()) {
                                 completedBgTaskIds.add(id)
                                 FloatCompanionStore.markCompletedBgTask(this, id)
+                                // 已从 API 收到非空原文，撤销同任务的云端兜底避免重复弹出；
+                                // 同时把真实原文一并带回网页端写入「底层调用大模型日志」方便排查
+                                cancelCloudBailoutForNativeTask(kind, id, ruleId, sessionId)
+                                val afterRegex = PetReplyParser.applyOutputRegexRules(replyOrErr, prefs.outputRegexRules)
+                                val reason = when {
+                                    prefs.outputRegexRules.isNotEmpty() && afterRegex.isBlank() -> "输出正则规则把正文清空"
+                                    afterRegex.contains("<think", ignoreCase = true)
+                                        || afterRegex.contains("</think", ignoreCase = true)
+                                        || afterRegex.contains("<thought", ignoreCase = true) -> "剥离思考标签后无剩余正文"
+                                    afterRegex.contains("[状态栏]") || afterRegex.contains("[内心]") || afterRegex.contains("[执行动作") -> "仅含状态栏/内心/动作标签，无可见正文"
+                                    else -> "清洗后正文为空"
+                                }
                                 FloatCompanionStore.appendDeliveredWake(
-                                    this, id, sessionId, characterId, "",
+                                    this, id, sessionId, characterId, replyOrErr,
                                     kind = kind, ruleId = ruleId,
-                                    errorText = "模型仅输出了思考过程，正文为空（已保留记录，请检查模型/预设）",
+                                    errorText = "后台回复${reason}（原始 ${replyOrErr.length} 字，已保留原文到底层调用日志）",
                                 )
                             } else {
                                 succeeded = true

@@ -59,6 +59,7 @@ import { isMediaStoreRef, loadMediaBlob, storeMediaBase64 } from "./media-cache-
 import { kvGet, kvSet, hydrateKvDb } from "./kv-db";
 import { hydrateSettingsDb } from "./settings-db";
 import { loadCharacters } from "./character-storage";
+import { pushApiLog } from "./api-log-store";
 import {
     appendCompanionLog,
     clearNativeMainChatTailTurnsBefore,
@@ -675,7 +676,22 @@ export function pollSchedules() {
 }
 
 function pollTimedWakeSchedules(now: number) {
-    reconcileNativeDeliveredWakes();
+    if (isReconcilingNativeWakes) return;
+    if (hasNativePendingDeliveredWakes()) {
+        // 先等待原生已发送结果认领并清理对应本地计划，防止亮屏瞬间前端与原生重复触发
+        void reconcileNativeDeliveredWakes().then(() => {
+            const refreshedNow = Date.now();
+            const schedules = loadTimedWakeSchedules();
+            for (const sched of schedules) {
+                if (sched.fireAt > refreshedNow) continue;
+                if (timedWakeFiringSet.has(sched.id)) continue;
+                if (refreshedNow < scheduledOutboxGraceUntil) continue;
+                console.log(`[TimedWake] Firing now for session=${sched.sessionId}`);
+                fireTimedWake(sched);
+            }
+        });
+        return;
+    }
     const schedules = loadTimedWakeSchedules();
     for (const sched of schedules) {
         if (sched.fireAt > now) continue;
@@ -833,13 +849,26 @@ export function reconcileNativeDeliveredWakes(): Promise<void> {
                 const ruleId = item.ruleId || item.schedId.replace(/^timedwake:/, "");
 
                 if (item.errorText) {
-                    const errBrief = item.errorText.slice(0, 120);
+                    const errBrief = item.errorText.slice(0, 200);
+                    const rawReply = item.replyText || "";
+                    if (rawReply.trim()) {
+                        const charName = loadCharacters().find(c => c.id === item.characterId)?.name || "后台原生";
+                        pushApiLog({
+                            characterName: charName,
+                            model: "native-background",
+                            messages: [
+                                { role: "system", content: `[安卓原生后台·${kind}] ${errBrief}` },
+                            ],
+                            rawResponse: rawReply,
+                        });
+                    }
                     appendCompanionLog("pet_chat", `后台主动联系失败（${kind}）：${errBrief}`);
                     if (item.sessionId) {
                         const noticeLabel = kind === "pet_error" ? "桌宠回复失败" : "后台回复失败";
+                        const rawPreview = rawReply.replace(/\s+/g, " ").trim().slice(0, 80);
                         const detail = kind === "pet_error"
                             ? `刚才网络波动或模型报错（${errBrief}），这条桌宠消息未能成功回复，可以再试一次。`
-                            : `后台主动消息调用失败（${kind}：${errBrief}）。`;
+                            : `后台主动消息异常（${kind}：${errBrief}${rawPreview ? `；原文预览：${rawPreview}` : ""}）。`;
                         pushBackgroundErrorNotice(item.sessionId, noticeLabel, detail);
                     }
                     if (kind === "timed_wake" && ruleId) {

@@ -96,6 +96,7 @@ import { stripStateAndInnerForPrompt, stripOnlineThinkingTag } from "./prompt-sa
 export { stripOnlineThinkingTag };
 import { getInternalCapability, getInternalCapabilitySubToolDefinitions, SCHEDULE_NOTE_CAPABILITY_ID } from "./internal-capability-storage";
 import { buildScheduleNotePromptBlock } from "./schedule-note-storage";
+import { buildTimedWakePromptBlock } from "./timed-wake-storage";
 import { isMediaStoreRef, loadMediaBlob } from "./media-cache-storage";
 import {
     buildGifStoryboardFromBlob,
@@ -2138,12 +2139,17 @@ export async function buildChatPromptMessages(
         && (options?.forceEnableTools === true || presetIncludesToolsMacro(preset, resolvedAppId, effectiveAppTags));
     const usesNativeActions = Boolean(toolsEnabled && nativeToolProtocolForConfig(config));
     // 日程便签：把角色自己记的日程换算成「还有多久 / 已进行多久」，贴到时间块后面逐轮注入
-    const scheduleNoteBlock = (effectiveAppTags ?? []).includes("chat")
+    const isRegularChatPrompt = (effectiveAppTags ?? []).includes("chat")
         && !(effectiveAppTags ?? []).includes("story")
-        && !(effectiveAppTags ?? []).includes("vn")
+        && !(effectiveAppTags ?? []).includes("vn");
+    const scheduleNoteBlock = isRegularChatPrompt
         && getInternalCapability(SCHEDULE_NOTE_CAPABILITY_ID)?.enabled
         ? buildScheduleNotePromptBlock(character.id, now, userIdentity?.name)
         : "";
+    const timedWakeBlock = isRegularChatPrompt
+        ? buildTimedWakePromptBlock(session.id, now)
+        : "";
+    const timeAddonBlock = [scheduleNoteBlock, timedWakeBlock].filter(Boolean).join("\n\n");
     const { recentBlocks, truncatedHistory, wbActivationContext, unifiedRecentItems } = prepareShortTermContext(character.id, resolvedAppId, {
         history: historyForPrompt,
         includeDirectChatEntries: isOfflineMode,
@@ -2363,8 +2369,8 @@ export async function buildChatPromptMessages(
         musicLocal,
         musicCloud,
         musicOnlineHint,
-        timeContext: scheduleNoteBlock
-            ? { ...promptTimeContext, timeContext: `${promptTimeContext.timeContext}\n\n${scheduleNoteBlock}` }
+        timeContext: timeAddonBlock
+            ? { ...promptTimeContext, timeContext: `${promptTimeContext.timeContext}\n\n${timeAddonBlock}` }
             : promptTimeContext,
         promptTimestampOptions,
         enableVision: config.enableImageRecognition,

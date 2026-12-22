@@ -111,16 +111,25 @@ object PetReplyParser {
             .replace("\r", "\n")
 
         // 优先清理预设自定义的思维链标签，再清理默认标签（避免自定义标签内偶现 </think> 提前截断）
+        val extraTag = extraThinkingTag?.trim()?.takeIf { it.isNotEmpty() }
         val thinkingTags = linkedSetOf<String>()
-        extraThinkingTag?.trim()?.takeIf { it.isNotEmpty() }?.let { thinkingTags.add(it) }
+        if (extraTag != null) thinkingTags.add(extraTag)
         thinkingTags.addAll(listOf("think", "thinking", "thought"))
         for (tag in thinkingTags) {
             val escaped = Regex.escape(tag)
+            // 先剥离成对闭合的 <tag ...>...</tag>
             s = s.replace(Regex("""<$escaped(?=[\s>])[^>]*>[\s\S]*?</$escaped\s*>""", RegexOption.IGNORE_CASE), "")
             val closeRe = Regex("""</$escaped\s*>""", RegexOption.IGNORE_CASE)
             val closeMatch = closeRe.find(s)
             if (closeMatch != null) {
-                s = s.substring(closeMatch.range.last + 1)
+                // 仅在预设显式启用该思维链标签（存在预填开始标签场景）且闭合后仍有正文时才截去前段；
+                // 否则只移除孤立的闭合标签本身，防止错位/句尾的 </thinking> 把整段正常正文砍光
+                if (extraTag != null && tag.equals(extraTag, ignoreCase = true)) {
+                    val afterClose = s.substring(closeMatch.range.last + 1)
+                    s = if (afterClose.isNotBlank()) afterClose else s.removeRange(closeMatch.range)
+                } else {
+                    s = s.removeRange(closeMatch.range)
+                }
             }
             s = s.replace(Regex("""<$escaped(?=[\s>])[^>]*>""", RegexOption.IGNORE_CASE), "")
         }

@@ -86,7 +86,8 @@ import {
     readLocalDataRecord,
     searchLocalDataRecords,
 } from "./local-data-fs";
-import { makeTimedWakeId, saveTimedWakeSchedule } from "./timed-wake-storage";
+import { loadTimedWakeSchedules, makeTimedWakeId, saveTimedWakeSchedule } from "./timed-wake-storage";
+import { cancelBailoutKey } from "./push-bailout-client";
 import { resolveUserIdentity } from "./settings-storage";
 import { attachAbortSignal, isAbortError, throwIfAborted } from "./abort-utils";
 import {
@@ -3352,6 +3353,11 @@ async function executeTimedWakeTool(call: ToolCall, context?: ToolExecutionConte
 
     const delayMinutes = numberArg(call.args.delayMinutes ?? call.args.delay_minutes, 1, 10080, 15);
     const now = Date.now();
+    // 替换前先撤销同会话旧预约的服务端离线兜底单，避免反复设置时服务端堆多条旧单连发
+    const replacedSchedules = loadTimedWakeSchedules().filter(item => item.sessionId === context.sessionId);
+    for (const old of replacedSchedules) {
+        cancelBailoutKey(`timedwake:${old.id}`);
+    }
     const schedule = {
         id: makeTimedWakeId(context.sessionId),
         sessionId: context.sessionId,
@@ -3365,11 +3371,21 @@ async function executeTimedWakeTool(call: ToolCall, context?: ToolExecutionConte
     // 离线推送兜底：到点时 App 被杀也能由服务端接管生成（动态引入避免模块环）
     void import("./push-bailout-client").then(m => m.armTimedWakeBailout(schedule)).catch(() => undefined);
 
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const replacedNote = replacedSchedules.length > 0
+        ? `\n（已替换此前约在 ${replacedSchedules.map(s => {
+            const d = new Date(s.fireAt);
+            return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+        }).join("、")} 的旧计划）`
+        : "";
+
     return {
         name: "稍后主动联系",
         success: true,
-        data: `已设置稍后主动联系：约 ${delayMinutes} 分钟后到点。\n目的：${intent}`,
-        userNotice: `已设置 ${delayMinutes} 分钟后主动联系`,
+        data: `已设置稍后主动联系：约 ${delayMinutes} 分钟后到点。\n目的：${intent}${replacedNote}`,
+        userNotice: replacedSchedules.length > 0
+            ? `已更新为 ${delayMinutes} 分钟后主动联系（替换旧计划）`
+            : `已设置 ${delayMinutes} 分钟后主动联系`,
     };
 }
 
