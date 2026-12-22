@@ -126,10 +126,70 @@ function formatPlatesText(plates: PalacePlate[]): string {
   return sections.join("\n\n");
 }
 
+function selectInjectedTensions(
+  list: PalaceTensionItem[],
+  spikes: string[],
+): PalaceTensionItem[] {
+  if (list.length <= 5 || spikes.length === 0) {
+    return list.slice(0, 5);
+  }
+
+  const pickedIds = new Set<string>();
+  const result: PalaceTensionItem[] = [];
+
+  // 1) 常驻保留槽：最新 2 条 + 强度最高的 1 条（保证近期与最深挂念始终在场）
+  for (const item of list.slice(0, 2)) {
+    pickedIds.add(item.id);
+    result.push(item);
+  }
+  const restByIntensity = list
+    .filter((t) => !pickedIds.has(t.id))
+    .sort((a, b) => b.intensity - a.intensity || b.updatedAt.localeCompare(a.updatedAt));
+  if (restByIntensity.length > 0) {
+    pickedIds.add(restByIntensity[0].id);
+    result.push(restByIntensity[0]);
+  }
+
+  // 2) 本轮话题动态唤醒：扫描其余全部活跃条目，命中实体或关键词的旧牵挂/期盼一并带入
+  const compactQuery = normalizeEntityKey(spikes.join(" "));
+  const topicScored: Array<{ item: PalaceTensionItem; score: number }> = [];
+  for (const item of list) {
+    if (pickedIds.has(item.id)) continue;
+    let entBonus = 0;
+    for (const ent of item.relatedEntities) {
+      const ek = normalizeEntityKey(ent);
+      if (ek.length >= 2 && compactQuery.includes(ek)) {
+        entBonus += 0.35;
+      }
+    }
+    const kw = Math.max(...spikes.map((s) => keywordOverlapRatio(s, item.content)), 0);
+    const score = entBonus + kw;
+    if (score >= 0.22) {
+      topicScored.push({ item, score });
+    }
+  }
+  topicScored.sort((a, b) => b.score - a.score || b.item.intensity - a.item.intensity);
+  for (const hit of topicScored.slice(0, 3)) {
+    pickedIds.add(hit.item.id);
+    result.push(hit.item);
+  }
+
+  // 3) 若无话题命中或总槽位未满 5 条，用最新活跃条目补足至 5 条（有话题命中时最多 6 条）
+  for (const item of list) {
+    if (result.length >= 5) break;
+    if (pickedIds.has(item.id)) continue;
+    pickedIds.add(item.id);
+    result.push(item);
+  }
+
+  return result;
+}
+
 function formatEmotionAndTensions(
   emotion: PalaceEmotionState | null,
   tensions: PalaceTensionItem[],
   nowMs: number,
+  spikes: string[],
 ): string {
   const parts: string[] = [];
   if (emotion) {
@@ -144,11 +204,17 @@ function formatEmotionAndTensions(
       );
     }
   }
-  const activeAttic = tensions.filter((t) => t.kind === "attic" && t.status === "active").slice(0, 5);
+  const activeAttic = selectInjectedTensions(
+    tensions.filter((t) => t.kind === "attic" && t.status === "active"),
+    spikes,
+  );
   if (activeAttic.length > 0) {
     parts.push(`【阁楼 · 心里还在牵挂的事】\n${activeAttic.map((t) => `- ${t.content}`).join("\n")}`);
   }
-  const activeWin = tensions.filter((t) => t.kind === "windowsill" && t.status === "active").slice(0, 5);
+  const activeWin = selectInjectedTensions(
+    tensions.filter((t) => t.kind === "windowsill" && t.status === "active"),
+    spikes,
+  );
   if (activeWin.length > 0) {
     parts.push(`【窗台 · 小约定与期盼】\n${activeWin.map((t) => `- ${t.content}`).join("\n")}`);
   }
@@ -201,7 +267,11 @@ function scoreTextAgainstSpikes(
 
   const kw = Math.max(...spikes.map((s) => keywordOverlapRatio(s, itemText)), 0);
   const entityBonus = entityHits > 0 ? Math.min(0.45, 0.25 + entityHits * 0.1) : 0;
-  const score = Math.max(maxVec, maxVec * 0.75 + kw * 0.25) + entityBonus;
+  const baseScore =
+    maxVec > 0
+      ? Math.max(maxVec, maxVec * 0.75 + kw * 0.25)
+      : kw * 0.72;
+  const score = baseScore + entityBonus;
 
   return { score, matchedBy };
 }
@@ -281,13 +351,15 @@ export async function buildPalaceContextBundle(
     (s) => s.status === "active" && (!s.validUntil || s.validUntil >= nowIso),
   );
 
+  const { spikes, contextFallback } = buildSubSpikes(options?.userQuery || "", currentContext);
+
   // ① 常驻免搜区：门牌 + 极简日历索引 + 拼入核心的岁月印象（年度印象不占 24000 预算）
   const platesText = formatPlatesText(plates);
   const coreMemory = [platesText, anchorRes.indexLine, impRes.recentText, impRes.annualText]
     .filter(Boolean)
     .join("\n\n");
   const activeStatesText = formatActiveStatesText(activeStates, nowIso);
-  const emotionText = formatEmotionAndTensions(emotion, tensions, nowMs);
+  const emotionText = formatEmotionAndTensions(emotion, tensions, nowMs, spikes);
 
   const recentNodes = nodes.slice(-Math.max(0, cfg.fixedRecentNodeCount));
   const recentNodeIds = new Set(recentNodes.map((n) => n.id));
@@ -304,7 +376,6 @@ export async function buildPalaceContextBundle(
     !options?.skipVectorRecall &&
     (nodes.length > 0 || boxes.length > 0 || dailies.length > 0 || communities.length > 0)
   ) {
-    const { spikes, contextFallback } = buildSubSpikes(options?.userQuery || "", currentContext);
     if (spikes.length > 0) {
       const embConfig = cfg.vectorRecallEnabled ? resolveAuxiliaryApiConfig("embeddingApiConfigId") : null;
       const canEmb = Boolean(embConfig && resolveEmbeddingModel(embConfig));
@@ -483,6 +554,10 @@ export async function buildPalaceContextBundle(
             const box = boxMap.get(node.boxId);
             if (box) {
               pickedIds.add(box.id);
+              const boxHits = findAffectingActiveStates(
+                activeStates,
+                `${box.title} ${box.summary} ${box.entities.join(" ")}`,
+              );
               expanded.push({
                 kind: "box",
                 id: box.id,
@@ -492,6 +567,9 @@ export async function buildPalaceContextBundle(
                 score: cand.score * 0.92,
                 matchedBy: "所属事件盒",
                 entities: box.entities,
+                suppressedNote: boxHits.length > 0
+                  ? `现状已变化：${boxHits.map((h) => `${h.entity}（${h.state}）`).join("；")}`
+                  : undefined,
               });
             }
           }

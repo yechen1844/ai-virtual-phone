@@ -22,9 +22,10 @@ ${FIRST_PERSON_GUIDANCE}（包括正文、事件盒标题 boxTitle、状态描�
 {{worldContext}}
 
 【当前背景记忆（仅供对齐实体与判断变化，不要照抄复述）】
-{{platesSummary}}
+{{coreMemory}}
 {{activeStatesSummary}}
 {{activeBoxesSummary}}
+{{activeTensionsSummary}}
 {{emotionSummary}}
 
 【本段原始互动记录】
@@ -51,6 +52,7 @@ ${FIRST_PERSON_GUIDANCE}（包括正文、事件盒标题 boxTitle、状态描�
   "stateUpdates": [
     {
       "action": "upsert | resolve | suspend",
+      "targetId": "若是解除或更新上方【当前活跃时效状态】中的已有条目，填其精确 id；新增则留空",
       "entity": "受影响的实体（如 校门口小吃摊）",
       "state": "用第一人称写清当前现实状态或变更事实（如 校门口小吃摊管控暂停出摊一个月，暂时买不到土豆粉了）",
       "affects": ["受波及的旧偏好或习惯，如 土豆粉", "蛋炒饭"],
@@ -60,7 +62,8 @@ ${FIRST_PERSON_GUIDANCE}（包括正文、事件盒标题 boxTitle、状态描�
   ],
   "tensionUpdates": [
     {
-      "action": "add_worry | resolve_worry | add_hope | fulfill_hope | disappoint_hope",
+      "action": "add_worry | resolve_worry | add_hope | fulfill_hope | disappoint_hope | fade",
+      "targetId": "若是对上方【当前活跃阁楼牵挂 & 窗台期盼】中已有条目的状态标记，填其精确 id；新增则留空",
       "content": "用 {{char}} 第一人称写一句话描述心里这件挂念/心结（阁楼）或小约定/期盼（窗台）",
       "relatedEntities": ["关联实体"],
       "intensity": 0.7
@@ -76,7 +79,8 @@ ${FIRST_PERSON_GUIDANCE}（包括正文、事件盒标题 boxTitle、状态描�
 
 注意：
 1. 若本段全是无实质内容的寒暄水词，nodes 可输出 []，但只要有偏好、地点、约定、情绪、生活变动就必须记下；不得捏造未发生的互动。
-2. 凡是带有时效性的现实限制（如店铺停业、生病、出差、考试周、天气变化），务必写入 stateUpdates，并合理估计 validDays（未知则填 null）。`,
+2. 凡是带有时效性的现实限制（如店铺停业、生病、出差、考试周、天气变化），务必写入 stateUpdates，并合理估计 validDays（未知则填 null）。
+3. 对照【当前活跃阁楼牵挂 & 窗台期盼】：同一件事已在活跃列表中时不要重复新建；若本段互动中某条已切实释怀（resolve_worry）、已实现（fulfill_hope）、已落空（disappoint_hope）或已经淡化（fade），请填其 targetId 更新状态。`,
 
   boxCompress: `你是 {{char}}。下面这个事件盒「{{boxTitle}}」积攒了新的记忆片段，请把【旧盒摘要】与【新增片段】整合成一段连贯的第一人称事件全貌（250~500字）。
 ${FIRST_PERSON_GUIDANCE}
@@ -85,6 +89,13 @@ ${FIRST_PERSON_GUIDANCE}
 - 保留 {{char}} 真实情感起伏，不要写成干瘪公文；
 - 若事件出现了最新反转（例如原本常去的小吃摊现在停摆了），必须把最新现状放在显眼位置；
 - 若原事件盒标题偏向旁观者口吻，可在 title 字段顺手润色成更自然的第一人称简短标题。
+
+【我是谁（人设、绑定预设与一路相伴的核心记忆）】
+{{persona}}
+{{universalPreset}}
+{{customSupplement}}
+{{userPersona}}
+{{coreMemory}}
 
 【旧盒摘要】
 {{oldSummary}}
@@ -100,6 +111,9 @@ ${FIRST_PERSON_GUIDANCE}
 【我是谁】
 {{persona}}
 {{universalPreset}}
+{{customSupplement}}
+{{userPersona}}
+{{coreMemory}}
 【今日事实与互动素材】
 {{todayMaterials}}
 
@@ -110,18 +124,24 @@ ${FIRST_PERSON_GUIDANCE}
 
 只输出 JSON：{ "content": "日记正文", "indexText": "今日核心事件与实体索引(50字内)", "emotion": { "valence": 0.2, "arousal": 0.3 }, "moodSummary": "一句话第一人称今日心境" }`,
 
-  digestion: `你是 {{char}}。现在安静下来做一次「睡前增量认知消化」，只对四块常驻门牌做**精准增改（绝不无故抹掉旧记忆）**，同时提取重要月日锚点，并审视心结与期盼。
+  digestion: `你是 {{char}}。今天是 {{date}}（{{weekday}}）。现在安静下来做一次「睡前增量认知消化」，只对四块常驻门牌做**精准增改（绝不无故抹掉旧记忆）**，同时提取重要月日锚点，并审视心结与期盼。
 ${FIRST_PERSON_GUIDANCE}（门牌条文、纪念日标题与详情、睡前心境都用 {{char}} 第一人称口吻来写。）
 
 【我是谁】
 {{persona}}
 {{universalPreset}}
+{{customSupplement}}
+{{userPersona}}
+{{impressionsSummary}}
 
 【现有四块常驻门牌（带条目 id，请谨慎保留未过时的稳定条文）】
 {{platesJson}}
 
 【现有日历锚点（避免重复添加）】
 {{anchorsJson}}
+
+【当前活跃时效状态（含记录日期 validFrom 与到期时间 validUntil）】
+{{activeStatesJson}}
 
 【当前活跃阁楼牵挂 & 窗台期盼】
 {{tensionsJson}}
@@ -135,7 +155,8 @@ ${FIRST_PERSON_GUIDANCE}（门牌条文、纪念日标题与详情、睡前心�
    - update：纠偏/合并某条已有条文（写明 room、targetId 与第一人称新 text）
    - demote：把确实过时或多余的旧条文**降级移入归档**（写明 room、targetId，系统不会物理删除，而是保留到可检索档案库）
 2. **日历锚点（calendarAnchors）**：若今日对话明确出现了值得每年记住的重要月日（如相识日、表白日、生日，格式 MM-DD），在此记下或补充细节；普通日期不要乱加。
-3. **阁楼/窗台流转**：审视活跃条目是否被化解、兑现、落空或淡忘。
+3. **阁楼/窗台流转（tensionDecisions）**：结合当前日期与近期经历审视活跃条目，只把切实已释怀（resolved）、已实现（fulfilled）、已落空（disappointed）或已经淡化（faded）的条目输出状态标记；仍在牵挂或期盼的保持活跃，无需输出。
+4. **时效状态板审视（stateDecisions）**：结合当前日期与近期经历，若某条活跃临时状态（尤其是未设置到期日的条目）事实上已恢复或结束，输出其 id 与 "expired"；仍在持续的保持活跃，无需输出。
 
 输出 JSON：
 {
@@ -148,7 +169,10 @@ ${FIRST_PERSON_GUIDANCE}（门牌条文、纪念日标题与详情、睡前心�
     { "monthDay": "06-15", "title": "我们的相识纪念日", "summary": "用第一人称写那天怎么认识、发生了什么珍贵细节" }
   ],
   "tensionDecisions": [
-    { "id": "原条目id", "status": "active | resolved | fulfilled | disappointed | faded" }
+    { "id": "原条目id", "status": "resolved | fulfilled | disappointed | faded" }
+  ],
+  "stateDecisions": [
+    { "id": "原状态id", "status": "expired" }
   ],
   "moodNote": "消化后的第一人称睡前心境（50字内）"
 }`,
@@ -159,12 +183,18 @@ ${FIRST_PERSON_GUIDANCE}（包括联想感悟 note、主题群标题 title 与�
 【我是谁】
 {{persona}}
 {{universalPreset}}
+{{customSupplement}}
+{{userPersona}}
+{{coreMemory}}
 
 【最近的新记忆】
 {{newNodes}}
 
 【翻出来的相似旧记忆】
 {{candidates}}
+
+【现有生活主题社区（增量演进，保留仍成立的旧主题，不要无故丢弃未变动盒子的归属）】
+{{existingCommunities}}
 
 【现有事件盒列表】
 {{boxesList}}
@@ -190,7 +220,7 @@ ${FIRST_PERSON_GUIDANCE}（包括联想感悟 note、主题群标题 title 与�
 }
 注意：只连真正触动你的深层联系（宁缺毋滥），communities 把相互关联的事件盒归到 3~6 个主题群即可。`,
 
-  linter: `你是记忆宫殿的「矛盾体检官」。请仔细比对以下当前【生效中的常驻门牌】【活跃时效状态板】【近期活跃事件盒】，找出彼此打架、已经过时却还有效、或重复冲突的问题。
+  linter: `今天是 {{date}}（{{weekday}}）。你是记忆宫殿的「矛盾体检官」。请仔细比对以下当前【生效中的常驻门牌】【活跃时效状态板】【近期活跃事件盒】，找出彼此打架、已经过时却还有效、或重复冲突的问题。
 
 【常驻门牌】
 {{platesJson}}
@@ -223,6 +253,9 @@ ${FIRST_PERSON_GUIDANCE}
 【我是谁】
 {{persona}}
 {{universalPreset}}
+{{customSupplement}}
+{{userPersona}}
+{{coreMemory}}
 
 【这段时期的底稿材料（日记 / 关键节点 / 情绪波动）】
 {{materials}}

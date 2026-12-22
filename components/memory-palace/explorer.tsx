@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ArrowLeft,
@@ -39,6 +39,10 @@ import { loadNativeTimeline, type NativeTimelineEntry } from "@/lib/short-term-a
 import { resolveAuxiliaryApiConfig, resolveUserIdentity } from "@/lib/settings-storage";
 import {
   applyPalaceLintFix,
+  backfillPalaceMissingEmbeddings,
+  backfillSinglePalaceBoxEmbedding,
+  backfillSinglePalaceDailyEmbedding,
+  backfillSinglePalaceNodeEmbedding,
   buildPalaceCharacterContext,
   clearMigrationFailedDates,
   clearPalaceFeedAudit,
@@ -53,6 +57,7 @@ import {
   deletePalaceDaily,
   deletePalaceImpressionSmart,
   deletePalaceNode,
+  deletePalaceNodeMirrorFromFloat,
   deletePalaceState,
   deletePalaceTension,
   drivePalaceMigration,
@@ -82,26 +87,36 @@ import {
   resumePalaceMigration,
   rewindPalaceMigrationToDate,
   rollbackPalaceCoreSnapshot,
+  runPalaceBatchTensionReview,
   runPalaceDailyAndDigestion,
   runPalaceDeepReflection,
+  runPalaceFirstPersonPolish,
   runPalaceMemoryLinter,
   runPalaceStageDigestionAndReflection,
   savePalaceBox,
   savePalaceCalendarAnchor,
   savePalaceConfig,
+  savePalaceDaily,
   savePalaceEmotion,
   savePalaceImpression,
   savePalaceNode,
+  savePalaceNodes,
   savePalacePlate,
   savePalaceState,
   savePalaceTension,
+  scanPalaceMissingEmbeddings,
   scanPalaceMissingDates,
   setCharacterMemoryMode,
   skipCurrentFailedDayAndContinue,
   startPalaceBackfillMissingDates,
   startPalaceMigration,
   upsertPalaceCalendarAnchor,
+  type PalaceEmbeddingBackfillProgress,
   type PalaceMissingDatesScan,
+  type PalaceMissingEmbeddingStats,
+  type PalacePolishCategory,
+  type PalacePolishProgress,
+  type PalaceTensionBatchProgress,
 } from "@/lib/memory-palace";
 import { DEFAULT_PALACE_PROMPTS } from "@/lib/memory-palace/prompts";
 import type {
@@ -129,7 +144,7 @@ import type {
   PalaceTensionItem,
   PalaceTensionStatus,
 } from "@/lib/memory-palace/types";
-import { dateString, formatLocalDateTime } from "@/lib/memory-palace/utils";
+import { dateFromTimestamp, dateString, formatLocalDateTime } from "@/lib/memory-palace/utils";
 import { AddMemoryModal, AddStarTriggerButton } from "./AddMemoryModal";
 import { StarSeaCanvas, type PalaceTheme } from "./StarSeaCanvas";
 
@@ -306,7 +321,30 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
   // Pagination states for directory tabs
   const [statePage, setStatePage] = useState(1);
   const [boxPage, setBoxPage] = useState(1);
+  const [standalonePage, setStandalonePage] = useState(1);
   const [tensionPage, setTensionPage] = useState(1);
+  const [tensionStatusFilter, setTensionStatusFilter] = useState<"active" | "archived" | "all">("active");
+  const [tensionBatchProgress, setTensionBatchProgress] = useState<PalaceTensionBatchProgress | null>(null);
+  const tensionBatchStopRef = useRef(false);
+  const [missingEmbStats, setMissingEmbStats] = useState<PalaceMissingEmbeddingStats>({
+    nodes: 0,
+    boxes: 0,
+    dailies: 0,
+    communities: 0,
+    total: 0,
+  });
+  const [embBackfillProgress, setEmbBackfillProgress] = useState<PalaceEmbeddingBackfillProgress | null>(null);
+  const embBackfillStopRef = useRef(false);
+  const [polishCategories, setPolishCategories] = useState<PalacePolishCategory[]>([
+    "plates",
+    "boxes",
+    "states",
+    "activeTensions",
+    "nodes",
+    "impressions",
+  ]);
+  const [polishProgress, setPolishProgress] = useState<PalacePolishProgress | null>(null);
+  const polishStopRef = useRef(false);
   const [dailyPage, setDailyPage] = useState(1);
   const [receiptPage, setReceiptPage] = useState(1);
   const [auditPage, setAuditPage] = useState(1);
@@ -413,6 +451,7 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
         ),
       );
       setCounts(cnt);
+      setMissingEmbStats(await scanPalaceMissingEmbeddings(characterId));
       setReceipts(loadPalaceRecallReceipts(characterId));
       setAudits(getPalaceFeedAudit().filter((a) => a.characterId === characterId));
       setMigration(getPalaceMigrationState(characterId));
@@ -458,7 +497,7 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
     if (!cfg.vectorRecallEnabled) return node;
     const embCfg = resolveAuxiliaryApiConfig("embeddingApiConfigId");
     if (!embCfg || !resolveEmbeddingModel(embCfg)) return node;
-    const idxText = node.content.slice(0, 80);
+    const idxText = (node.indexText || "").trim() || node.content.slice(0, 80);
     const [cEmb, iEmb] = await Promise.all([
       generateEmbedding(node.content, embCfg).catch(() => null),
       generateEmbedding(`${idxText} ${node.entities.join(" ")} ${node.keywords.join(" ")}`, embCfg).catch(() => null),
@@ -515,11 +554,15 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
 
   const handleDeleteBox = useCallback(
     async (id: string) => {
+      const childNodes = nodes.filter((n) => n.boxId === id);
+      if (childNodes.length > 0) {
+        await savePalaceNodes(childNodes.map((n) => ({ ...n, boxId: null })));
+      }
       await deletePalaceBox(id);
       await refreshData();
-      setBanner("已移除该事件盒。");
+      setBanner("已移除该事件盒（旗下片段已保留为独立片段）。");
     },
-    [refreshData],
+    [nodes, refreshData],
   );
 
   const handleSaveNode = useCallback(
@@ -535,11 +578,33 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
 
   const handleDeleteNode = useCallback(
     async (id: string) => {
+      const ownerBoxes = boxes.filter((b) => b.nodeIds.includes(id));
+      for (const box of ownerBoxes) {
+        const nextNodeIds = box.nodeIds.filter((nid) => nid !== id);
+        await savePalaceBox({
+          ...box,
+          nodeIds: nextNodeIds,
+          compressedNodeCount: Math.min(box.compressedNodeCount, nextNodeIds.length),
+          updatedAt: new Date().toISOString(),
+        });
+      }
+      const linkedOthers = nodes.filter(
+        (n) => n.id !== id && n.links.some((l) => l.targetId === id),
+      );
+      if (linkedOthers.length > 0) {
+        await savePalaceNodes(
+          linkedOthers.map((n) => ({
+            ...n,
+            links: n.links.filter((l) => l.targetId !== id),
+          })),
+        );
+      }
       await deletePalaceNode(id);
+      await deletePalaceNodeMirrorFromFloat(id).catch(() => {});
       await refreshData();
-      setBanner("已移除该记忆片段。");
+      setBanner("已移除该记忆片段并清理关联引用。");
     },
-    [refreshData],
+    [boxes, nodes, refreshData],
   );
 
   const handleSaveTension = useCallback(
@@ -1699,6 +1764,7 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                                         updatedAt: new Date().toISOString(),
                                       });
                                       setEditingKey(null);
+                                      await mirrorPalaceCoreToFloat(characterId).catch(() => {});
                                       await refreshData();
                                       setBanner("已保存修改后的岁月印象。");
                                     }}
@@ -1773,6 +1839,7 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                         setNewAnchorMd("");
                         setNewAnchorTitle("");
                         setNewAnchorSummary("");
+                        await mirrorPalaceCoreToFloat(characterId).catch(() => {});
                         await refreshData();
                         setBanner(`已登记日历锚点：${created.monthDay} ${created.title}。`);
                       }}
@@ -1809,6 +1876,7 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                             type="button"
                             onClick={async () => {
                               await deletePalaceCalendarAnchor(anchor.id);
+                              await mirrorPalaceCoreToFloat(characterId).catch(() => {});
                               await refreshData();
                               setBanner(`已移除日历锚点「${anchor.title}」。`);
                             }}
@@ -1976,6 +2044,25 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                               <span style={{ color: "var(--mp-muted)" }}>
                                 ({childNodes.length} 片段 · 更新 {box.lastActiveAt.slice(0, 10)})
                               </span>
+                              {(!box.summaryEmbedding?.length || !box.indexEmbedding?.length) && (
+                                <button
+                                  type="button"
+                                  disabled={Boolean(busyAction)}
+                                  onClick={async () => {
+                                    setBusyAction(`emb_box:${box.id}`);
+                                    try {
+                                      const res = await backfillSinglePalaceBoxEmbedding(box);
+                                      await refreshData();
+                                      setBanner(res.ok ? `已补齐事件盒「${box.title}」的向量。` : res.error || "补向量失败");
+                                    } finally {
+                                      setBusyAction("");
+                                    }
+                                  }}
+                                  className="mp-badge mp-badge-conflict cursor-pointer"
+                                >
+                                  {busyAction === `emb_box:${box.id}` ? "补向量中..." : "未向量化 · 点此补"}
+                                </button>
+                              )}
                             </div>
                             <div className="flex items-center gap-1">
                               <button
@@ -2088,6 +2175,25 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                                               · {cn.links.length} 条深层连线
                                             </span>
                                           )}
+                                          {(!cn.contentEmbedding?.length || !cn.indexEmbedding?.length) && (
+                                            <button
+                                              type="button"
+                                              disabled={Boolean(busyAction)}
+                                              onClick={async () => {
+                                                setBusyAction(`emb_node:${cn.id}`);
+                                                try {
+                                                  const res = await backfillSinglePalaceNodeEmbedding(cn);
+                                                  await refreshData();
+                                                  setBanner(res.ok ? `已补齐 ${cn.date} 片段的向量。` : res.error || "补向量失败");
+                                                } finally {
+                                                  setBusyAction("");
+                                                }
+                                              }}
+                                              className="mp-badge mp-badge-conflict ml-2 cursor-pointer"
+                                            >
+                                              {busyAction === `emb_node:${cn.id}` ? "补向量中..." : "未向量化 · 点此补"}
+                                            </button>
+                                          )}
                                         </div>
                                         <div className="flex items-center gap-1 shrink-0">
                                           <button
@@ -2120,6 +2226,110 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                       );
                     })}
                     <PaginationBar page={boxPage} pageSize={pageSize} total={filteredBoxes.length} onChange={setBoxPage} />
+                  </div>
+                );
+              })()}
+
+              {/* Standalone & Core-Archived Nodes */}
+              {(() => {
+                const boxIdSet = new Set(boxes.map((b) => b.id));
+                const standaloneNodes = nodes.filter(
+                  (n) => (!n.boxId || !boxIdSet.has(n.boxId)) && matchesQuery(n.content, n.entities, n.tags, n.date),
+                );
+                if (standaloneNodes.length === 0) return null;
+                const pageSize = 10;
+                const pagedStandalone = standaloneNodes.slice((standalonePage - 1) * pageSize, standalonePage * pageSize);
+                return (
+                  <div className="mp-card space-y-2 text-xs">
+                    <div>
+                      <div className="mp-kicker">STANDALONE &amp; ARCHIVED · 独立与核心归档片段</div>
+                      <h3 className="mp-serif text-sm">未归盒独立片段 / 主动写入与核心归档（共 {standaloneNodes.length} 条）</h3>
+                    </div>
+                    <div className="space-y-1.5">
+                      {pagedStandalone.map((sn) => {
+                        const sEdit = editingKey === `node:${sn.id}`;
+                        return (
+                          <div key={sn.id} className="mp-subcard space-y-1">
+                            {sEdit ? (
+                              <div className="space-y-1.5">
+                                <textarea rows={3} className="mp-textarea" value={editBody} onChange={(e) => setEditBody(e.target.value)} />
+                                <input className="mp-input" value={editEntities} onChange={(e) => setEditEntities(e.target.value)} placeholder="关联实体（顿号分隔）" />
+                                <div className="flex justify-end gap-1">
+                                  <button type="button" onClick={() => setEditingKey(null)} className="mp-btn py-0.5 px-2 text-[11px]">取消</button>
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      await handleSaveNode({
+                                        ...sn,
+                                        content: editBody.trim() || sn.content,
+                                        entities: splitTokens(editEntities),
+                                      });
+                                      setEditingKey(null);
+                                    }}
+                                    className="mp-btn mp-btn-primary py-0.5 px-2 text-[11px]"
+                                  >
+                                    保存片段
+                                  </button>
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="flex-1 leading-relaxed min-w-0">
+                                  <span style={{ color: "var(--mp-accent)" }}>[{sn.date}] </span>
+                                  {sn.tags.includes("核心归档") && (
+                                    <span className="mp-badge mr-1.5">核心归档</span>
+                                  )}
+                                  {sn.tags.includes("主动写入") && (
+                                    <span className="mp-badge mp-badge-accent mr-1.5">主动写入</span>
+                                  )}
+                                  {sn.content}
+                                  {(!sn.contentEmbedding?.length || !sn.indexEmbedding?.length) && (
+                                    <button
+                                      type="button"
+                                      disabled={Boolean(busyAction)}
+                                      onClick={async () => {
+                                        setBusyAction(`emb_node:${sn.id}`);
+                                        try {
+                                          const res = await backfillSinglePalaceNodeEmbedding(sn);
+                                          await refreshData();
+                                          setBanner(res.ok ? `已补齐 ${sn.date} 独立片段的向量。` : res.error || "补向量失败");
+                                        } finally {
+                                          setBusyAction("");
+                                        }
+                                      }}
+                                      className="mp-badge mp-badge-conflict ml-2 cursor-pointer"
+                                    >
+                                      {busyAction === `emb_node:${sn.id}` ? "补向量中..." : "未向量化 · 点此补"}
+                                    </button>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingKey(`node:${sn.id}`);
+                                      setEditBody(sn.content);
+                                      setEditEntities(sn.entities.join("、"));
+                                    }}
+                                    className="mp-btn py-0.5 px-1.5"
+                                  >
+                                    <Edit3 className="w-3 h-3" strokeWidth={1.35} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteNode(sn.id)}
+                                    className="mp-btn mp-btn-danger py-0.5 px-1.5"
+                                  >
+                                    <Trash2 className="w-3 h-3" strokeWidth={1.35} />
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <PaginationBar page={standalonePage} pageSize={pageSize} total={standaloneNodes.length} onChange={setStandalonePage} />
                   </div>
                 );
               })()}
@@ -2220,115 +2430,235 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                 )}
               </div>
 
-              {/* Tensions (Attic / Windowsill with Pagination) */}
+              {/* Tensions (Attic / Windowsill with Status Filter, Batch Review & Pagination) */}
               <div className="mp-card space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <div className="mp-kicker">ATTIC &amp; WINDOWSILL · 未落牵挂与美好期盼</div>
-                    <h3 className="mp-serif text-sm">情绪张力清单（共 {tensions.length} 条）</h3>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleRunDailyDigestion}
-                    disabled={busyAction === "daily"}
-                    className="mp-btn mp-btn-primary"
-                  >
-                    <BookOpen className="w-3.5 h-3.5" strokeWidth={1.4} />
-                    <span>{busyAction === "daily" ? "整理中..." : "整理今日日记与睡前消化"}</span>
-                  </button>
-                </div>
-
                 {(() => {
-                  const filteredTensions = tensions.filter((t) => matchesQuery(t.content, t.relatedEntities));
-                  if (filteredTensions.length === 0) {
-                    return (
-                      <div className="text-xs py-2" style={{ color: "var(--mp-muted)" }}>
-                        暂无牵挂或期盼记录。
-                      </div>
-                    );
-                  }
+                  const activeTensionCount = tensions.filter((t) => t.status === "active").length;
+                  const archivedTensionCount = tensions.length - activeTensionCount;
+                  const filteredTensions = tensions.filter((t) => {
+                    if (tensionStatusFilter === "active" && t.status !== "active") return false;
+                    if (tensionStatusFilter === "archived" && t.status === "active") return false;
+                    return matchesQuery(t.content, t.relatedEntities, dateFromTimestamp(t.createdAt));
+                  });
+                  const statusLabelMap: Record<PalaceTensionStatus, string> = {
+                    active: "活跃",
+                    resolved: "已释怀",
+                    fulfilled: "已实现",
+                    disappointed: "已落空",
+                    faded: "已淡化",
+                  };
                   const pageSize = 8;
                   const pagedTensions = filteredTensions.slice((tensionPage - 1) * pageSize, tensionPage * pageSize);
+
                   return (
                     <>
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                        {pagedTensions.map((tn) => {
-                          const isEdit = editingKey === `tension:${tn.id}`;
-                          return (
-                            <div key={tn.id} className="mp-subcard text-xs space-y-1.5">
-                              <div className="flex items-center justify-between gap-2">
-                                <div className="flex items-center gap-1.5">
-                                  <span className={`mp-badge ${tn.kind === "windowsill" ? "mp-badge-accent" : "mp-badge-conflict"}`}>
-                                    {tn.kind === "attic" ? "阁楼牵挂" : "窗台期盼"}
-                                  </span>
-                                  <span className="mp-badge">{tn.status}</span>
-                                </div>
-                                <div className="flex items-center gap-1">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      if (isEdit) {
-                                        setEditingKey(null);
-                                      } else {
-                                        setEditingKey(`tension:${tn.id}`);
-                                        setEditBody(tn.content);
-                                        setEditEntities(tn.relatedEntities.join("、"));
-                                        setEditStatus(tn.status);
-                                      }
-                                    }}
-                                    className="mp-btn py-0.5 px-2 text-[11px]"
-                                  >
-                                    {isEdit ? "收起" : "编辑"}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleDeleteTension(tn.id)}
-                                    className="mp-btn mp-btn-danger py-0.5 px-1.5"
-                                  >
-                                    <Trash2 className="w-3 h-3" strokeWidth={1.35} />
-                                  </button>
-                                </div>
-                              </div>
-                              {isEdit ? (
-                                <div className="space-y-1.5">
-                                  <textarea rows={2} className="mp-textarea" value={editBody} onChange={(e) => setEditBody(e.target.value)} />
-                                  <div className="grid grid-cols-2 gap-1.5">
-                                    <input className="mp-input" value={editEntities} onChange={(e) => setEditEntities(e.target.value)} placeholder="关联线索" />
-                                    <select className="mp-select" value={editStatus} onChange={(e) => setEditStatus(e.target.value)}>
-                                      <option value="active">active</option>
-                                      <option value="resolved">resolved</option>
-                                      <option value="fulfilled">fulfilled</option>
-                                      <option value="disappointed">disappointed</option>
-                                      <option value="faded">faded</option>
-                                    </select>
-                                  </div>
-                                  <div className="flex justify-end">
-                                    <button
-                                      type="button"
-                                      onClick={async () => {
-                                        await handleSaveTension({
-                                          ...tn,
-                                          content: editBody.trim() || tn.content,
-                                          relatedEntities: splitTokens(editEntities),
-                                          status: (editStatus as PalaceTensionStatus) || tn.status,
-                                          updatedAt: new Date().toISOString(),
-                                        });
-                                        setEditingKey(null);
-                                      }}
-                                      className="mp-btn mp-btn-primary py-1 px-2.5"
-                                    >
-                                      保存
-                                    </button>
-                                  </div>
-                                </div>
-                              ) : (
-                                <div className="leading-relaxed">{tn.content}</div>
-                              )}
-                            </div>
-                          );
-                        })}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="mp-kicker">ATTIC &amp; WINDOWSILL · 未落牵挂与美好期盼</div>
+                          <h3 className="mp-serif text-sm">
+                            情绪张力清单（活跃 {activeTensionCount} 条 · 已归档 {archivedTensionCount} 条 · 共 {tensions.length} 条）
+                          </h3>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {busyAction === "tension_batch" ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                tensionBatchStopRef.current = true;
+                                setBanner("已请求在本批完成后暂停梳理…");
+                              }}
+                              className="mp-btn"
+                            >
+                              <Pause className="w-3.5 h-3.5" strokeWidth={1.4} />
+                              <span>
+                                暂停梳理
+                                {tensionBatchProgress
+                                  ? ` (${tensionBatchProgress.doneBatches}/${tensionBatchProgress.totalBatches})`
+                                  : ""}
+                              </span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={!characterId || activeTensionCount === 0 || Boolean(busyAction)}
+                              onClick={async () => {
+                                if (!characterId || busyAction) return;
+                                tensionBatchStopRef.current = false;
+                                setBusyAction("tension_batch");
+                                setTensionBatchProgress({
+                                  doneBatches: 0,
+                                  totalBatches: Math.ceil(activeTensionCount / 30),
+                                  archivedCount: 0,
+                                  mergedCount: 0,
+                                });
+                                try {
+                                  const res = await runPalaceBatchTensionReview(characterId, characterName, {
+                                    batchSize: 30,
+                                    shouldStop: () => tensionBatchStopRef.current,
+                                    onProgress: async (prog) => {
+                                      setTensionBatchProgress(prog);
+                                      await refreshData();
+                                    },
+                                  });
+                                  await refreshData();
+                                  setTensionPage(1);
+                                  if (!res.success) {
+                                    setBanner(
+                                      `${res.error || "分批梳理中断"}（此前已完成 ${res.doneBatches}/${res.totalBatches} 批，归档 ${res.archivedCount} 条、归并重复 ${res.mergedCount} 条，可随时继续梳理剩余活跃条目）`,
+                                    );
+                                  } else if (res.stopped) {
+                                    setBanner(
+                                      `已按请求暂停梳理：已完成 ${res.doneBatches}/${res.totalBatches} 批，归档 ${res.archivedCount} 条、归并重复 ${res.mergedCount} 条。`,
+                                    );
+                                  } else {
+                                    setBanner(
+                                      `分批梳理完成（共 ${res.doneBatches} 批）：标记释怀/实现/落空/淡化 ${res.archivedCount} 条，归并重复活跃项 ${res.mergedCount} 条。`,
+                                    );
+                                  }
+                                } finally {
+                                  setBusyAction("");
+                                  setTensionBatchProgress(null);
+                                  tensionBatchStopRef.current = false;
+                                }
+                              }}
+                              className="mp-btn"
+                            >
+                              <Sparkles className="w-3.5 h-3.5" strokeWidth={1.4} />
+                              <span>分批梳理现有活跃牵挂</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={handleRunDailyDigestion}
+                            disabled={Boolean(busyAction)}
+                            className="mp-btn mp-btn-primary"
+                          >
+                            <BookOpen className="w-3.5 h-3.5" strokeWidth={1.4} />
+                            <span>{busyAction === "daily" ? "整理中..." : "整理今日日记与睡前消化"}</span>
+                          </button>
+                        </div>
                       </div>
-                      <PaginationBar page={tensionPage} pageSize={pageSize} total={filteredTensions.length} onChange={setTensionPage} />
+
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="mp-seg" role="group" aria-label="牵挂状态筛选">
+                          {(
+                            [
+                              ["active", `仅看活跃 (${activeTensionCount})`],
+                              ["archived", `已归档 (${archivedTensionCount})`],
+                              ["all", `全部 (${tensions.length})`],
+                            ] as const
+                          ).map(([fKey, fLabel]) => (
+                            <button
+                              key={fKey}
+                              type="button"
+                              onClick={() => {
+                                setTensionStatusFilter(fKey);
+                                setTensionPage(1);
+                              }}
+                              className={`mp-seg-btn ${tensionStatusFilter === fKey ? "is-active" : ""}`}
+                            >
+                              {fLabel}
+                            </button>
+                          ))}
+                        </div>
+                        {tensionBatchProgress && (
+                          <span className="text-xs" style={{ color: "var(--mp-accent)" }}>
+                            正在按每批 30 条梳理：已完成 {tensionBatchProgress.doneBatches}/{tensionBatchProgress.totalBatches} 批 · 已归档 {tensionBatchProgress.archivedCount} 条 · 归并重复 {tensionBatchProgress.mergedCount} 条
+                          </span>
+                        )}
+                      </div>
+
+                      {filteredTensions.length === 0 ? (
+                        <div className="text-xs py-2" style={{ color: "var(--mp-muted)" }}>
+                          当前筛选下暂无牵挂或期盼记录。
+                        </div>
+                      ) : (
+                        <>
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                            {pagedTensions.map((tn) => {
+                              const isEdit = editingKey === `tension:${tn.id}`;
+                              return (
+                                <div key={tn.id} className="mp-subcard text-xs space-y-1.5">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <span className={`mp-badge ${tn.kind === "windowsill" ? "mp-badge-accent" : "mp-badge-conflict"}`}>
+                                        {tn.kind === "attic" ? "阁楼牵挂" : "窗台期盼"}
+                                      </span>
+                                      <span className="mp-badge">
+                                        {statusLabelMap[tn.status] || tn.status}
+                                      </span>
+                                      <span className="text-[11px]" style={{ color: "var(--mp-muted)" }}>
+                                        {dateFromTimestamp(tn.createdAt)}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          if (isEdit) {
+                                            setEditingKey(null);
+                                          } else {
+                                            setEditingKey(`tension:${tn.id}`);
+                                            setEditBody(tn.content);
+                                            setEditEntities(tn.relatedEntities.join("、"));
+                                            setEditStatus(tn.status);
+                                          }
+                                        }}
+                                        className="mp-btn py-0.5 px-2 text-[11px]"
+                                      >
+                                        {isEdit ? "收起" : "编辑"}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleDeleteTension(tn.id)}
+                                        className="mp-btn mp-btn-danger py-0.5 px-1.5"
+                                      >
+                                        <Trash2 className="w-3 h-3" strokeWidth={1.35} />
+                                      </button>
+                                    </div>
+                                  </div>
+                                  {isEdit ? (
+                                    <div className="space-y-1.5">
+                                      <textarea rows={2} className="mp-textarea" value={editBody} onChange={(e) => setEditBody(e.target.value)} />
+                                      <div className="grid grid-cols-2 gap-1.5">
+                                        <input className="mp-input" value={editEntities} onChange={(e) => setEditEntities(e.target.value)} placeholder="关联线索" />
+                                        <select className="mp-select" value={editStatus} onChange={(e) => setEditStatus(e.target.value)}>
+                                          <option value="active">active (活跃)</option>
+                                          <option value="resolved">resolved (已释怀)</option>
+                                          <option value="fulfilled">fulfilled (已实现)</option>
+                                          <option value="disappointed">disappointed (已落空)</option>
+                                          <option value="faded">faded (已淡化)</option>
+                                        </select>
+                                      </div>
+                                      <div className="flex justify-end">
+                                        <button
+                                          type="button"
+                                          onClick={async () => {
+                                            await handleSaveTension({
+                                              ...tn,
+                                              content: editBody.trim() || tn.content,
+                                              relatedEntities: splitTokens(editEntities),
+                                              status: (editStatus as PalaceTensionStatus) || tn.status,
+                                              updatedAt: new Date().toISOString(),
+                                            });
+                                            setEditingKey(null);
+                                          }}
+                                          className="mp-btn mp-btn-primary py-1 px-2.5"
+                                        >
+                                          保存
+                                        </button>
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <div className="leading-relaxed">{tn.content}</div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                          <PaginationBar page={tensionPage} pageSize={pageSize} total={filteredTensions.length} onChange={setTensionPage} />
+                        </>
+                      )}
                     </>
                   );
                 })()}
@@ -2351,23 +2681,121 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                   return (
                     <>
                       <div className="space-y-2">
-                        {pagedDailies.map((d) => (
-                          <div key={d.id} className="mp-subcard text-xs space-y-1">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="mp-serif font-medium" style={{ color: "var(--mp-accent)" }}>
-                                {d.date}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteDaily(d.id)}
-                                className="mp-btn mp-btn-danger py-0.5 px-1.5"
-                              >
-                                <Trash2 className="w-3 h-3" strokeWidth={1.35} />
-                              </button>
+                        {pagedDailies.map((d) => {
+                          const dEdit = editingKey === `daily:${d.id}`;
+                          return (
+                            <div key={d.id} className="mp-subcard text-xs space-y-1.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="mp-serif font-medium" style={{ color: "var(--mp-accent)" }}>
+                                    {d.date}
+                                  </span>
+                                  {(!d.contentEmbedding?.length || !d.indexEmbedding?.length) && (
+                                    <button
+                                      type="button"
+                                      disabled={Boolean(busyAction)}
+                                      onClick={async () => {
+                                        setBusyAction(`emb_daily:${d.id}`);
+                                        try {
+                                          const res = await backfillSinglePalaceDailyEmbedding(d);
+                                          await refreshData();
+                                          setBanner(res.ok ? `已补齐 ${d.date} 日记的向量。` : res.error || "补向量失败");
+                                        } finally {
+                                          setBusyAction("");
+                                        }
+                                      }}
+                                      className="mp-badge mp-badge-conflict cursor-pointer"
+                                    >
+                                      {busyAction === `emb_daily:${d.id}` ? "补向量中..." : "未向量化 · 点此补"}
+                                    </button>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (dEdit) {
+                                        setEditingKey(null);
+                                      } else {
+                                        setEditingKey(`daily:${d.id}`);
+                                        setEditBody(d.content);
+                                        setEditTitle(d.moodSummary || "");
+                                      }
+                                    }}
+                                    className="mp-btn py-0.5 px-2 text-[11px]"
+                                  >
+                                    {dEdit ? "收起" : "编辑"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteDaily(d.id)}
+                                    className="mp-btn mp-btn-danger py-0.5 px-1.5"
+                                  >
+                                    <Trash2 className="w-3 h-3" strokeWidth={1.35} />
+                                  </button>
+                                </div>
+                              </div>
+                              {dEdit ? (
+                                <div className="space-y-1.5">
+                                  <input
+                                    className="mp-input"
+                                    value={editTitle}
+                                    onChange={(e) => setEditTitle(e.target.value)}
+                                    placeholder="一句话今日心境（可选）"
+                                  />
+                                  <textarea
+                                    rows={6}
+                                    className="mp-textarea"
+                                    value={editBody}
+                                    onChange={(e) => setEditBody(e.target.value)}
+                                  />
+                                  <div className="flex justify-end gap-1">
+                                    <button type="button" onClick={() => setEditingKey(null)} className="mp-btn py-0.5 px-2 text-[11px]">取消</button>
+                                    <button
+                                      type="button"
+                                      onClick={async () => {
+                                        const nextContent = editBody.trim() || d.content;
+                                        const nextMood = editTitle.trim() || undefined;
+                                        const nowIso = new Date().toISOString();
+                                        const cfg = loadPalaceConfig();
+                                        const embCfg = cfg.vectorRecallEnabled
+                                          ? resolveAuxiliaryApiConfig("embeddingApiConfigId")
+                                          : null;
+                                        let contentEmbedding = d.contentEmbedding;
+                                        let indexEmbedding = d.indexEmbedding;
+                                        if (embCfg && resolveEmbeddingModel(embCfg)) {
+                                          const idxText = (d.indexText || "").trim() || nextContent.slice(0, 70);
+                                          const [cEmb, iEmb] = await Promise.all([
+                                            generateEmbedding(nextContent, embCfg).catch(() => null),
+                                            generateEmbedding(idxText, embCfg).catch(() => null),
+                                          ]);
+                                          if (cEmb) contentEmbedding = cEmb;
+                                          if (iEmb) indexEmbedding = iEmb;
+                                        }
+                                        await savePalaceDaily({
+                                          ...d,
+                                          content: nextContent,
+                                          moodSummary: nextMood,
+                                          contentEmbedding,
+                                          indexEmbedding,
+                                          updatedAt: nowIso,
+                                        });
+                                        setEditingKey(null);
+                                        await refreshData();
+                                        setBanner(`已保存 ${d.date} 日记并刷新向量。`);
+                                      }}
+                                      className="mp-btn mp-btn-primary py-0.5 px-2.5 text-[11px]"
+                                    >
+                                      保存并刷新向量
+                                    </button>
+                                  </div>
+                                </div>
+                              ) : (
+                                <div className="leading-relaxed whitespace-pre-wrap">{d.content}</div>
+                              )}
                             </div>
-                            <div className="leading-relaxed whitespace-pre-wrap">{d.content}</div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                       <PaginationBar page={dailyPage} pageSize={pageSize} total={filteredDailies.length} onChange={setDailyPage} />
                     </>
@@ -2901,6 +3329,203 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                     placeholder="可选：补充希望总结器额外注意的习惯或称呼规范。"
                   />
                 </div>
+              </div>
+
+              {/* Card A: Missing Embedding Backfill */}
+              <div className="mp-card space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="mp-kicker">VECTOR BACKFILL · 缺失向量检查与一键补齐</div>
+                    <h3 className="mp-serif text-sm">仅调用 Embedding 向量模型（0 LLM 消耗）</h3>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {busyAction === "emb_backfill" ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          embBackfillStopRef.current = true;
+                          setBanner("已请求在当前条完成后暂停补向量…");
+                        }}
+                        className="mp-btn"
+                      >
+                        <Pause className="w-3.5 h-3.5" strokeWidth={1.4} />
+                        <span>
+                          暂停
+                          {embBackfillProgress
+                            ? ` (${embBackfillProgress.done}/${embBackfillProgress.total})`
+                            : ""}
+                        </span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={!characterId || missingEmbStats.total === 0 || Boolean(busyAction)}
+                        onClick={async () => {
+                          if (!characterId || busyAction) return;
+                          embBackfillStopRef.current = false;
+                          setBusyAction("emb_backfill");
+                          setEmbBackfillProgress({
+                            done: 0,
+                            total: missingEmbStats.total,
+                            succeeded: 0,
+                            failed: 0,
+                            currentLabel: "准备中",
+                          });
+                          try {
+                            const res = await backfillPalaceMissingEmbeddings(characterId, {
+                              shouldStop: () => embBackfillStopRef.current,
+                              onProgress: (p) => setEmbBackfillProgress(p),
+                            });
+                            await refreshData();
+                            if (!res.success) {
+                              setBanner(res.error || "补向量中断");
+                            } else if (res.stopped) {
+                              setBanner(`已暂停补向量：已完成 ${res.done}/${res.total}（成功 ${res.succeeded} · 失败 ${res.failed}）。`);
+                            } else {
+                              setBanner(`缺失向量补齐完成：共成功 ${res.succeeded}/${res.total} 条。`);
+                            }
+                          } finally {
+                            setBusyAction("");
+                            setEmbBackfillProgress(null);
+                            embBackfillStopRef.current = false;
+                          }
+                        }}
+                        className="mp-btn mp-btn-primary"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" strokeWidth={1.4} />
+                        <span>一键补齐全部缺失向量 ({missingEmbStats.total})</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  <span className={`mp-badge ${missingEmbStats.nodes > 0 ? "mp-badge-conflict" : ""}`}>
+                    片段缺向量 {missingEmbStats.nodes}
+                  </span>
+                  <span className={`mp-badge ${missingEmbStats.boxes > 0 ? "mp-badge-conflict" : ""}`}>
+                    事件盒缺向量 {missingEmbStats.boxes}
+                  </span>
+                  <span className={`mp-badge ${missingEmbStats.dailies > 0 ? "mp-badge-conflict" : ""}`}>
+                    日记缺向量 {missingEmbStats.dailies}
+                  </span>
+                  <span className={`mp-badge ${missingEmbStats.communities > 0 ? "mp-badge-conflict" : ""}`}>
+                    主题社区缺向量 {missingEmbStats.communities}
+                  </span>
+                </div>
+                {embBackfillProgress && (
+                  <div style={{ color: "var(--mp-accent)" }}>
+                    正在补向量：{embBackfillProgress.done}/{embBackfillProgress.total} · {embBackfillProgress.currentLabel}（成功 {embBackfillProgress.succeeded} / 失败 {embBackfillProgress.failed}）
+                  </div>
+                )}
+              </div>
+
+              {/* Card B: Lightweight First-Person Polish */}
+              <div className="mp-card space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="mp-kicker">FIRST-PERSON POLISH · 存量第一人称轻量翻新</div>
+                    <h3 className="mp-serif text-sm">不重读 180 天聊天记录 · 原位润色并保留全部事实、日期与关联边</h3>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {busyAction === "fp_polish" ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          polishStopRef.current = true;
+                          setBanner("已请求在本批完成后暂停翻新…");
+                        }}
+                        className="mp-btn"
+                      >
+                        <Pause className="w-3.5 h-3.5" strokeWidth={1.4} />
+                        <span>
+                          暂停
+                          {polishProgress
+                            ? ` (${polishProgress.categoryLabel} ${polishProgress.doneBatches}/${polishProgress.totalBatches})`
+                            : ""}
+                        </span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={!characterId || polishCategories.length === 0 || Boolean(busyAction)}
+                        onClick={async () => {
+                          if (!characterId || busyAction) return;
+                          polishStopRef.current = false;
+                          setBusyAction("fp_polish");
+                          setPolishProgress(null);
+                          try {
+                            const res = await runPalaceFirstPersonPolish(
+                              characterId,
+                              characterName,
+                              polishCategories,
+                              {
+                                shouldStop: () => polishStopRef.current,
+                                onProgress: async (p) => {
+                                  setPolishProgress(p);
+                                  await refreshData();
+                                },
+                              },
+                            );
+                            await refreshData();
+                            if (!res.success) {
+                              setBanner(`${res.error || "翻新暂停"}（此前已更新 ${res.updatedCount} 条）`);
+                            } else if (res.stopped) {
+                              setBanner(`已暂停第一人称翻新，本次已更新 ${res.updatedCount} 条。`);
+                            } else {
+                              setBanner(`存量第一人称翻新完成，共润色更新 ${res.updatedCount} 条。`);
+                            }
+                          } finally {
+                            setBusyAction("");
+                            setPolishProgress(null);
+                            polishStopRef.current = false;
+                          }
+                        }}
+                        className="mp-btn mp-btn-primary"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" strokeWidth={1.4} />
+                        <span>开始翻新选中项</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="mp-subcard leading-relaxed" style={{ color: "var(--mp-muted)" }}>
+                  润色时会同步带入人设、绑定预设通用条目、附加要求与完整核心记忆（门牌 + 纪念日 + 岁月印象）。门牌修改前会自动留存回滚快照；任意一批报错立即暂停，绝不跳过。
+                </div>
+                <div className="flex flex-wrap gap-3">
+                  {(
+                    [
+                      ["plates", "常驻门牌"],
+                      ["boxes", "事件盒"],
+                      ["states", "活跃时效状态"],
+                      ["activeTensions", "活跃牵挂期盼"],
+                      ["nodes", "历史记忆片段"],
+                      ["impressions", "岁月印象"],
+                    ] as Array<[PalacePolishCategory, string]>
+                  ).map(([cat, label]) => {
+                    const checked = polishCategories.includes(cat);
+                    return (
+                      <label key={cat} className="flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => {
+                            setPolishCategories((prev) =>
+                              e.target.checked
+                                ? Array.from(new Set([...prev, cat]))
+                                : prev.filter((x) => x !== cat),
+                            );
+                          }}
+                        />
+                        <span>{label}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+                {polishProgress && (
+                  <div style={{ color: "var(--mp-accent)" }}>
+                    正在翻新「{polishProgress.categoryLabel}」：{polishProgress.doneBatches}/{polishProgress.totalBatches} 批 · 已更新 {polishProgress.updatedCount} 条
+                  </div>
+                )}
               </div>
 
               {/* Prompt Templates */}

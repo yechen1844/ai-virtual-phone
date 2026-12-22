@@ -9,6 +9,7 @@ import { simpleLLMCall } from "../api-helpers";
 import { generateEmbedding, resolveEmbeddingModel } from "../memory-embedding";
 import { resolveAuxiliaryApiConfig } from "../settings-storage";
 import { loadPalaceConfig } from "./config";
+import { buildPalaceCharacterContext, buildPalaceCoreMemoryContext } from "./context-builder";
 import { loadPalaceBoxes, savePalaceBox, savePalaceBoxes, savePalaceNodes } from "./db";
 import { pushPalaceFeedAudit } from "./feed-audit";
 import { DEFAULT_PALACE_PROMPTS, renderPalacePrompt } from "./prompts";
@@ -137,11 +138,18 @@ async function compressEventBox(
   if (!newNodesText) return { box: null };
 
   const cfg = loadPalaceConfig();
+  const charCtx = buildPalaceCharacterContext(characterId);
+  const coreMemory = await buildPalaceCoreMemoryContext(characterId);
   const prompt = renderPalacePrompt(
     cfg.prompts.boxCompress || DEFAULT_PALACE_PROMPTS.boxCompress,
     characterName,
     getUserName(characterId),
     {
+      persona: charCtx.persona,
+      universalPreset: charCtx.universalPresetText ? `【绑定预设通用条目】\n${charCtx.universalPresetText}` : "",
+      customSupplement: charCtx.customSupplement ? `【额外补充规则】\n${charCtx.customSupplement}` : "",
+      userPersona: charCtx.userPersona,
+      coreMemory: coreMemory ? `【核心记忆（门牌 · 纪念日 · 岁月印象）】\n${coreMemory}` : "",
       boxTitle: box.title,
       oldSummary: box.summary || "（暂无旧摘要）",
       newNodes: newNodesText,

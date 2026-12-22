@@ -8,6 +8,7 @@ import {
   applyPalaceStateUpdates,
   assignNodeToBoxAndMaybeCompress,
   createPalaceCoreSnapshot,
+  loadPalaceConfig,
   loadPalaceNodes,
   loadPalacePlates,
   mirrorPalaceCoreToFloat,
@@ -112,7 +113,9 @@ export function AddMemoryModal({
         let contentEmbedding: number[] | undefined;
         let indexEmbedding: number[] | undefined;
 
-        const cfgEmb = resolveAuxiliaryApiConfig("embeddingApiConfigId");
+        const cfgEmb = loadPalaceConfig().vectorRecallEnabled
+          ? resolveAuxiliaryApiConfig("embeddingApiConfigId")
+          : null;
         if (cfgEmb && resolveEmbeddingModel(cfgEmb)) {
           const [ce, ie] = await Promise.all([
             generateEmbedding(content, cfgEmb).catch(() => null),

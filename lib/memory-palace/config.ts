@@ -24,7 +24,7 @@ registerDynamicPrefix(CONFIG_KEY);
 registerDynamicPrefix(STATE_PREFIX);
 
 export const DEFAULT_PALACE_CONFIG: PalaceConfig = {
-  configSchemaVersion: 4,
+  configSchemaVersion: 6,
   enabledCharacters: {},
   eventTriggerCount: 100,
   eventWindowMaxEntries: 200,
@@ -62,9 +62,59 @@ export function loadPalaceConfig(): PalaceConfig {
       p.eventTriggerCount === 24 &&
       p.eventWindowMaxEntries === 40;
     const shouldUpgradeV4Prompts = !p.configSchemaVersion || p.configSchemaVersion < 4;
+    const shouldUpgradeV5Prompts = !p.configSchemaVersion || p.configSchemaVersion < 5;
+    const shouldUpgradeV6Prompts = !p.configSchemaVersion || p.configSchemaVersion < 6;
     const upgradePromptIfOldDefault = (key: PalacePromptKey, saved: string | undefined): string => {
       if (!saved) return DEFAULT_PALACE_PROMPTS[key];
-      if (!shouldUpgradeV4Prompts || key === "linter") return saved;
+      if (shouldUpgradeV6Prompts) {
+        if (key === "extract" && !saved.includes("{{coreMemory}}") && saved.includes("{{activeBoxesSummary}}")) {
+          return DEFAULT_PALACE_PROMPTS.extract;
+        }
+        if (key === "boxCompress" && !saved.includes("{{coreMemory}}") && saved.includes("{{oldSummary}}")) {
+          return DEFAULT_PALACE_PROMPTS.boxCompress;
+        }
+        if (key === "daily" && !saved.includes("{{coreMemory}}") && saved.includes("{{todayMaterials}}")) {
+          return DEFAULT_PALACE_PROMPTS.daily;
+        }
+        if (
+          key === "digestion" &&
+          !saved.includes("{{activeStatesJson}}") &&
+          (saved.includes("睡前增量认知消化") || saved.includes("睡前认知消化"))
+        ) {
+          return DEFAULT_PALACE_PROMPTS.digestion;
+        }
+        if (
+          key === "reflection" &&
+          !saved.includes("{{coreMemory}}") &&
+          (saved.includes("翻出来的相似旧记忆") || saved.includes("关联沉思引擎"))
+        ) {
+          return DEFAULT_PALACE_PROMPTS.reflection;
+        }
+        if (key === "linter" && !saved.includes("{{date}}") && saved.includes("矛盾体检官")) {
+          return DEFAULT_PALACE_PROMPTS.linter;
+        }
+        if (key === "impression" && !saved.includes("{{coreMemory}}") && saved.includes("这段时期的底稿材料")) {
+          return DEFAULT_PALACE_PROMPTS.impression;
+        }
+      }
+      if (key === "linter") return saved;
+      if (shouldUpgradeV5Prompts) {
+        if (
+          key === "extract" &&
+          !saved.includes("{{activeTensionsSummary}}") &&
+          saved.includes("{{activeBoxesSummary}}")
+        ) {
+          return DEFAULT_PALACE_PROMPTS.extract;
+        }
+        if (
+          key === "digestion" &&
+          !saved.includes("{{date}}") &&
+          saved.includes("睡前增量认知消化")
+        ) {
+          return DEFAULT_PALACE_PROMPTS.digestion;
+        }
+      }
+      if (!shouldUpgradeV4Prompts) return saved;
       if (saved.includes("请以 {{char}} 自己的第一人称")) return saved;
       const oldDefaultMarkers: Record<Exclude<PalacePromptKey, "linter">, string> = {
         extract: "校门口小吃摊整顿",
@@ -80,7 +130,7 @@ export function loadPalaceConfig(): PalaceConfig {
       return saved;
     };
     const loaded: PalaceConfig = {
-      configSchemaVersion: 4,
+      configSchemaVersion: 6,
       enabledCharacters:
         p.enabledCharacters && typeof p.enabledCharacters === "object" ? p.enabledCharacters : {},
       eventTriggerCount: shouldUpgradeV1
@@ -115,11 +165,11 @@ export function loadPalaceConfig(): PalaceConfig {
         digestion: upgradePromptIfOldDefault("digestion", p.prompts?.digestion),
         daily: upgradePromptIfOldDefault("daily", p.prompts?.daily),
         reflection: upgradePromptIfOldDefault("reflection", p.prompts?.reflection),
-        linter: p.prompts?.linter || DEFAULT_PALACE_PROMPTS.linter,
+        linter: upgradePromptIfOldDefault("linter", p.prompts?.linter),
         impression: upgradePromptIfOldDefault("impression", p.prompts?.impression),
       },
     };
-    if (shouldUpgradeV1 || shouldUpgradeV4Prompts) {
+    if (shouldUpgradeV1 || shouldUpgradeV4Prompts || shouldUpgradeV5Prompts || shouldUpgradeV6Prompts) {
       kvSet(CONFIG_KEY, JSON.stringify(loaded));
     }
     return loaded;

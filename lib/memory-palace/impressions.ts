@@ -6,7 +6,7 @@ import { simpleLLMCall } from "../api-helpers";
 import { loadSourceTimeline } from "../complex-memory/source";
 import { resolveAuxiliaryApiConfig } from "../settings-storage";
 import { loadPalaceConfig } from "./config";
-import { buildPalaceCharacterContext } from "./context-builder";
+import { buildPalaceCharacterContext, buildPalaceCoreMemoryContext } from "./context-builder";
 import {
   deletePalaceImpression,
   loadPalaceCalendarAnchors,
@@ -104,6 +104,7 @@ async function generateImpressionText(params: {
 
   const cfg = loadPalaceConfig();
   const charCtx = buildPalaceCharacterContext(params.characterId);
+  const coreMemory = await buildPalaceCoreMemoryContext(params.characterId);
   const prompt = renderPalacePrompt(
     cfg.prompts.impression || DEFAULT_PALACE_PROMPTS.impression,
     params.characterName,
@@ -116,6 +117,11 @@ async function generateImpressionText(params: {
       universalPreset: charCtx.universalPresetText
         ? `【绑定预设通用条目】\n${charCtx.universalPresetText}`
         : "",
+      customSupplement: charCtx.customSupplement
+        ? `【额外补充规则】\n${charCtx.customSupplement}`
+        : "",
+      userPersona: charCtx.userPersona,
+      coreMemory: coreMemory ? `【核心记忆（门牌 · 纪念日 · 岁月印象）】\n${coreMemory}` : "",
       materials: params.materials,
     },
     localEndOfDayIso(params.periodEnd),

@@ -8,9 +8,10 @@ import { simpleLLMCall } from "../api-helpers";
 import { cosineSimilarity, generateEmbedding, resolveEmbeddingModel } from "../memory-embedding";
 import { resolveAuxiliaryApiConfig } from "../settings-storage";
 import { loadPalaceConfig } from "./config";
-import { buildPalaceCharacterContext } from "./context-builder";
+import { buildPalaceCharacterContext, buildPalaceCoreMemoryContext } from "./context-builder";
 import {
   loadPalaceBoxes,
+  loadPalaceCommunities,
   loadPalaceNodes,
   replacePalaceCommunities,
   savePalaceNodes,
@@ -54,9 +55,11 @@ export async function runPalaceDeepReflection(
     return { success: false, error: "未配置记忆生成 API", linksAdded: 0, communitiesCount: 0 };
   }
 
-  const [nodes, boxes] = await Promise.all([
+  const [nodes, boxes, existingCommunities, coreMemory] = await Promise.all([
     loadPalaceNodes(characterId),
     loadPalaceBoxes(characterId),
+    loadPalaceCommunities(characterId),
+    buildPalaceCoreMemoryContext(characterId),
   ]);
 
   if (nodes.length < 2 && boxes.length < 2) {
@@ -99,6 +102,9 @@ export async function runPalaceDeepReflection(
     {
       persona: charCtx.persona,
       universalPreset: charCtx.universalPresetText ? `【绑定预设通用条目】\n${charCtx.universalPresetText}` : "",
+      customSupplement: charCtx.customSupplement ? `【额外补充规则】\n${charCtx.customSupplement}` : "",
+      userPersona: charCtx.userPersona,
+      coreMemory: coreMemory ? `【核心记忆（门牌 · 纪念日 · 岁月印象）】\n${coreMemory}` : "",
       newNodes: newNodes
         .map((n) => `- (id: ${n.id}) [${n.date}] ${n.content.slice(0, 180)}`)
         .join("\n"),
@@ -106,11 +112,17 @@ export async function runPalaceDeepReflection(
         candidates.length > 0
           ? candidates.map((n) => `- (id: ${n.id}) [${n.date}] ${n.content.slice(0, 150)}`).join("\n")
           : "（暂无历史候选节点）",
+      existingCommunities:
+        existingCommunities.length > 0
+          ? existingCommunities
+              .map((c) => `- 【${c.title}】${c.summary.slice(0, 80)}（boxIds: ${c.boxIds.join(", ")}）`)
+              .join("\n")
+          : "（暂无现有生活主题社区）",
       boxesList:
         boxes.length > 0
           ? boxes
-              .slice(0, 30)
-              .map((b) => `- (id: ${b.id}) 【${b.title}】(${b.status}) ${b.summary.slice(0, 100)}`)
+              .slice(0, 80)
+              .map((b) => `- (id: ${b.id}) 【${b.title}】(${b.status}) ${b.summary.slice(0, 60)}`)
               .join("\n")
           : "（暂无事件盒）",
     },
@@ -206,6 +218,22 @@ export async function runPalaceDeepReflection(
       });
     }
     if (communities.length > 0) {
+      // 增量保留未被本次输出覆盖到的旧盒主题归属，防止超过 80 个盒后丢失旧主题
+      const coveredBoxIds = new Set(communities.flatMap((c) => c.boxIds));
+      for (const oldComm of existingCommunities) {
+        const remainingBoxIds = oldComm.boxIds.filter(
+          (id) => validBoxMap.has(id) && !coveredBoxIds.has(id),
+        );
+        if (remainingBoxIds.length === 0) continue;
+        communities.push({
+          ...oldComm,
+          boxIds: remainingBoxIds,
+          entities: Array.from(
+            new Set(remainingBoxIds.flatMap((id) => validBoxMap.get(id)?.entities ?? [])),
+          ).slice(0, 15),
+        });
+        for (const id of remainingBoxIds) coveredBoxIds.add(id);
+      }
       await replacePalaceCommunities(characterId, communities);
       communitiesCount = communities.length;
     }

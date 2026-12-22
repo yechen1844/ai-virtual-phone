@@ -996,17 +996,19 @@ export function StarSeaCanvas({
     const orphanNodes = activeLayers.box
       ? nodes
           .filter((n) => {
-            const isArchivedNode = n.tags.includes("核心归档") || !n.boxId;
-            if (!n.boxId || !boxIdSet.has(n.boxId)) {
-              if (!showArchived && n.tags.includes("核心归档")) return false;
-              return isArchivedNode;
-            }
-            return false;
+            if (n.boxId && boxIdSet.has(n.boxId)) return false;
+            if (!showArchived && n.tags.includes("核心归档")) return false;
+            return true;
           })
           .slice(0, showArchived ? 60 : 30)
       : [];
     const visibleTensions = activeLayers.tension
-      ? tensions.filter((t) => t.status === "active").slice(0, 24)
+      ? showArchived
+        ? [
+            ...tensions.filter((t) => t.status === "active").slice(0, 24),
+            ...tensions.filter((t) => t.status !== "active").slice(0, 24),
+          ]
+        : tensions.filter((t) => t.status === "active").slice(0, 24)
       : [];
     const visibleDailies = activeLayers.daily ? dailies.slice(0, 30) : [];
 
@@ -1179,15 +1181,17 @@ export function StarSeaCanvas({
     worries.forEach((t, idx) => {
       const c3 = computeSphereCoord3D("worry", idx, worries.length, t.id);
       const h = hashSeed(t.id);
+      const isArchived = t.status !== "active";
       stars.push({
         id: `tension:${t.id}`,
         layer: "tension",
         kind: "worry",
         title: `阁楼 · ${t.content.slice(0, 14)}${t.content.length > 14 ? "…" : ""}`,
-        subtitle: `未落牵挂（强度 ${Math.round(t.intensity * 100)}% · ${TENSION_STATUS_LABEL[t.status]}）`,
+        subtitle: `未落牵挂（强度 ${Math.round(t.intensity * 100)}% · ${TENSION_STATUS_LABEL[t.status]}${isArchived ? " · 点击点亮" : ""}）`,
         body: t.content,
         dateLabel: t.createdAt?.slice(0, 10),
-        r: 3.8,
+        dormant: isArchived,
+        r: isArchived ? 2.4 : 3.8,
         ...c3,
         seed: (h % 100) / 10,
         rotDrift: (h % 2 === 0 ? 1 : -1) * 0.16,
@@ -1198,15 +1202,17 @@ export function StarSeaCanvas({
     hopes.forEach((t, idx) => {
       const c3 = computeSphereCoord3D("hope", idx, hopes.length, t.id);
       const h = hashSeed(t.id);
+      const isArchived = t.status !== "active";
       stars.push({
         id: `tension:${t.id}`,
         layer: "tension",
         kind: "hope",
         title: `窗台 · ${t.content.slice(0, 14)}${t.content.length > 14 ? "…" : ""}`,
-        subtitle: `美好期盼（强度 ${Math.round(t.intensity * 100)}% · ${TENSION_STATUS_LABEL[t.status]}）`,
+        subtitle: `美好期盼（强度 ${Math.round(t.intensity * 100)}% · ${TENSION_STATUS_LABEL[t.status]}${isArchived ? " · 点击点亮" : ""}）`,
         body: t.content,
         dateLabel: t.createdAt?.slice(0, 10),
-        r: 3.9,
+        dormant: isArchived,
+        r: isArchived ? 2.4 : 3.9,
         ...c3,
         seed: (h % 100) / 10,
         rotDrift: (h % 2 === 0 ? 1 : -1) * 0.16,

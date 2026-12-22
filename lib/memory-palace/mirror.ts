@@ -10,8 +10,22 @@ import {
   saveMemoryEntry,
 } from "../memory-storage";
 import { isMemoryPalaceEnabled, loadPalaceConfig } from "./config";
-import { loadPalaceNodes, loadPalacePlates, loadPalaceStates } from "./db";
-import type { PalaceNode } from "./types";
+import { selectActiveImpressionsList } from "./context-builder";
+import {
+  loadPalaceCalendarAnchors,
+  loadPalaceImpressions,
+  loadPalaceNodes,
+  loadPalacePlates,
+  loadPalaceStates,
+} from "./db";
+import type { PalaceImpressionGranularity, PalaceNode } from "./types";
+
+const IMPRESSION_GRAN_LABELS: Record<PalaceImpressionGranularity, string> = {
+  year: "年度印象",
+  half_year: "半年度印象",
+  quarter: "季度印象",
+  month: "月度印象",
+};
 
 const PLATE_LABELS: Record<string, string> = {
   user: "关于TA",
@@ -48,10 +62,12 @@ export async function mirrorPalaceCoreToFloat(characterId: string): Promise<void
   if (!isMemoryPalaceEnabled(characterId)) return;
   if (!loadPalaceConfig().mirrorToFloatEnabled) return;
 
-  const [existing, plates, states] = await Promise.all([
+  const [existing, plates, states, anchors, impressions] = await Promise.all([
     loadMemoryEntriesByType(characterId, "core"),
     loadPalacePlates(characterId),
     loadPalaceStates(characterId),
+    loadPalaceCalendarAnchors(characterId),
+    loadPalaceImpressions(characterId),
   ]);
 
   const oldPalaceCore = existing.filter((e) => e.metadata?.palaceMemoryCore === true);
@@ -80,7 +96,9 @@ export async function mirrorPalaceCoreToFloat(characterId: string): Promise<void
     }
   }
 
-  const activeStates = states.filter((s) => s.status === "active");
+  const activeStates = states.filter(
+    (s) => s.status === "active" && (!s.validUntil || s.validUntil >= now),
+  );
   for (const s of activeStates) {
     await saveMemoryEntry({
       id: `mem_core_mps_${s.id}`,
@@ -97,6 +115,48 @@ export async function mirrorPalaceCoreToFloat(characterId: string): Promise<void
       },
     });
   }
+
+  if (anchors.length > 0) {
+    await saveMemoryEntry({
+      id: `mem_core_mpa_${characterId}`,
+      characterId,
+      sourceApp: "chat",
+      type: "core",
+      content: `[重要日历索引] ${anchors.map((a) => `${a.monthDay} ${a.title}`).join(" | ")}`,
+      importance: 0.98,
+      createdAt: now,
+      updatedAt: now,
+      metadata: {
+        palaceMemoryCore: true,
+        palaceAnchorIndex: true,
+      },
+    });
+  }
+
+  const activeImpressions = selectActiveImpressionsList(impressions);
+  for (const imp of activeImpressions) {
+    const granLabel = IMPRESSION_GRAN_LABELS[imp.granularity];
+    await saveMemoryEntry({
+      id: `mem_core_mpi_${imp.id}`,
+      characterId,
+      sourceApp: "chat",
+      type: "core",
+      content: `[${granLabel} ${imp.periodStart}~${imp.periodEnd}] ${imp.summary}`,
+      importance: imp.granularity === "year" ? 1 : 0.92,
+      createdAt: imp.createdAt || now,
+      updatedAt: now,
+      metadata: {
+        palaceMemoryCore: true,
+        palaceImpressionId: imp.id,
+      },
+    });
+  }
+}
+
+/** 删除单条宫殿节点时同步移除其原生 float 长期记忆镜像。 */
+export async function deletePalaceNodeMirrorFromFloat(nodeId: string): Promise<void> {
+  if (!nodeId) return;
+  await deleteMemoryEntries([`mem_lt_mp_${nodeId}`]);
 }
 
 /** 切入宫殿模式时：把宫殿里最近的重要节点和全部门牌同步进原生库。 */

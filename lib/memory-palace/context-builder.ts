@@ -12,6 +12,16 @@ import {
 } from "../settings-storage";
 import type { PresetConfig, Prompt } from "../settings-types";
 import { loadPalaceConfig } from "./config";
+import {
+  loadPalaceCalendarAnchors,
+  loadPalaceImpressions,
+  loadPalacePlates,
+} from "./db";
+import type {
+  PalaceImpression,
+  PalaceImpressionGranularity,
+  PalacePlateRoom,
+} from "./types";
 
 export type PalaceGenerationContext = {
   persona: string;
@@ -97,4 +107,105 @@ export function buildPalaceCharacterContext(characterId: string, appId = "chat")
     userPersona,
     worldContext: formatCharacterRelationsForPrompt(characterId),
   };
+}
+
+const CORE_PLATE_LABELS: Record<PalacePlateRoom, string> = {
+  user: "关于对方",
+  self: "关于我",
+  bond: "我们之间",
+  shared_jokes: "共同梗与约定",
+};
+
+const IMPRESSION_GRAN_LABELS: Record<PalaceImpressionGranularity, string> = {
+  year: "年度印象",
+  half_year: "半年度印象",
+  quarter: "季度印象",
+  month: "月度印象",
+};
+
+const IMPRESSION_GRAN_ORDER: Record<PalaceImpressionGranularity, number> = {
+  year: 4,
+  half_year: 3,
+  quarter: 2,
+  month: 1,
+};
+
+/** 确定性筛选当前生效的岁月印象（全部年度 + 未被真实存在父记录折叠且未被更粗周期覆盖的最小集合）。 */
+export function selectActiveImpressionsList(all: PalaceImpression[]): PalaceImpression[] {
+  const existingIds = new Set(all.map((i) => i.id));
+  const annual = all
+    .filter((i) => i.granularity === "year" && i.summary.trim().length > 0)
+    .sort((a, b) => a.periodStart.localeCompare(b.periodStart));
+
+  const isCoveredBy = (inner: PalaceImpression, outer: PalaceImpression) =>
+    outer.id !== inner.id &&
+    outer.summary.trim().length > 0 &&
+    outer.periodStart <= inner.periodStart &&
+    outer.periodEnd >= inner.periodEnd;
+
+  const unfoldedCandidates = all
+    .filter(
+      (i) =>
+        i.granularity !== "year" &&
+        (!i.foldedIntoId || !existingIds.has(i.foldedIntoId)) &&
+        i.summary.trim().length > 0,
+    )
+    .filter((i) => !annual.some((y) => isCoveredBy(i, y)));
+
+  const recent = unfoldedCandidates
+    .filter(
+      (i) =>
+        !unfoldedCandidates.some(
+          (other) =>
+            IMPRESSION_GRAN_ORDER[other.granularity] > IMPRESSION_GRAN_ORDER[i.granularity] &&
+            isCoveredBy(i, other),
+        ),
+    )
+    .sort((a, b) => a.periodStart.localeCompare(b.periodStart));
+
+  return [...annual, ...recent];
+}
+
+/** 统一组装核心记忆上下文（四块常驻门牌 + 纪念日索引 + 当前生效岁月印象），供各总结/消化/润色管线共用。 */
+export async function buildPalaceCoreMemoryContext(characterId: string): Promise<string> {
+  if (!characterId) return "";
+  const [plates, anchors, impressions] = await Promise.all([
+    loadPalacePlates(characterId),
+    loadPalaceCalendarAnchors(characterId),
+    loadPalaceImpressions(characterId),
+  ]);
+
+  const sections: string[] = [];
+
+  const plateBlocks: string[] = [];
+  for (const room of ["user", "self", "bond", "shared_jokes"] as PalacePlateRoom[]) {
+    const found = plates.find((p) => p.room === room);
+    if (!found || found.entries.length === 0) continue;
+    plateBlocks.push(
+      `【${CORE_PLATE_LABELS[room]}】\n${found.entries.map((e) => `- ${e.text}`).join("\n")}`,
+    );
+  }
+  if (plateBlocks.length > 0) {
+    sections.push(plateBlocks.join("\n"));
+  }
+
+  if (anchors.length > 0) {
+    sections.push(
+      `【重要纪念日】${anchors.map((a) => `${a.monthDay} ${a.title}`).join(" | ")}`,
+    );
+  }
+
+  const activeImpressions = selectActiveImpressionsList(impressions);
+  if (activeImpressions.length > 0) {
+    sections.push(
+      `【共同走过的岁月印象】\n${activeImpressions
+        .map(
+          (imp) =>
+            `- [${IMPRESSION_GRAN_LABELS[imp.granularity]} ${imp.periodStart}~${imp.periodEnd}] ${imp.summary}`,
+        )
+        .join("\n")}`,
+    );
+  }
+
+  return sections.join("\n\n");
 }

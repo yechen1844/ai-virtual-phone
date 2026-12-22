@@ -19,17 +19,24 @@ import {
   releasePalaceLock,
   savePalaceCharacterState,
 } from "./config";
-import { buildPalaceCharacterContext } from "./context-builder";
+import {
+  buildPalaceCharacterContext,
+  buildPalaceCoreMemoryContext,
+  selectActiveImpressionsList,
+} from "./context-builder";
 import {
   getPalaceDaily,
   loadPalaceCalendarAnchors,
   loadPalaceEmotion,
+  loadPalaceImpressions,
   loadPalaceNodes,
   loadPalacePlates,
+  loadPalaceStates,
   loadPalaceTensions,
   savePalaceDaily,
   savePalaceDigestReport,
   savePalaceEmotion,
+  savePalaceStates,
   savePalaceTensions,
 } from "./db";
 import {
@@ -66,9 +73,196 @@ type DigestionJson = {
   plates?: Partial<Record<PalacePlateRoom, string[]>>;
   calendarAnchors?: CalendarAnchorInput[];
   tensionDecisions?: Array<{ id?: string; status?: PalaceTensionStatus }>;
+  stateDecisions?: Array<{ id?: string; status?: "expired" | "suspended" }>;
   moodNote?: string;
 };
 
+const TENSION_REVIEW_BATCH_SIZE = 30;
+const ARCHIVABLE_TENSION_STATUSES = new Set<PalaceTensionStatus>([
+  "resolved",
+  "fulfilled",
+  "disappointed",
+  "faded",
+]);
+
+type TensionBatchReviewJson = {
+  tensionDecisions?: Array<{ id?: string; status?: PalaceTensionStatus }>;
+  duplicateMerges?: Array<{ keepId?: string; archiveIds?: string[] }>;
+};
+
+function formatTensionForPrompt(t: PalaceTensionItem) {
+  return {
+    id: t.id,
+    kind: t.kind,
+    createdDate: dateFromTimestamp(t.createdAt),
+    content: t.content,
+  };
+}
+
+/** 分批审视一组活跃阁楼牵挂/窗台期盼（带记录日期与当前日期，支持归并语义重复条目，严禁静默吞错）。 */
+async function reviewPalaceTensionBatch(params: {
+  characterId: string;
+  characterName: string;
+  userName: string;
+  targetDate: string;
+  anchorIso: string;
+  apiConfig: NonNullable<ReturnType<typeof resolveAuxiliaryApiConfig>>;
+  charCtx: ReturnType<typeof buildPalaceCharacterContext>;
+  coreMemory: string;
+  batch: PalaceTensionItem[];
+  recentContextText: string;
+  allowDuplicateMerge?: boolean;
+}): Promise<{
+  ok: boolean;
+  error?: string;
+  archivedCount: number;
+  mergedCount: number;
+}> {
+  const {
+    characterId,
+    characterName,
+    userName,
+    targetDate,
+    anchorIso,
+    apiConfig,
+    charCtx,
+    coreMemory,
+    batch,
+    recentContextText,
+    allowDuplicateMerge = false,
+  } = params;
+  if (batch.length === 0) return { ok: true, archivedCount: 0, mergedCount: 0 };
+
+  const mergeInstruction = allowDuplicateMerge
+    ? `\n2. 若本批中有多条表达同一件事的重复活跃条目，可在 duplicateMerges 中保留更完整的一条（keepId），将其余重复项填入 archiveIds 归并收起（系统会自动保留最早记录日期）。`
+    : "";
+  const mergeSchema = allowDuplicateMerge
+    ? `,\n  "duplicateMerges": [\n    { "keepId": "保留的条目id", "archiveIds": ["重复条目id"] }\n  ]`
+    : "";
+
+  const prompt = renderPalacePrompt(
+    `你是 {{char}}。今天是 {{date}}（{{weekday}}）。请结合你的人设、核心记忆、近期经历与每条记录的日期（createdDate），审视下方这批当前处于活跃状态的阁楼牵挂与窗台期盼。
+
+【我是谁】
+{{persona}}
+{{universalPreset}}
+{{customSupplement}}
+{{userPersona}}
+{{coreMemory}}
+
+【近期记忆参考】
+{{recentNodes}}
+
+【待审视活跃条目（每条均附带 createdDate 记录日期）】
+{{tensionsJson}}
+
+审视准则：
+1. 结合当前日期与近期经历审视活跃条目，只把切实已释怀（resolved）、已实现（fulfilled）、已落空（disappointed）或已经淡化（faded）的条目输出状态标记；仍在牵挂或期盼的保持活跃，无需输出。${mergeInstruction}
+
+请严格只输出 JSON（不要额外解释）：
+{
+  "tensionDecisions": [
+    { "id": "原条目id", "status": "resolved | fulfilled | disappointed | faded" }
+  ]${mergeSchema}
+}`,
+    characterName,
+    userName,
+    {
+      date: targetDate,
+      persona: charCtx.persona,
+      universalPreset: charCtx.universalPresetText ? `【绑定预设通用条目】\n${charCtx.universalPresetText}` : "",
+      customSupplement: charCtx.customSupplement ? `【额外补充规则】\n${charCtx.customSupplement}` : "",
+      userPersona: charCtx.userPersona,
+      coreMemory: coreMemory ? `【核心记忆（门牌 · 纪念日 · 岁月印象）】\n${coreMemory}` : "",
+      recentNodes: recentContextText || "（暂无近期新增片段）",
+      tensionsJson: JSON.stringify(batch.map(formatTensionForPrompt), null, 2),
+    },
+    anchorIso,
+  );
+
+  const res = await simpleLLMCall(
+    apiConfig,
+    [{ role: "user", content: prompt }],
+    { temperature: 0.25, label: "记忆宫殿·分批审视牵挂期盼" },
+  );
+
+  pushPalaceFeedAudit({
+    characterId,
+    characterName,
+    kind: "digestion",
+    date: targetDate,
+    prompt,
+    response: res.content || res.error || "",
+    model: apiConfig.defaultModel,
+    ok: Boolean(res.content) && !res.wasTruncated,
+    error: res.error,
+  });
+
+  if (!res.content) {
+    return { ok: false, error: res.error || "审视牵挂期盼 API 调用失败", archivedCount: 0, mergedCount: 0 };
+  }
+  if (res.wasTruncated) {
+    return { ok: false, error: "审视牵挂期盼输出疑似截断", archivedCount: 0, mergedCount: 0 };
+  }
+  const parsed = parseJsonSafe<TensionBatchReviewJson>(res.content);
+  if (!parsed) {
+    return { ok: false, error: "审视牵挂期盼输出非合法 JSON", archivedCount: 0, mergedCount: 0 };
+  }
+
+  const batchMap = new Map(batch.map((t) => [t.id, { ...t }]));
+  const toSave = new Map<string, PalaceTensionItem>();
+  let archivedCount = 0;
+  let mergedCount = 0;
+
+  for (const dec of parsed.tensionDecisions ?? []) {
+    if (!dec.id || !dec.status || !ARCHIVABLE_TENSION_STATUSES.has(dec.status)) continue;
+    const target = batchMap.get(dec.id);
+    if (target && target.status === "active") {
+      target.status = dec.status;
+      target.updatedAt = anchorIso;
+      toSave.set(target.id, target);
+      archivedCount += 1;
+    }
+  }
+
+  if (allowDuplicateMerge && Array.isArray(parsed.duplicateMerges)) {
+    for (const grp of parsed.duplicateMerges) {
+      if (!grp.keepId || !Array.isArray(grp.archiveIds) || grp.archiveIds.length === 0) continue;
+      const keeper = batchMap.get(grp.keepId);
+      if (!keeper) continue;
+      let earliestCreated = keeper.createdAt;
+      const mergedEntities = new Set(keeper.relatedEntities);
+      let anyArchivedInGroup = false;
+
+      for (const dupId of grp.archiveIds) {
+        if (!dupId || dupId === keeper.id) continue;
+        const dup = batchMap.get(dupId);
+        if (!dup || dup.kind !== keeper.kind) continue;
+        if (dup.createdAt < earliestCreated) earliestCreated = dup.createdAt;
+        for (const ent of dup.relatedEntities) mergedEntities.add(ent);
+        if (dup.status === "active") {
+          dup.status = "faded";
+          dup.updatedAt = anchorIso;
+          toSave.set(dup.id, dup);
+          mergedCount += 1;
+          anyArchivedInGroup = true;
+        }
+      }
+
+      if (anyArchivedInGroup) {
+        keeper.createdAt = earliestCreated;
+        keeper.relatedEntities = [...mergedEntities].slice(0, 8);
+        keeper.updatedAt = anchorIso;
+        toSave.set(keeper.id, keeper);
+      }
+    }
+  }
+
+  if (toSave.size > 0) {
+    await savePalaceTensions([...toSave.values()]);
+  }
+  return { ok: true, archivedCount, mergedCount };
+}
 /** 内部共用：执行一次爱人视角的认知消化（更新门牌/日历锚点/阁楼窗台/睡前心境 + 落日志）。 */
 async function executeCognitiveDigestionPass(params: {
   characterId: string;
@@ -103,19 +297,33 @@ async function executeCognitiveDigestionPass(params: {
     summaryPrefix = "",
   } = params;
   const cfg = loadPalaceConfig();
-  const [plates, anchors, tensions, emotion] = await Promise.all([
+  const [plates, anchors, tensions, emotion, states, impressions, coreMemory] = await Promise.all([
     loadPalacePlates(characterId),
     loadPalaceCalendarAnchors(characterId),
     loadPalaceTensions(characterId),
     loadPalaceEmotion(characterId),
+    loadPalaceStates(characterId),
+    loadPalaceImpressions(characterId),
+    buildPalaceCoreMemoryContext(characterId),
   ]);
 
   const activeTensions = tensions.filter((t) => t.status === "active");
+  const activeStates = states.filter(
+    (s) => s.status === "active" && (!s.validUntil || s.validUntil >= anchorIso),
+  );
+  const activeImpressions = selectActiveImpressionsList(impressions);
+  const impressionsSummary =
+    activeImpressions.length > 0
+      ? `【共同走过的岁月印象】\n${activeImpressions
+          .map((imp) => `- [${imp.periodStart}~${imp.periodEnd}] ${imp.summary}`)
+          .join("\n")}`
+      : "";
+  let totalExpiredStatesCount = expiredStatesCount;
   let platesUpdated = 0;
   let tensionUpdatesCount = 0;
   let latestMoodNote = emotion?.moodNote || "";
 
-  if (recentNodes.length > 0 || activeTensions.length > 0) {
+  if (recentNodes.length > 0 || activeTensions.length > 0 || activeStates.length > 0) {
     const platesObj: Record<
       PalacePlateRoom,
       Array<{ id: string; text: string; locked?: boolean; pinned?: boolean }>
@@ -137,23 +345,38 @@ async function executeCognitiveDigestionPass(params: {
       }
     }
 
+    const firstTensionChunk = activeTensions.slice(0, TENSION_REVIEW_BATCH_SIZE);
     const digestPrompt = renderPalacePrompt(
       cfg.prompts.digestion || DEFAULT_PALACE_PROMPTS.digestion,
       characterName,
       userName,
       {
+        date: targetDate,
         persona: charCtx.persona,
         universalPreset: charCtx.universalPresetText ? `【绑定预设通用条目】\n${charCtx.universalPresetText}` : "",
+        customSupplement: charCtx.customSupplement ? `【额外补充规则】\n${charCtx.customSupplement}` : "",
+        userPersona: charCtx.userPersona,
+        impressionsSummary,
         platesJson: JSON.stringify(platesObj, null, 2),
         anchorsJson:
           anchors.length > 0
             ? anchors.map((a) => `- ${a.monthDay} ${a.title}: ${a.summary.slice(0, 80)}`).join("\n")
             : "（暂无已登记的重要日历锚点）",
-        tensionsJson: JSON.stringify(
-          activeTensions.map((t) => ({ id: t.id, kind: t.kind, content: t.content })),
-          null,
-          2,
-        ),
+        activeStatesJson:
+          activeStates.length > 0
+            ? JSON.stringify(
+                activeStates.map((s) => ({
+                  id: s.id,
+                  entity: s.entity,
+                  state: s.state,
+                  validFrom: dateFromTimestamp(s.validFrom),
+                  validUntil: s.validUntil ? dateFromTimestamp(s.validUntil) : null,
+                })),
+                null,
+                2,
+              )
+            : "（暂无活跃时效状态）",
+        tensionsJson: JSON.stringify(firstTensionChunk.map(formatTensionForPrompt), null, 2),
         recentNodes: recentNodes.join("\n"),
       },
       anchorIso,
@@ -227,15 +450,30 @@ async function executeCognitiveDigestionPass(params: {
     if (Array.isArray(parsed.tensionDecisions)) {
       const updatedTensions: PalaceTensionItem[] = [];
       for (const dec of parsed.tensionDecisions) {
-        if (!dec.id || !dec.status) continue;
-        const target = activeTensions.find((t) => t.id === dec.id);
+        if (!dec.id || !dec.status || !ARCHIVABLE_TENSION_STATUSES.has(dec.status)) continue;
+        const target = firstTensionChunk.find((t) => t.id === dec.id);
         if (target && target.status !== dec.status) {
           updatedTensions.push({ ...target, status: dec.status, updatedAt: anchorIso });
         }
       }
       if (updatedTensions.length > 0) {
         await savePalaceTensions(updatedTensions);
-        tensionUpdatesCount = updatedTensions.length;
+        tensionUpdatesCount += updatedTensions.length;
+      }
+    }
+
+    if (Array.isArray(parsed.stateDecisions)) {
+      const updatedStates = [];
+      for (const dec of parsed.stateDecisions) {
+        if (!dec.id || (dec.status !== "expired" && dec.status !== "suspended")) continue;
+        const target = activeStates.find((s) => s.id === dec.id);
+        if (target && target.status !== dec.status) {
+          updatedStates.push({ ...target, status: dec.status, updatedAt: anchorIso });
+        }
+      }
+      if (updatedStates.length > 0) {
+        await savePalaceStates(updatedStates);
+        totalExpiredStatesCount += updatedStates.length;
       }
     }
 
@@ -250,6 +488,36 @@ async function executeCognitiveDigestionPass(params: {
         updatedAt: anchorIso,
       });
     }
+
+    // 若活跃牵挂/期盼超过单批 30 条，自动继续按每批 30 条逐批审视完，不漏看也不撑爆单次上下文
+    if (activeTensions.length > TENSION_REVIEW_BATCH_SIZE) {
+      const recentContextText = recentNodes.join("\n");
+      for (let offset = TENSION_REVIEW_BATCH_SIZE; offset < activeTensions.length; offset += TENSION_REVIEW_BATCH_SIZE) {
+        const extraBatch = activeTensions.slice(offset, offset + TENSION_REVIEW_BATCH_SIZE);
+        const batchOut = await reviewPalaceTensionBatch({
+          characterId,
+          characterName,
+          userName,
+          targetDate,
+          anchorIso,
+          apiConfig,
+          charCtx,
+          coreMemory,
+          batch: extraBatch,
+          recentContextText,
+        });
+        if (!batchOut.ok) {
+          return {
+            success: false,
+            error: batchOut.error || "分批审视活跃牵挂失败",
+            platesUpdated,
+            tensionUpdatesCount,
+            latestMoodNote,
+          };
+        }
+        tensionUpdatesCount += batchOut.archivedCount;
+      }
+    }
   }
 
   await savePalaceDigestReport({
@@ -257,11 +525,11 @@ async function executeCognitiveDigestionPass(params: {
     characterId,
     date: targetDate,
     platesUpdated,
-    expiredStatesCount,
+    expiredStatesCount: totalExpiredStatesCount,
     dormantBoxesCount,
     tensionUpdatesCount,
     moodNote: latestMoodNote,
-    summary: `${summaryPrefix}整理门牌 ${platesUpdated} 条 · 状态过期 ${expiredStatesCount} 条 · 休眠盒 ${dormantBoxesCount} 个 · 牵挂/期盼流转 ${tensionUpdatesCount} 条`,
+    summary: `${summaryPrefix}整理门牌 ${platesUpdated} 条 · 状态过期 ${totalExpiredStatesCount} 条 · 休眠盒 ${dormantBoxesCount} 个 · 牵挂/期盼流转 ${tensionUpdatesCount} 条`,
     createdAt: new Date().toISOString(),
   });
 
@@ -316,6 +584,7 @@ export async function runPalaceDailyAndDigestion(
         .filter(Boolean)
         .join("\n\n");
 
+      const coreMemory = await buildPalaceCoreMemoryContext(characterId);
       const dailyPrompt = renderPalacePrompt(
         cfg.prompts.daily || DEFAULT_PALACE_PROMPTS.daily,
         characterName,
@@ -324,6 +593,9 @@ export async function runPalaceDailyAndDigestion(
           date: targetDate,
           persona: charCtx.persona,
           universalPreset: charCtx.universalPresetText ? `【绑定预设通用条目】\n${charCtx.universalPresetText}` : "",
+          customSupplement: charCtx.customSupplement ? `【额外补充规则】\n${charCtx.customSupplement}` : "",
+          userPersona: charCtx.userPersona,
+          coreMemory: coreMemory ? `【核心记忆（门牌 · 纪念日 · 岁月印象）】\n${coreMemory}` : "",
           todayMaterials,
         },
         anchorIso,
@@ -551,5 +823,148 @@ export async function maybeTriggerPalaceDaily(
     }
   } finally {
     dailyInFlight.delete(characterId);
+  }
+}
+
+export interface PalaceTensionBatchProgress {
+  doneBatches: number;
+  totalBatches: number;
+  archivedCount: number;
+  mergedCount: number;
+}
+
+/**
+ * 手动分批梳理当前角色的所有活跃阁楼牵挂与窗台期盼（每批默认 30 条，附带各自记录日期与近期记忆，支持暂停，报错立即停止绝不跳过）。
+ */
+export async function runPalaceBatchTensionReview(
+  characterId: string,
+  characterName: string,
+  opts?: {
+    batchSize?: number;
+    shouldStop?: () => boolean;
+    onProgress?: (progress: PalaceTensionBatchProgress) => Promise<void> | void;
+  },
+): Promise<{
+  success: boolean;
+  stopped?: boolean;
+  error?: string;
+  doneBatches: number;
+  totalBatches: number;
+  archivedCount: number;
+  mergedCount: number;
+}> {
+  if (!acquirePalaceLock(characterId, "digestion")) {
+    return {
+      success: false,
+      error: "已有消化任务进行中，请稍后再试",
+      doneBatches: 0,
+      totalBatches: 0,
+      archivedCount: 0,
+      mergedCount: 0,
+    };
+  }
+
+  try {
+    const apiConfig = resolveAuxiliaryApiConfig("complexMemoryApiConfigId");
+    if (!apiConfig) {
+      return {
+        success: false,
+        error: "未配置记忆生成 API",
+        doneBatches: 0,
+        totalBatches: 0,
+        archivedCount: 0,
+        mergedCount: 0,
+      };
+    }
+
+    const [tensions, allNodes] = await Promise.all([
+      loadPalaceTensions(characterId),
+      loadPalaceNodes(characterId),
+    ]);
+
+    // 按创建时间正序排列，让相邻日期记下的重复项更容易落在同一批被一并归并
+    const activeList = tensions
+      .filter((t) => t.status === "active")
+      .slice()
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+    if (activeList.length === 0) {
+      return {
+        success: true,
+        doneBatches: 0,
+        totalBatches: 0,
+        archivedCount: 0,
+        mergedCount: 0,
+      };
+    }
+
+    const batchSize = Math.max(10, Math.min(40, opts?.batchSize ?? TENSION_REVIEW_BATCH_SIZE));
+    const totalBatches = Math.ceil(activeList.length / batchSize);
+    const targetDate = dateString(0);
+    const anchorIso = new Date().toISOString();
+    const recentContextText = allNodes
+      .slice(-24)
+      .map((n) => `[${n.date}] ${n.content}`)
+      .join("\n");
+    const charCtx = buildPalaceCharacterContext(characterId);
+    const coreMemory = await buildPalaceCoreMemoryContext(characterId);
+    const userName = getUserName(characterId);
+
+    let doneBatches = 0;
+    let archivedCount = 0;
+    let mergedCount = 0;
+
+    for (let i = 0; i < totalBatches; i++) {
+      if (opts?.shouldStop?.()) {
+        return {
+          success: true,
+          stopped: true,
+          doneBatches,
+          totalBatches,
+          archivedCount,
+          mergedCount,
+        };
+      }
+      const batch = activeList.slice(i * batchSize, (i + 1) * batchSize);
+      const out = await reviewPalaceTensionBatch({
+        characterId,
+        characterName,
+        userName,
+        targetDate,
+        anchorIso,
+        apiConfig,
+        charCtx,
+        coreMemory,
+        batch,
+        recentContextText,
+        allowDuplicateMerge: true,
+      });
+
+      if (!out.ok) {
+        return {
+          success: false,
+          error: `第 ${i + 1}/${totalBatches} 批梳理暂停（未跳过）：${out.error || "未知错误"}`,
+          doneBatches,
+          totalBatches,
+          archivedCount,
+          mergedCount,
+        };
+      }
+
+      doneBatches += 1;
+      archivedCount += out.archivedCount;
+      mergedCount += out.mergedCount;
+      await opts?.onProgress?.({ doneBatches, totalBatches, archivedCount, mergedCount });
+    }
+
+    return {
+      success: true,
+      doneBatches,
+      totalBatches,
+      archivedCount,
+      mergedCount,
+    };
+  } finally {
+    releasePalaceLock(characterId);
   }
 }

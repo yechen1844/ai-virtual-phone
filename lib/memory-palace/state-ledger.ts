@@ -9,6 +9,7 @@ import { normalizeEntityKey } from "./utils";
 
 export type StateUpdateInput = {
   action: "upsert" | "resolve" | "suspend";
+  targetId?: string;
   entity: string;
   state: string;
   affects?: string[];
@@ -42,31 +43,49 @@ export async function applyPalaceStateUpdates(
   for (const upd of updates) {
     const entity = (upd.entity || "").trim();
     const stateText = (upd.state || "").trim();
-    if (!entity) continue;
+    const targetId = (upd.targetId || "").trim();
+    if (!entity && !targetId) continue;
 
     if (upd.action === "resolve" || upd.action === "suspend") {
-      for (const cur of existing) {
-        if (cur.status !== "active") continue;
-        if (entityMatches(cur.entity, entity)) {
+      const nextStatus = upd.action === "resolve" ? "expired" : "suspended";
+      let matchedById = false;
+      if (targetId) {
+        const byId = existing.find((cur) => cur.id === targetId && cur.status === "active");
+        if (byId) {
           const next: PalaceStateItem = {
-            ...cur,
-            status: upd.action === "resolve" ? "expired" : "suspended",
+            ...byId,
+            status: nextStatus,
             updatedAt: anchorIso,
           };
           toSave.set(next.id, next);
-          cur.status = next.status;
+          byId.status = nextStatus;
+          matchedById = true;
+        }
+      }
+      if (!matchedById && entity) {
+        for (const cur of existing) {
+          if (cur.status !== "active") continue;
+          if (entityMatches(cur.entity, entity)) {
+            const next: PalaceStateItem = {
+              ...cur,
+              status: nextStatus,
+              updatedAt: anchorIso,
+            };
+            toSave.set(next.id, next);
+            cur.status = nextStatus;
+          }
         }
       }
       continue;
     }
 
-    if (!stateText) continue;
+    if (!entity || !stateText) continue;
     const newId = `pstate_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
-    // 同一实体上旧的活跃状态标记为已被新状态替代（superseded）
+    // 同一实体或指定 targetId 上旧的活跃状态标记为已被新状态替代（superseded）
     for (const cur of existing) {
       if (cur.status !== "active") continue;
-      if (entityMatches(cur.entity, entity)) {
+      if ((targetId && cur.id === targetId) || entityMatches(cur.entity, entity)) {
         const next: PalaceStateItem = {
           ...cur,
           status: "superseded",
@@ -139,7 +158,11 @@ export function findAffectingActiveStates(
       const k = normalizeEntityKey(a);
       return k.length >= 2 && compact.includes(k);
     });
-    if ((entityKey.length >= 2 && compact.includes(entityKey)) || affectsHit) {
+    const kwHit = s.triggerKeywords.some((kw) => {
+      const k = normalizeEntityKey(kw);
+      return k.length >= 2 && compact.includes(k);
+    });
+    if ((entityKey.length >= 2 && compact.includes(entityKey)) || affectsHit || kwHit) {
       hits.push(s);
     }
   }
@@ -149,6 +172,7 @@ export function findAffectingActiveStates(
 export function formatActiveStatesText(
   states: PalaceStateItem[],
   referenceIso: string = new Date().toISOString(),
+  includeMeta = false,
 ): string {
   const active = states.filter(
     (s) => s.status === "active" && (!s.validUntil || s.validUntil >= referenceIso),
@@ -158,7 +182,8 @@ export function formatActiveStatesText(
     .map((s) => {
       const until = s.validUntil ? `（约至 ${s.validUntil.slice(0, 10)}）` : "";
       const aff = s.affects.length > 0 ? `｜注意影响：${s.affects.join("、")}` : "";
-      return `- 【${s.entity}】${s.state}${until}${aff}`;
+      const meta = includeMeta ? `(id: ${s.id} | 记录于 ${s.validFrom.slice(0, 10)}) ` : "";
+      return `- ${meta}【${s.entity}】${s.state}${until}${aff}`;
     })
     .join("\n");
 }

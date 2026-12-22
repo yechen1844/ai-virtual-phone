@@ -8,7 +8,7 @@
 //   5) 投喂审计留档 + 原生镜像（仅活跃态写镜像）
 
 import { simpleLLMCallWithMediaFallback } from "../api-helpers";
-import { generateEmbedding, resolveEmbeddingModel } from "../memory-embedding";
+import { generateEmbedding, keywordOverlapRatio, resolveEmbeddingModel } from "../memory-embedding";
 import { buildMultimodalTimelineForMemory } from "../memory-multimodal";
 import { resolveAuxiliaryApiConfig } from "../settings-storage";
 import { formatTimelineEntryForSummarization, type NativeTimelineEntry } from "../short-term-assembler";
@@ -21,7 +21,7 @@ import {
   releasePalaceLock,
   updatePalaceRingBuffer,
 } from "./config";
-import { buildPalaceCharacterContext } from "./context-builder";
+import { buildPalaceCharacterContext, buildPalaceCoreMemoryContext } from "./context-builder";
 import {
   loadPalaceBoxes,
   loadPalaceEmotion,
@@ -35,13 +35,14 @@ import {
 } from "./db";
 import { assignNodeToBoxAndMaybeCompress, buildNodeLinks, type BoxActionInput } from "./event-box";
 import { pushPalaceFeedAudit } from "./feed-audit";
-import { mirrorPalaceNodeToFloat } from "./mirror";
+import { mirrorPalaceCoreToFloat, mirrorPalaceNodeToFloat } from "./mirror";
 import { DEFAULT_PALACE_PROMPTS, renderPalacePrompt } from "./prompts";
 import { applyPalaceStateUpdates, formatActiveStatesText, type StateUpdateInput } from "./state-ledger";
 import type {
   PalaceEmotionState,
   PalaceNode,
   PalaceTensionItem,
+  PalaceTensionStatus,
 } from "./types";
 import {
   capSourceMaterials,
@@ -49,12 +50,14 @@ import {
   dateFromTimestamp,
   formatLocalDateTime,
   getUserName,
+  normalizeEntityKey,
   parseJsonSafe,
 } from "./utils";
 
 type TensionUpdateInput = {
-  action: "add_worry" | "resolve_worry" | "add_hope" | "fulfill_hope" | "disappoint_hope";
-  content: string;
+  action: "add_worry" | "resolve_worry" | "add_hope" | "fulfill_hope" | "disappoint_hope" | "fade";
+  targetId?: string;
+  content?: string;
   relatedEntities?: string[];
   intensity?: number;
 };
@@ -96,51 +99,109 @@ async function applyTensionUpdates(
 ): Promise<number> {
   if (!updates || updates.length === 0) return 0;
   const existing = await loadPalaceTensions(characterId);
-  const toSave: PalaceTensionItem[] = [];
+  const toSave = new Map<string, PalaceTensionItem>();
 
   for (const upd of updates) {
     const content = (upd.content || "").trim();
-    if (!content) continue;
+    const targetId = (upd.targetId || "").trim();
     if (upd.action === "add_worry" || upd.action === "add_hope") {
+      if (!content) continue;
       const kind = upd.action === "add_worry" ? "attic" : "windowsill";
-      // 避免近似重复写入
-      const dup = existing.find(
-        (t) => t.kind === kind && t.status === "active" && (t.content.includes(content) || content.includes(t.content)),
-      );
-      if (dup) continue;
+      const normNew = normalizeEntityKey(content);
+      const dup = existing.find((t) => {
+        if (t.status !== "active") return false;
+        if (targetId && t.id === targetId) return true;
+        if (t.kind !== kind) return false;
+        const normOld = normalizeEntityKey(t.content);
+        if (normOld && normNew && (normOld.includes(normNew) || normNew.includes(normOld))) return true;
+        return keywordOverlapRatio(content, t.content) >= 0.72;
+      });
+      if (dup) {
+        const mergedEntities = Array.from(
+          new Set([
+            ...dup.relatedEntities,
+            ...(Array.isArray(upd.relatedEntities) ? upd.relatedEntities.map((x) => String(x).trim()).filter(Boolean) : []),
+          ]),
+        ).slice(0, 8);
+        const refreshed: PalaceTensionItem = {
+          ...dup,
+          relatedEntities: mergedEntities,
+          intensity: Math.max(dup.intensity, clampNum(upd.intensity, 0.1, 1, dup.intensity)),
+          updatedAt: anchorIso,
+        };
+        Object.assign(dup, refreshed);
+        toSave.set(refreshed.id, refreshed);
+        continue;
+      }
       const item: PalaceTensionItem = {
         id: `pten_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
         characterId,
         kind,
         content,
-        relatedEntities: Array.isArray(upd.relatedEntities) ? upd.relatedEntities.slice(0, 8) : [],
+        relatedEntities: Array.isArray(upd.relatedEntities)
+          ? upd.relatedEntities.map((x) => String(x).trim()).filter(Boolean).slice(0, 8)
+          : [],
         status: "active",
         intensity: clampNum(upd.intensity, 0.1, 1, 0.65),
         createdAt: anchorIso,
         updatedAt: anchorIso,
       };
-      toSave.push(item);
+      toSave.set(item.id, item);
       existing.unshift(item);
     } else {
-      const targetKind = upd.action === "resolve_worry" ? "attic" : "windowsill";
-      const targetStatus =
+      const targetStatus: PalaceTensionStatus =
         upd.action === "resolve_worry"
           ? "resolved"
           : upd.action === "fulfill_hope"
             ? "fulfilled"
-            : "disappointed";
+            : upd.action === "disappoint_hope"
+              ? "disappointed"
+              : "faded";
+      const expectedKind =
+        upd.action === "fade" ? null : upd.action === "resolve_worry" ? "attic" : "windowsill";
+
+      let matchedById = false;
+      if (targetId) {
+        const byId = existing.find((cur) => cur.id === targetId && cur.status === "active");
+        if (byId) {
+          const next: PalaceTensionItem = { ...byId, status: targetStatus, updatedAt: anchorIso };
+          byId.status = targetStatus;
+          toSave.set(next.id, next);
+          matchedById = true;
+        }
+      }
+      if (matchedById || !content) continue;
+
+      const updEntityKeys = new Set(
+        (Array.isArray(upd.relatedEntities) ? upd.relatedEntities : [])
+          .map((e) => normalizeEntityKey(String(e)))
+          .filter((k) => k.length >= 2),
+      );
+
       for (const cur of existing) {
-        if (cur.kind === targetKind && cur.status === "active") {
-          if (cur.content.includes(content) || content.includes(cur.content)) {
-            toSave.push({ ...cur, status: targetStatus, updatedAt: anchorIso });
-            cur.status = targetStatus;
-          }
+        if (cur.status !== "active") continue;
+        if (expectedKind && cur.kind !== expectedKind) continue;
+        const normCur = normalizeEntityKey(cur.content);
+        const normUpd = normalizeEntityKey(content);
+        const substrHit =
+          cur.content.includes(content) ||
+          content.includes(cur.content) ||
+          (normCur.length >= 3 && normUpd.length >= 3 && (normCur.includes(normUpd) || normUpd.includes(normCur)));
+        const kwOverlap = keywordOverlapRatio(content, cur.content);
+        const entityHit =
+          updEntityKeys.size > 0 &&
+          cur.relatedEntities.some((e) => updEntityKeys.has(normalizeEntityKey(e)));
+        if (substrHit || kwOverlap >= 0.55 || (entityHit && kwOverlap >= 0.32)) {
+          const next: PalaceTensionItem = { ...cur, status: targetStatus, updatedAt: anchorIso };
+          cur.status = targetStatus;
+          toSave.set(next.id, next);
         }
       }
     }
   }
-  if (toSave.length > 0) await savePalaceTensions(toSave);
-  return toSave.length;
+  const list = [...toSave.values()];
+  if (list.length > 0) await savePalaceTensions(list);
+  return list.length;
 }
 
 /** 处理一段给定时间线窗口并入库（实时触发与 180 天历史迁移共用）。 */
@@ -167,12 +228,14 @@ export async function extractPalaceWindow(
 
   const cfg = loadPalaceConfig();
   const charCtx = buildPalaceCharacterContext(characterId);
-  const [plates, states, boxes, emotion, existingNodes] = await Promise.all([
+  const [plates, states, boxes, emotion, existingNodes, tensions, coreMemory] = await Promise.all([
     loadPalacePlates(characterId),
     loadPalaceStates(characterId),
     loadPalaceBoxes(characterId),
     loadPalaceEmotion(characterId),
     loadPalaceNodes(characterId),
+    loadPalaceTensions(characterId),
+    buildPalaceCoreMemoryContext(characterId),
   ]);
 
   const earliest = formatLocalDateTime(entries[0].timestamp);
@@ -192,7 +255,16 @@ export async function extractPalaceWindow(
     .map((b) => `- (id: ${b.id}) 【${b.title}】${b.summary.slice(0, 100)}`)
     .join("\n");
 
-  const activeStatesText = formatActiveStatesText(states, anchorIso);
+  const activeTensionsLines = tensions
+    .filter((t) => t.status === "active")
+    .slice(0, 30)
+    .map(
+      (t) =>
+        `- (id: ${t.id} | ${t.kind === "attic" ? "阁楼牵挂" : "窗台期盼"} | 记录于 ${dateFromTimestamp(t.createdAt)}) ${t.content}`,
+    )
+    .join("\n");
+
+  const activeStatesText = formatActiveStatesText(states, anchorIso, true);
   const emotionSummary = emotion
     ? `当前心境：${emotion.moodNote}（效价 ${emotion.valence.toFixed(2)}, 唤醒 ${emotion.arousal.toFixed(2)}）`
     : "";
@@ -211,8 +283,10 @@ export async function extractPalaceWindow(
       userPersona: charCtx.userPersona,
       worldContext: charCtx.worldContext,
       platesSummary: formatPlatesBrief(plates),
+      coreMemory: coreMemory ? `【核心记忆（门牌 · 纪念日 · 岁月印象）】\n${coreMemory}` : "",
       activeStatesSummary: activeStatesText ? `【当前活跃时效状态】\n${activeStatesText}` : "",
       activeBoxesSummary: activeBoxesSummary ? `【当前活跃事件盒】\n${activeBoxesSummary}` : "",
+      activeTensionsSummary: activeTensionsLines ? `【当前活跃阁楼牵挂 & 窗台期盼】\n${activeTensionsLines}` : "",
       emotionSummary,
       events: mm.eventsText,
     },
@@ -320,6 +394,9 @@ export async function extractPalaceWindow(
     sourceEventId: firstNodeId,
     anchorIso,
   });
+  if (savedStates.length > 0) {
+    await mirrorPalaceCoreToFloat(characterId).catch(() => {});
+  }
 
   const tensionsCount = await applyTensionUpdates(characterId, parsed.tensionUpdates, anchorIso);
 

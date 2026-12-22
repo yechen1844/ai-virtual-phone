@@ -17,7 +17,7 @@ import { pushPalaceFeedAudit } from "./feed-audit";
 import { mirrorPalaceCoreToFloat } from "./mirror";
 import { DEFAULT_PALACE_PROMPTS, renderPalacePrompt } from "./prompts";
 import type { PalaceLintIssue } from "./types";
-import { dateFromTimestamp, getUserName, parseJsonSafe } from "./utils";
+import { dateFromTimestamp, dateString, getUserName, parseJsonSafe } from "./utils";
 
 type LintJson = {
   issues?: Array<Omit<PalaceLintIssue, "id">>;
@@ -51,6 +51,7 @@ export async function runPalaceMemoryLinter(
     characterName,
     getUserName(characterId),
     {
+      date: dateString(0),
       platesJson: JSON.stringify(
         plates.map((p) => ({ room: p.room, entries: p.entries.map((e) => e.text) })),
         null,
@@ -62,6 +63,7 @@ export async function runPalaceMemoryLinter(
           entity: s.entity,
           state: s.state,
           affects: s.affects,
+          validFrom: dateFromTimestamp(s.validFrom),
           validUntil: s.validUntil,
         })),
         null,
