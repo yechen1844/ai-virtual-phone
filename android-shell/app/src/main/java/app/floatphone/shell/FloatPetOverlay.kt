@@ -1207,6 +1207,9 @@ class FloatPetOverlay(
                 }
                 setPadding(dp(26), dp(10), dp(26), dp(10))
                 setOnClickListener {
+                    if (FloatAccessibilityService.floatingApps.any { it.packageName == pkg }) {
+                        FloatCompanionStore.grantGateDismissGrace(pkg, 5)
+                    }
                     hideAppGateOverlay()
                     val i = Intent(context, MainActivity::class.java).addFlags(
                         Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -1219,6 +1222,9 @@ class FloatPetOverlay(
                 setTextColor(Color.parseColor("#6B7280"))
                 setBackgroundColor(Color.TRANSPARENT)
                 setOnClickListener {
+                    if (FloatAccessibilityService.floatingApps.any { it.packageName == pkg }) {
+                        FloatCompanionStore.grantGateDismissGrace(pkg, 5)
+                    }
                     hideAppGateOverlay()
                     FloatAccessibilityService.instance?.goHome()
                 }

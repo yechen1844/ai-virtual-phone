@@ -13,6 +13,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 身旁 & 桌宠本地规则共享仓库（SharedPreferences 持久化），
@@ -184,6 +185,21 @@ object FloatCompanionStore {
     }
 
     // ── 应用约定锁定记录（packageName -> 解锁时间戳 ms） ──
+
+    // 仅用于「回到 Float / 桌面」后留出 5 秒手动关闭悬浮小屏，不计入应急放行次数
+    private val gateDismissGraceMap = ConcurrentHashMap<String, Long>()
+
+    fun grantGateDismissGrace(packageName: String, seconds: Int = 5) {
+        if (packageName.isBlank() || seconds <= 0) return
+        gateDismissGraceMap[packageName] = System.currentTimeMillis() + seconds * 1000L
+    }
+
+    private fun isInGateDismissGrace(packageName: String): Boolean {
+        val until = gateDismissGraceMap[packageName] ?: return false
+        if (until > System.currentTimeMillis()) return true
+        gateDismissGraceMap.remove(packageName)
+        return false
+    }
 
     fun getAppLocks(ctx: Context): JSONObject {
         val raw = prefs(ctx).getString(KEY_APP_LOCKS_JSON, "{}") ?: "{}"
@@ -483,10 +499,11 @@ object FloatCompanionStore {
         return Pair(false, "未在手机上找到名为「$q」的应用")
     }
 
-    /** 若当前包名在约定锁定中且未过期、且未处于应急放行期，返回锁定详情；否则返回 null */
+    /** 若当前包名在约定锁定中且未过期、且未处于应急放行期或关窗缓冲期，返回锁定详情；否则返回 null */
     fun getActiveLockFor(ctx: Context, packageName: String): JSONObject? {
         if (isProtectedPackage(ctx, packageName)) return null
         if (isInEmergencyBypass(ctx, packageName)) return null
+        if (isInGateDismissGrace(packageName)) return null
         val locks = getAppLocks(ctx)
         val info = locks.optJSONObject(packageName) ?: return null
         val unlockAt = info.optLong("unlockAt", 0L)
