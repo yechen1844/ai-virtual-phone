@@ -11,14 +11,31 @@ const MAX_ENTRIES = 60;
 const MAX_SERIALIZED_CHARS = 2 * 1024 * 1024;
 const MAX_RESPONSE_CHARS = 8000;
 
+let memoryCache: PalaceFeedAuditEntry[] | null = null;
+const entryLengthCache = new WeakMap<PalaceFeedAuditEntry, number>();
+
+function getEntryLength(entry: PalaceFeedAuditEntry): number {
+  const cached = entryLengthCache.get(entry);
+  if (cached !== undefined) return cached;
+  const len = JSON.stringify(entry).length;
+  entryLengthCache.set(entry, len);
+  return len;
+}
+
 function load(): PalaceFeedAuditEntry[] {
+  if (memoryCache !== null) return memoryCache;
   try {
     const raw = typeof window !== "undefined" ? kvGet(AUDIT_KEY) : null;
-    if (!raw) return [];
+    if (!raw) {
+      memoryCache = [];
+      return memoryCache;
+    }
     const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as PalaceFeedAuditEntry[]) : [];
+    memoryCache = Array.isArray(parsed) ? (parsed as PalaceFeedAuditEntry[]) : [];
+    return memoryCache;
   } catch {
-    return [];
+    memoryCache = [];
+    return memoryCache;
   }
 }
 
@@ -27,12 +44,13 @@ function save(entries: PalaceFeedAuditEntry[]): void {
   let chars = 2;
   for (let i = entries.length - 1; i >= 0; i -= 1) {
     const e = entries[i];
-    const len = JSON.stringify(e).length;
+    const len = getEntryLength(e);
     if (picked.length >= MAX_ENTRIES || chars + len > MAX_SERIALIZED_CHARS) break;
     picked.push(e);
     chars += len;
   }
   picked.reverse();
+  memoryCache = picked;
   try {
     kvSet(AUDIT_KEY, JSON.stringify(picked));
   } catch {
@@ -62,6 +80,7 @@ export function getPalaceFeedAudit(): PalaceFeedAuditEntry[] {
 }
 
 export function clearPalaceFeedAudit(): void {
+  memoryCache = [];
   try {
     kvRemove(AUDIT_KEY);
   } catch {

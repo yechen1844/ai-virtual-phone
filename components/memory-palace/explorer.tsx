@@ -50,7 +50,6 @@ import {
   clearPalaceRecallReceipts,
   clusterPalaceTensions,
   computePalaceMigrationDates,
-  countPalaceByCharacter,
   createPalaceCoreSnapshot,
   deletePalaceBox,
   deletePalaceCalendarAnchor,
@@ -106,7 +105,6 @@ import {
   savePalaceState,
   savePalaceTension,
   savePalaceTensions,
-  scanPalaceMissingEmbeddings,
   scanPalaceMissingDates,
   setCharacterMemoryMode,
   skipCurrentFailedDayAndContinue,
@@ -391,8 +389,10 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
     if (typeof window !== "undefined") localStorage.setItem(VIEW_STORAGE_KEY, next);
   };
 
+  const refreshInFlightRef = useRef(false);
   const refreshData = useCallback(async () => {
-    if (!characterId) return;
+    if (!characterId || refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
     setLoading(true);
     try {
       setEngineMode(getCharacterMemoryMode(characterId));
@@ -409,7 +409,6 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
         impList,
         anchList,
         snapList,
-        cnt,
       ] = await Promise.all([
         loadPalacePlates(characterId),
         loadPalaceStates(characterId),
@@ -423,8 +422,20 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
         loadPalaceImpressions(characterId),
         loadPalaceCalendarAnchors(characterId),
         loadPalaceCoreSnapshots(characterId),
-        countPalaceByCharacter(characterId),
       ]);
+      const hasEmb = (v: number[] | undefined) => Array.isArray(v) && v.length > 0;
+      const missingNodes = nList.filter(
+        (n) => n.content.trim().length > 0 && (!hasEmb(n.contentEmbedding) || !hasEmb(n.indexEmbedding)),
+      ).length;
+      const missingBoxes = bList.filter(
+        (b) => b.summary.trim().length > 0 && (!hasEmb(b.summaryEmbedding) || !hasEmb(b.indexEmbedding)),
+      ).length;
+      const missingDailies = dList.filter(
+        (d) => d.content.trim().length > 0 && (!hasEmb(d.contentEmbedding) || !hasEmb(d.indexEmbedding)),
+      ).length;
+      const missingCommunities = commList.filter(
+        (c) => `${c.title}${c.summary}`.trim().length > 0 && !hasEmb(c.embedding),
+      ).length;
       setPlates(pList);
       setStates(sList.slice().sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)));
       setBoxes(bList.slice().sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt)));
@@ -454,12 +465,28 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
             (e.sourceApp === "interview_magazine" && e.sourceDetail === "interview_shared_issue"),
         ),
       );
-      setCounts(cnt);
-      setMissingEmbStats(await scanPalaceMissingEmbeddings(characterId));
+      setCounts({
+        nodes: nList.length,
+        boxes: bList.length,
+        activeStates: sList.filter((s) => s.status === "active").length,
+        plates: pList.reduce((acc, p) => acc + p.entries.length, 0),
+        dailies: dList.length,
+        activeTensions: tList.filter((t) => t.status === "active").length,
+        impressions: impList.filter((i) => !i.foldedIntoId).length,
+        anchors: anchList.length,
+      });
+      setMissingEmbStats({
+        nodes: missingNodes,
+        boxes: missingBoxes,
+        dailies: missingDailies,
+        communities: missingCommunities,
+        total: missingNodes + missingBoxes + missingDailies + missingCommunities,
+      });
       setReceipts(loadPalaceRecallReceipts(characterId));
       setAudits(getPalaceFeedAudit().filter((a) => a.characterId === characterId));
       setMigration(getPalaceMigrationState(characterId));
     } finally {
+      refreshInFlightRef.current = false;
       setLoading(false);
     }
   }, [characterId]);
@@ -468,14 +495,19 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
     refreshData();
   }, [refreshData]);
 
-  // Poll migration progress while running & resume unfinished migration driver
+  // Poll lightweight migration progress while running; refresh full data only when a day completes or status changes
   useEffect(() => {
     if (!characterId || migration?.status !== "running") return;
     void drivePalaceMigration(characterId, characterName);
+    let lastDayIndex = getPalaceMigrationState(characterId)?.dayIndex ?? -1;
     const timer = setInterval(() => {
-      setMigration(getPalaceMigrationState(characterId));
-      void refreshData();
-    }, 3500);
+      const next = getPalaceMigrationState(characterId);
+      setMigration(next);
+      if (next && (next.dayIndex !== lastDayIndex || next.status !== "running")) {
+        lastDayIndex = next.dayIndex;
+        void refreshData();
+      }
+    }, 2000);
     return () => clearInterval(timer);
   }, [characterId, characterName, migration?.status, refreshData]);
 
