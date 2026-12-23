@@ -20,7 +20,13 @@ import { getWeekStartIso } from "./calendar-utils";
 import { getZonedWeekStartIso } from "./character-time";
 import { parseStoryResponse } from "./story-parser";
 import { STORY_PARSER_VERSION } from "./story-parser";
-import { loadStoryMessages, replaceStoryMessages, type StoryMessage } from "./story-storage";
+import {
+  getStorySessionById,
+  isExtraStorySession,
+  loadStoryMessages,
+  replaceStoryMessages,
+  type StoryMessage,
+} from "./story-storage";
 import type { ChatMessage } from "./chat-storage";
 import { MacroEngine } from "./macro-engine";
 import { recordCharacterActivity } from "./complex-memory/guard";
@@ -139,6 +145,8 @@ export async function generateStoryCompletion(
   characterId: string,
   history: StoryMessage[],
   options?: {
+    sessionId?: string;
+    excludeFromMemory?: boolean;
     sessionFoldTags?: string;
     sessionContextExcludedTags?: string;
     signal?: AbortSignal;
@@ -189,7 +197,11 @@ export async function generateStoryCompletion(
     macroEngine,
     activeTags: ["story"],
   });
-  recordCharacterActivity(characterId, character.name, 1);
+  const targetSession = options?.sessionId ? getStorySessionById(options.sessionId) : null;
+  const skipMemory = Boolean(options?.excludeFromMemory || isExtraStorySession(targetSession));
+  if (!skipMemory) {
+    recordCharacterActivity(characterId, character.name, 1);
+  }
   return {
     rawText: parsed.rawText,
     renderedText: parsed.renderedText,

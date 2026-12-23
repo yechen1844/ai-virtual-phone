@@ -6,9 +6,11 @@ import {
   BookOpenIcon,
   PaintBrushIcon,
   PaperAirplaneIcon,
+  StarIcon,
   StopIcon,
   XMarkIcon,
 } from "@heroicons/react/24/solid";
+import { StarIcon as StarOutlineIcon } from "@heroicons/react/24/outline";
 
 /* 三条粗横条的实心菜单图标，与实心图标集的笔画粗细一致 */
 function SolidMenuIcon({ size = 17 }: { size?: number }) {
@@ -48,18 +50,51 @@ import {
   renderStoryPartial,
 } from "@/lib/story-engine";
 import {
+  addStoryFavorite,
   createOrGetStorySession,
+  createStorySession,
+  deleteStoryMessage,
+  deleteStoryMessagesFrom,
+  deleteStorySession,
+  editStoryMessage,
+  forkStorySession,
+  getStorySessionById,
   hydrateStoryStorage,
+  isExtraStorySession,
+  isStoryMessageFavorited,
+  loadStoryFavorites,
   loadStoryMessages,
   loadStorySessions,
   pushStoryMessage,
-  deleteStoryMessage,
-  deleteStoryMessagesFrom,
-  editStoryMessage,
+  removeStoryFavorite,
+  removeStoryFavoriteByMessage,
+  setPrimaryMainStorySession,
+  toggleStorySessionFavorite,
+  type StoryFavoriteItem,
   type StoryMessage,
   type StorySession,
+  type StorySessionMode,
   updateStorySession,
 } from "@/lib/story-storage";
+import {
+  addFavoriteToReadingShelf,
+  addStoryToReadingShelf,
+  buildStoryExcerpt,
+  exportStoryFavoriteFile,
+  exportStorySessionFile,
+  extractCleanStoryText,
+  getStorySessionDisplayLabel,
+  type StoryExportFormat,
+  type StoryExportOptions,
+} from "@/lib/story-export";
+import {
+  StoryExportModal,
+  StoryForkModal,
+  StoryNewSessionModal,
+  StoryRenameModal,
+  StoryShelfModal,
+} from "./story-modals";
+import { loadBindingConfig, loadPresets, resolveBinding } from "@/lib/settings-storage";
 import { SessionCustomCSS } from "@/components/ui/session-custom-css";
 import { STORY_CSS_EXAMPLE } from "@/lib/css-examples";
 import { applyEditOutputRegex } from "@/lib/llm-prompt-assembler";
@@ -329,6 +364,22 @@ export function StoryApp({ onClose }: StoryAppProps) {
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [editingContent, setEditingContent] = useState("");
   const [cssModalOpen, setCssModalOpen] = useState(false);
+  const [drawerTab, setDrawerTab] = useState<"sessions" | "favorites" | "settings">("sessions");
+  const [favScopeFilter, setFavScopeFilter] = useState<"all" | "sessions" | "messages">("all");
+  const [favModeFilter, setFavModeFilter] = useState<"all" | "main" | "extra">("all");
+  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
+  const [toastText, setToastText] = useState<string | null>(null);
+  const [newSessionModalMode, setNewSessionModalMode] = useState<StorySessionMode | null>(null);
+  const [forkTarget, setForkTarget] = useState<{ messageId: string; floorNumber: number } | null>(null);
+  const [renameTarget, setRenameTarget] = useState<StorySession | null>(null);
+  const [exportModal, setExportModal] = useState<
+    { kind: "session" } | { kind: "favorite"; favorite: StoryFavoriteItem } | null
+  >(null);
+  const [shelfModal, setShelfModal] = useState<
+    { kind: "session" } | { kind: "favorite"; favorite: StoryFavoriteItem } | null
+  >(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const shellInnerRef = useRef<HTMLDivElement | null>(null);
   const mountedRef = useRef(true);
@@ -350,12 +401,106 @@ export function StoryApp({ onClose }: StoryAppProps) {
     [characters, activeCharacterId]
   );
   const sessions = loadStorySessions();
+  const characterSessions = useMemo(
+    () => sessions.filter((session) => session.characterId === activeCharacterId),
+    [sessions, activeCharacterId]
+  );
+  const mainCharacterSessions = useMemo(() => {
+    const list = characterSessions.filter((s) => !isExtraStorySession(s));
+    const roots = list.filter((s) => !s.parentSessionId || !list.some((p) => p.id === s.parentSessionId));
+    const ordered: Array<{ session: StorySession; isBranch: boolean }> = [];
+    for (const root of roots) {
+      ordered.push({ session: root, isBranch: false });
+      const children = list.filter((s) => s.rootSessionId === root.id && s.id !== root.id);
+      for (const child of children) ordered.push({ session: child, isBranch: true });
+    }
+    return ordered;
+  }, [characterSessions]);
+  const extraCharacterSessions = useMemo(() => {
+    const list = characterSessions.filter((s) => isExtraStorySession(s));
+    const idSet = new Set(list.map((s) => s.id));
+    const roots = list.filter((s) => !s.parentSessionId || !idSet.has(s.parentSessionId));
+    const ordered: Array<{ session: StorySession; isBranch: boolean }> = [];
+    for (const root of roots) {
+      ordered.push({ session: root, isBranch: false });
+      const children = list.filter((s) => s.parentSessionId && idSet.has(s.parentSessionId) && s.rootSessionId === root.id && s.id !== root.id);
+      for (const child of children) ordered.push({ session: child, isBranch: true });
+    }
+    return ordered;
+  }, [characterSessions]);
+  const branchesByMessageId = useMemo(() => {
+    const map = new Map<string, StorySession[]>();
+    for (const session of characterSessions) {
+      if (session.parentSessionId === activeSessionId && session.forkFromMessageId) {
+        const list = map.get(session.forkFromMessageId) || [];
+        list.push(session);
+        map.set(session.forkFromMessageId, list);
+      }
+    }
+    return map;
+  }, [characterSessions, activeSessionId]);
+  const allFavorites = loadStoryFavorites();
+  const filteredFavoriteSessions = useMemo(() => {
+    if (favScopeFilter === "messages") return [];
+    return sessions.filter((s) => {
+      if (!s.isFavorite) return false;
+      const extra = isExtraStorySession(s);
+      if (favModeFilter === "main" && extra) return false;
+      if (favModeFilter === "extra" && !extra) return false;
+      return true;
+    });
+  }, [sessions, favScopeFilter, favModeFilter]);
+  const filteredFavoriteMessages = useMemo(() => {
+    if (favScopeFilter === "sessions") return [];
+    return allFavorites.filter((fav) => {
+      const extra = Boolean(fav.isExtraSnapshot);
+      if (favModeFilter === "main" && extra) return false;
+      if (favModeFilter === "extra" && !extra) return false;
+      return true;
+    });
+  }, [allFavorites, favScopeFilter, favModeFilter]);
   const currentSession = useMemo(
     () => sessions.find((session) => session.id === activeSessionId) || null,
     [sessions, activeSessionId]
   );
+  const currentSessionIsExtra = isExtraStorySession(currentSession);
   const uiPrefs = currentSession?.uiPrefs || {};
   const isGenerating = Boolean(activeSessionId) && generatingSessionIds.has(activeSessionId);
+
+  const showToast = useCallback((text: string) => {
+    setToastText(text);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
+      setToastText(null);
+      toastTimerRef.current = null;
+    }, 2400);
+  }, []);
+
+  /** 结束流式预览：取消未执行的帧回调，清空累积与显示。 */
+  const clearStreamPreview = useCallback(() => {
+    if (streamParseFrameRef.current) {
+      cancelAnimationFrame(streamParseFrameRef.current);
+      streamParseFrameRef.current = 0;
+    }
+    streamAccumRef.current = "";
+    setStreamPreview(null);
+  }, []);
+
+  const selectStorySession = useCallback((session: StorySession, opts?: { closeDrawer?: boolean }) => {
+    setActiveCharacterId(session.characterId);
+    setActiveSessionId(session.id);
+    activeSessionIdRef.current = session.id;
+    setVisibleMessageCount(STORY_INITIAL_LOAD);
+    setMessages(loadStoryMessages(session.id));
+    setCustomCssDraft(session.customCSS || "");
+    setFoldTagsDraft(session.foldTags ?? "think,thinking");
+    setContextExcludedTagsDraft(session.contextExcludedTags ?? "think,thinking");
+    clearStreamPreview();
+    setActiveMessageId(null);
+    setEditingMessageId(null);
+    setStorageVersion((value) => value + 1);
+    if (opts?.closeDrawer) setDrawerOpen(false);
+  }, [clearStreamPreview]);
 
   const markGenerating = useCallback((sessionId: string, on: boolean) => {
     setGeneratingSessionIds((prev) => {
@@ -368,16 +513,6 @@ export function StoryApp({ onClose }: StoryAppProps) {
 
   /** 当前会话是否开启流式生成（按会话独立，默认关） */
   const streamEnabled = currentSession?.stream === true;
-
-  /** 结束流式预览：取消未执行的帧回调，清空累积与显示。 */
-  const clearStreamPreview = useCallback(() => {
-    if (streamParseFrameRef.current) {
-      cancelAnimationFrame(streamParseFrameRef.current);
-      streamParseFrameRef.current = 0;
-    }
-    streamAccumRef.current = "";
-    setStreamPreview(null);
-  }, []);
 
   /** 构造流式增量回调：累积原文 → rAF 节流 → 净化后显示。
    *  净化会剥掉折叠标签等配置型标签块，避免流式阶段把 <think> 原文露在气泡里。 */
@@ -406,6 +541,8 @@ export function StoryApp({ onClose }: StoryAppProps) {
         cancelAnimationFrame(streamParseFrameRef.current);
         streamParseFrameRef.current = 0;
       }
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
       if (activeSessionIdRef.current) {
         cancelStoryGenerationRun(activeSessionIdRef.current);
       }
@@ -417,32 +554,19 @@ export function StoryApp({ onClose }: StoryAppProps) {
       const initialChar = loadCharacters()[0]?.id || "";
       if (initialChar) {
         const session = createOrGetStorySession(initialChar);
-        setActiveCharacterId(initialChar);
-        setActiveSessionId(session.id);
-        activeSessionIdRef.current = session.id; // 同步更新，堵住生成完成回调的守卫空窗
-        setVisibleMessageCount(STORY_INITIAL_LOAD);
-        setMessages(loadStoryMessages(session.id));
-        setCustomCssDraft(session.customCSS || "");
-        setFoldTagsDraft(session.foldTags ?? "think,thinking");
-        setContextExcludedTagsDraft(session.contextExcludedTags ?? "think,thinking");
-        setStorageVersion((value) => value + 1);
+        selectStorySession(session);
       }
       setReady(true);
     });
-  }, []);
+  }, [selectStorySession]);
 
   useEffect(() => {
     if (!activeCharacterId) return;
+    const current = activeSessionIdRef.current ? getStorySessionById(activeSessionIdRef.current) : null;
+    if (current && current.characterId === activeCharacterId) return;
     const session = createOrGetStorySession(activeCharacterId);
-    setActiveSessionId(session.id);
-    activeSessionIdRef.current = session.id; // 同步更新，堵住生成完成回调的守卫空窗
-    setVisibleMessageCount(STORY_INITIAL_LOAD);
-    setMessages(loadStoryMessages(session.id));
-    setCustomCssDraft(session.customCSS || "");
-    setFoldTagsDraft(session.foldTags ?? "think,thinking");
-    setContextExcludedTagsDraft(session.contextExcludedTags ?? "think,thinking");
-    setStorageVersion((value) => value + 1);
-  }, [activeCharacterId]);
+    selectStorySession(session);
+  }, [activeCharacterId, selectStorySession]);
 
   // Listen for live CSS updates from 小卷
   useEffect(() => {
@@ -728,13 +852,17 @@ export function StoryApp({ onClose }: StoryAppProps) {
     const isCurrentGeneration = () => mountedRef.current && isStoryGenerationRunActive(sessionId, generationRunId);
 
     try {
+      const targetSession = getStorySessionById(sessionId) ?? currentSession;
+      const targetIsExtra = isExtraStorySession(targetSession);
       const historyForGeneration = loadStoryMessages(sessionId);
       const result = await generateStoryCompletion(characterId, historyForGeneration, {
-        sessionFoldTags: currentSession?.foldTags,
-        sessionContextExcludedTags: currentSession?.contextExcludedTags,
+        sessionId,
+        excludeFromMemory: targetIsExtra,
+        sessionFoldTags: targetSession?.foldTags,
+        sessionContextExcludedTags: targetSession?.contextExcludedTags,
         signal: generationRun.controller.signal,
-        onStreamDelta: currentSession?.stream === true
-          ? createStreamDeltaHandler(currentSession?.foldTags, isCurrentGeneration)
+        onStreamDelta: targetSession?.stream === true
+          ? createStreamDeltaHandler(targetSession?.foldTags, isCurrentGeneration)
           : undefined,
       });
       if (!isCurrentGeneration()) return;
@@ -754,7 +882,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
       setStorageVersion((value) => value + 1);
 
       const storyCharacter = characters.find((character) => character.id === characterId);
-      if (storyCharacter) {
+      if (storyCharacter && !targetIsExtra) {
         try {
           recordCharacterActivity(characterId, storyCharacter.name, 2);
         } catch (err) {
@@ -830,8 +958,8 @@ export function StoryApp({ onClose }: StoryAppProps) {
   // ── Long-press & context menu handlers ──
   function getClampedContextMenuPoint(clientX: number, clientY: number) {
     if (typeof window === "undefined") return { x: clientX, y: clientY };
-    const menuHalfWidth = 112;
-    const menuHeight = 96;
+    const menuHalfWidth = 132;
+    const menuHeight = 104;
     return {
       x: Math.min(Math.max(clientX, menuHalfWidth), window.innerWidth - menuHalfWidth),
       y: Math.min(Math.max(clientY + 12, 16), window.innerHeight - menuHeight),
@@ -922,6 +1050,259 @@ export function StoryApp({ onClose }: StoryAppProps) {
     else { fallbackCopy(); }
     setActiveMessageId(null);
   }
+
+  function resolveCurrentSummaryTag(): string {
+    try {
+      const bindings = loadBindingConfig();
+      const slot = resolveBinding(bindings, activeCharacterId, "story");
+      const presets = loadPresets();
+      const boundPreset = slot.presetId
+        ? presets.find((p) => p.id === slot.presetId)
+        : presets.find((p) => p.builtIn);
+      return boundPreset?.story_summary_tag?.trim() || "summary";
+    } catch {
+      return "summary";
+    }
+  }
+
+  function jumpToMessage(sessionId: string, messageId: string) {
+    const targetSession = getStorySessionById(sessionId);
+    if (!targetSession) {
+      showToast("原会话已被删除，仅保留收藏快照");
+      return;
+    }
+    const targetMessages = loadStoryMessages(sessionId);
+    const idx = targetMessages.findIndex((m) => m.id === messageId);
+    if (targetSession.id !== activeSessionId) {
+      selectStorySession(targetSession, { closeDrawer: true });
+    } else {
+      setDrawerOpen(false);
+    }
+    if (idx === -1) {
+      showToast("原消息已被删除，已打开原会话");
+      return;
+    }
+    const neededCount = targetMessages.length - idx;
+    setVisibleMessageCount((prev) => Math.max(prev, neededCount));
+    setHighlightedMessageId(messageId);
+    autoBottomLockRef.current = false;
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = setTimeout(() => {
+      setHighlightedMessageId(null);
+      highlightTimerRef.current = null;
+    }, 2200);
+    window.setTimeout(() => {
+      const el = scrollRef.current?.querySelector(`[data-msg-id="${messageId}"]`);
+      if (el instanceof HTMLElement) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    }, 120);
+  }
+
+  function handleToggleMessageFavorite(msg: StoryMessage) {
+    if (!currentSession) return;
+    if (isStoryMessageFavorited(msg.id)) {
+      removeStoryFavoriteByMessage(msg.id);
+      showToast("已取消收藏");
+    } else {
+      const excerpt = buildStoryExcerpt(msg, currentSession.foldTags, 180);
+      addStoryFavorite({ sessionId: currentSession.id, messageId: msg.id, excerpt });
+      showToast("已加入收藏夹");
+    }
+    setActiveMessageId(null);
+    setStorageVersion((v) => v + 1);
+  }
+
+  function handleToggleSessionFavorite(sessionId: string) {
+    const updated = toggleStorySessionFavorite(sessionId);
+    if (!updated) return;
+    showToast(updated.isFavorite ? "已收藏整段剧情" : "已取消收藏");
+    setStorageVersion((v) => v + 1);
+  }
+
+  function handleOpenFork(msgId: string) {
+    const idx = messages.findIndex((m) => m.id === msgId);
+    if (idx === -1) return;
+    setActiveMessageId(null);
+    setForkTarget({ messageId: msgId, floorNumber: idx + 1 });
+  }
+
+  function handleConfirmFork(payload: { mode: StorySessionMode; branchLabel: string }) {
+    if (!currentSession || !forkTarget) return;
+    const forked = forkStorySession(currentSession.id, forkTarget.messageId, {
+      mode: payload.mode,
+      branchLabel: payload.branchLabel,
+    });
+    setForkTarget(null);
+    if (!forked) {
+      showToast("创建分支失败");
+      return;
+    }
+    selectStorySession(forked.session);
+    showToast(payload.mode === "extra" ? "已创建番外分支（不进记忆）" : "已创建主线分支");
+  }
+
+  function handleCreateNewSession(payload: { mode: StorySessionMode; title: string; branchLabel: string }) {
+    if (!activeCharacterId) return;
+    const created = createStorySession({
+      characterId: activeCharacterId,
+      mode: payload.mode,
+      title: payload.title || undefined,
+      branchLabel: payload.branchLabel || undefined,
+      uiPrefs: currentSession?.uiPrefs,
+      foldTags: currentSession?.foldTags,
+      contextExcludedTags: currentSession?.contextExcludedTags,
+      stream: currentSession?.stream,
+      customCSS: currentSession?.customCSS,
+    });
+    setNewSessionModalMode(null);
+    selectStorySession(created, { closeDrawer: true });
+    showToast(payload.mode === "extra" ? "已新建番外（单向隔离）" : "已新建主线会话");
+  }
+
+  function handleDeleteSession(session: StorySession) {
+    if (!currentCharacter) return;
+    const label = getStorySessionDisplayLabel(session, currentCharacter.name);
+    const hasChildren = sessions.some((s) => s.parentSessionId === session.id);
+    const confirmMsg = hasChildren
+      ? `确定删除「${label}」吗？\n它的子分支会保留为独立会话，不会被连带删除；收藏快照也会保留。`
+      : `确定删除「${label}」吗？\n该会话的消息将被清空（已收藏的文字快照会保留）。`;
+    if (!window.confirm(confirmMsg)) return;
+
+    const wasActive = session.id === activeSessionId;
+    deleteStorySession(session.id);
+    const remainingForChar = loadStorySessions(session.characterId);
+    if (wasActive) {
+      if (remainingForChar.length > 0) {
+        const nextMain = remainingForChar.find((s) => !isExtraStorySession(s) && s.isPrimaryMain)
+          || remainingForChar[0];
+        selectStorySession(nextMain);
+      } else {
+        const fresh = createOrGetStorySession(session.characterId);
+        selectStorySession(fresh);
+      }
+    } else {
+      setStorageVersion((v) => v + 1);
+    }
+    showToast("已删除会话");
+  }
+
+  function handleSetPrimaryMain(session: StorySession) {
+    if (isExtraStorySession(session)) return;
+    if (!window.confirm("设为「当前主线」后，后续短期时间线、长期记忆、复杂记忆和记忆宫殿只会读取这一条主线会话。确认切换？")) {
+      return;
+    }
+    const updated = setPrimaryMainStorySession(session.id);
+    if (updated) {
+      setStorageVersion((v) => v + 1);
+      showToast("已设为当前主线");
+    }
+  }
+
+  function handleConfirmRename(payload: { title: string; branchLabel: string }) {
+    if (!renameTarget) return;
+    updateStorySession(renameTarget.id, {
+      title: payload.title || undefined,
+      branchLabel: payload.branchLabel || undefined,
+      updatedAt: renameTarget.updatedAt,
+    });
+    setRenameTarget(null);
+    setStorageVersion((v) => v + 1);
+    showToast("已保存名称");
+  }
+
+  async function handleConfirmExport(
+    format: StoryExportFormat,
+    options: Omit<StoryExportOptions, "foldTags" | "summaryTag">,
+  ) {
+    if (!exportModal || !currentCharacter) return;
+    try {
+      if (exportModal.kind === "session" && currentSession) {
+        await exportStorySessionFile({
+          characterName: currentCharacter.name,
+          userName: userIdentity?.name || "我",
+          session: currentSession,
+          messages: loadStoryMessages(currentSession.id),
+          format,
+          options: {
+            ...options,
+            foldTags: currentSession.foldTags,
+            summaryTag: resolveCurrentSummaryTag(),
+          },
+        });
+        showToast("已开始下载");
+      } else if (exportModal.kind === "favorite") {
+        const fav = exportModal.favorite;
+        const owner = characters.find((c) => c.id === fav.characterId)?.name || currentCharacter.name;
+        const liveMsg = loadStoryMessages(fav.sessionId).find((m) => m.id === fav.messageId);
+        const liveSess = getStorySessionById(fav.sessionId);
+        await exportStoryFavoriteFile({
+          characterName: owner,
+          favorite: fav,
+          rawContent: liveMsg?.rawContent,
+          foldTags: liveSess?.foldTags,
+          format: format === "json" ? "md" : format,
+        });
+        showToast("已开始下载");
+      }
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "下载失败");
+    } finally {
+      setExportModal(null);
+    }
+  }
+
+  async function handleConfirmShelf(payload: {
+    title: string;
+    companionCharacterId: string;
+    splitMode: "per_assistant" | "single";
+    excludeFoldTags: boolean;
+    includeSummary: boolean;
+  }) {
+    if (!shelfModal || !currentCharacter) return;
+    try {
+      const companionName = characters.find((c) => c.id === payload.companionCharacterId)?.name || currentCharacter.name;
+      if (shelfModal.kind === "session" && currentSession) {
+        await addStoryToReadingShelf({
+          title: payload.title,
+          author: `${userIdentity?.name || "我"} x ${currentCharacter.name}`,
+          userName: userIdentity?.name || "我",
+          characterName: currentCharacter.name,
+          companionCharacterId: payload.companionCharacterId,
+          messages: loadStoryMessages(currentSession.id),
+          splitMode: payload.splitMode,
+          excludeFoldTags: payload.excludeFoldTags,
+          foldTags: currentSession.foldTags,
+          includeSummary: payload.includeSummary,
+          summaryTag: resolveCurrentSummaryTag(),
+        });
+        showToast(`已加入共读书架，默认陪伴：${companionName}`);
+      } else if (shelfModal.kind === "favorite") {
+        const fav = shelfModal.favorite;
+        const owner = characters.find((c) => c.id === fav.characterId)?.name || currentCharacter.name;
+        const liveMsg = loadStoryMessages(fav.sessionId).find((m) => m.id === fav.messageId);
+        const liveSess = getStorySessionById(fav.sessionId);
+        const content = liveMsg
+          ? extractCleanStoryText(liveMsg.rawContent, {
+            excludeFoldTags: true,
+            foldTags: liveSess?.foldTags,
+            includeSummary: false,
+          })
+          : fav.excerpt;
+        await addFavoriteToReadingShelf({
+          title: payload.title,
+          author: `${userIdentity?.name || "我"} x ${owner}`,
+          companionCharacterId: payload.companionCharacterId,
+          content,
+        });
+        showToast(`已加入共读书架，默认陪伴：${companionName}`);
+      }
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "加入书架失败");
+    } finally {
+      setShelfModal(null);
+    }
+  }
   async function handleStoryRetry(msgId: string) {
     const msgIndex = messages.findIndex(m => m.id === msgId);
     if (msgIndex === -1) return;
@@ -949,12 +1330,16 @@ export function StoryApp({ onClose }: StoryAppProps) {
     const generationRunId = generationRun.runId;
     const isCurrentGeneration = () => mountedRef.current && isStoryGenerationRunActive(sessionId, generationRunId);
     try {
+      const targetSession = getStorySessionById(sessionId) ?? currentSession;
+      const targetIsExtra = isExtraStorySession(targetSession);
       const result = await generateStoryCompletion(characterId, contextMessages, {
-        sessionFoldTags: currentSession?.foldTags,
-        sessionContextExcludedTags: currentSession?.contextExcludedTags,
+        sessionId,
+        excludeFromMemory: targetIsExtra,
+        sessionFoldTags: targetSession?.foldTags,
+        sessionContextExcludedTags: targetSession?.contextExcludedTags,
         signal: generationRun.controller.signal,
-        onStreamDelta: currentSession?.stream === true
-          ? createStreamDeltaHandler(currentSession?.foldTags, isCurrentGeneration)
+        onStreamDelta: targetSession?.stream === true
+          ? createStreamDeltaHandler(targetSession?.foldTags, isCurrentGeneration)
           : undefined,
       });
       if (!isCurrentGeneration()) return;
@@ -1047,110 +1432,464 @@ export function StoryApp({ onClose }: StoryAppProps) {
 
       {drawerOpen ? <div className="story-drawer-overlay" onClick={() => setDrawerOpen(false)} /> : null}
       <aside className="story-drawer" style={{ transform: drawerOpen ? "translateX(0)" : "translateX(106%)", transition: "transform 220ms ease" }}>
-        <div className="story-drawer-section">
-          <div className="story-drawer-eyebrow">剧情角色</div>
-          <div className="story-character-list">
-            {characters.map((character) => (
-              <button
-                key={character.id}
-                className="story-character-chip"
-                data-active={character.id === activeCharacterId ? "true" : undefined}
-                onClick={() => {
-                  setActiveCharacterId(character.id);
-                  setDrawerOpen(false);
-                }}
-              >
-                <Avatar src={character.avatar || undefined} name={character.name} size="lg" />
-                <span className="story-character-name">{character.name}</span>
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="story-drawer-section">
-          <div className="story-drawer-eyebrow">显示选项</div>
-          <div style={{ padding: "10px 0", borderBottom: "1px solid var(--c-story-drawer-border, rgba(124, 104, 68, 0.08))" }}>
-            <label style={{ fontSize: "calc(13px*var(--app-text-scale,1))", color: "var(--c-story-sub, rgba(95, 82, 61, 0.72))", display: "block", marginBottom: 6 }}>
-              折叠标签
-            </label>
-            <input
-              type="text"
-              value={foldTagsDraft}
-              onChange={(e) => setFoldTagsDraft(e.target.value)}
-              onBlur={() => applySessionUpdates({ foldTags: foldTagsDraft.trim() || undefined })}
-              placeholder="think,thinking"
-              style={{
-                width: "100%", boxSizing: "border-box",
-                padding: "8px 12px", borderRadius: 0,
-                border: "none", boxShadow: "inset 0 1px 3px rgba(0,0,0,0.06)",
-                background: "var(--c-story-css-box-bg, rgba(255, 251, 246, 0.88))",
-                color: "var(--c-story-text, #4b4335)",
-                fontSize: "calc(13px*var(--app-text-scale,1))", lineHeight: 1.6, fontFamily: "inherit",
-              }}
-            />
-            <div style={{ fontSize: "calc(11px*var(--app-text-scale,1))", marginTop: 4, color: "var(--c-story-sub, rgba(95, 82, 61, 0.72))" }}>
-              逗号分隔标签名，如 think,thinking,reasoning
-            </div>
-          </div>
-          <div style={{ padding: "10px 0", borderBottom: "1px solid var(--c-story-drawer-border, rgba(124, 104, 68, 0.08))" }}>
-            <label style={{ fontSize: "calc(13px*var(--app-text-scale,1))", color: "var(--c-story-sub, rgba(95, 82, 61, 0.72))", display: "block", marginBottom: 6 }}>
-              不进上下文标签
-            </label>
-            <input
-              type="text"
-              value={contextExcludedTagsDraft}
-              onChange={(e) => setContextExcludedTagsDraft(e.target.value)}
-              onBlur={() => applySessionUpdates({ contextExcludedTags: contextExcludedTagsDraft.trim() || undefined })}
-              placeholder="think,thinking"
-              style={{
-                width: "100%", boxSizing: "border-box",
-                padding: "8px 12px", borderRadius: 0,
-                border: "none", boxShadow: "inset 0 1px 3px rgba(0,0,0,0.06)",
-                background: "var(--c-story-css-box-bg, rgba(255, 251, 246, 0.88))",
-                color: "var(--c-story-text, #4b4335)",
-                fontSize: "calc(13px*var(--app-text-scale,1))", lineHeight: 1.6, fontFamily: "inherit",
-              }}
-            />
-            <div style={{ fontSize: "calc(11px*var(--app-text-scale,1))", marginTop: 4, color: "var(--c-story-sub, rgba(95, 82, 61, 0.72))" }}>
-              默认 think,thinking；影响后续生成上下文，不影响显示与保存
-            </div>
-          </div>
-        </div>
-
-        <div className="story-drawer-section">
-          <div className="story-drawer-eyebrow">生成</div>
+        <div className="story-drawer-tabs" role="tablist" aria-label="剧情侧栏">
           <button
             type="button"
-            className="story-tool-btn"
-            data-active={streamEnabled ? "true" : undefined}
-            aria-pressed={streamEnabled}
-            onClick={() => applySessionUpdates({ stream: !streamEnabled })}
+            className="story-drawer-tab"
+            data-active={drawerTab === "sessions" ? "true" : undefined}
+            onClick={() => setDrawerTab("sessions")}
           >
-            流式生成：{streamEnabled ? "开" : "关"}
+            会话分支
           </button>
-          <div style={{ fontSize: "calc(11px*var(--app-text-scale,1))", marginTop: 6, lineHeight: 1.6, color: "var(--c-story-sub, rgba(95, 82, 61, 0.72))" }}>
-            开启后剧情正文边生成边显示，可随时中断；关闭则整段生成后一次出现
-          </div>
+          <button
+            type="button"
+            className="story-drawer-tab"
+            data-active={drawerTab === "favorites" ? "true" : undefined}
+            onClick={() => setDrawerTab("favorites")}
+          >
+            收藏夹
+          </button>
+          <button
+            type="button"
+            className="story-drawer-tab"
+            data-active={drawerTab === "settings" ? "true" : undefined}
+            onClick={() => setDrawerTab("settings")}
+          >
+            设置
+          </button>
         </div>
 
-        <div className="story-drawer-section">
-          <div className="story-drawer-eyebrow">工具</div>
-          <button
-            className="story-tool-btn"
-            onClick={() => {
-              try {
-                const rebuilt = rebuildStorySessionRenderCache(activeCharacterId, currentSession.id, { sessionFoldTags: currentSession.foldTags });
-                setMessages(rebuilt);
-                setStorageVersion((value) => value + 1);
-                alert(`缓存重建完成，${rebuilt.length} 条消息已更新`);
-              } catch (error) {
-                alert(error instanceof Error ? error.message : "缓存重建失败，请检查 API 绑定配置");
-              }
-            }}
-          >
-            重建渲染缓存
-          </button>
-        </div>
+        {drawerTab === "sessions" ? (
+          <>
+            <div className="story-drawer-section">
+              <div className="story-drawer-eyebrow">剧情角色</div>
+              <div className="story-character-list">
+                {characters.map((character) => (
+                  <button
+                    key={character.id}
+                    className="story-character-chip"
+                    data-active={character.id === activeCharacterId ? "true" : undefined}
+                    onClick={() => {
+                      setActiveCharacterId(character.id);
+                    }}
+                  >
+                    <Avatar src={character.avatar || undefined} name={character.name} size="lg" />
+                    <span className="story-character-name">{character.name}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="story-drawer-section">
+              <div className="story-drawer-eyebrow">会话与分支</div>
+              <div className="story-session-create-row">
+                <button
+                  type="button"
+                  className="story-session-create-btn"
+                  data-extra="true"
+                  onClick={() => setNewSessionModalMode("extra")}
+                >
+                  + 新建番外
+                </button>
+                <button
+                  type="button"
+                  className="story-session-create-btn"
+                  onClick={() => setNewSessionModalMode("main")}
+                >
+                  + 新建主线
+                </button>
+              </div>
+
+              <div className="story-session-group-label">主线</div>
+              <div className="story-session-list">
+                {mainCharacterSessions.map(({ session, isBranch }) => {
+                  const active = session.id === activeSessionId;
+                  const label = getStorySessionDisplayLabel(session, currentCharacter.name);
+                  return (
+                    <div
+                      key={session.id}
+                      className="story-session-item"
+                      data-active={active ? "true" : undefined}
+                      data-branch={isBranch ? "true" : undefined}
+                      onClick={() => selectStorySession(session, { closeDrawer: true })}
+                    >
+                      <div className="story-session-item-top">
+                        <span className="story-session-item-title">{label}</span>
+                        {session.isPrimaryMain ? (
+                          <span className="story-mode-badge">当前主线</span>
+                        ) : isBranch ? (
+                          <span className="story-mode-badge">分支</span>
+                        ) : null}
+                      </div>
+                      <div className="story-session-item-preview">
+                        {session.lastMessagePreview || "还没有消息"}
+                      </div>
+                      <div className="story-session-item-actions" onClick={(e) => e.stopPropagation()}>
+                        {!session.isPrimaryMain ? (
+                          <button
+                            type="button"
+                            className="story-mini-action"
+                            onClick={() => handleSetPrimaryMain(session)}
+                          >
+                            设为当前主线
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="story-mini-action"
+                          data-active={session.isFavorite ? "true" : undefined}
+                          onClick={() => handleToggleSessionFavorite(session.id)}
+                        >
+                          {session.isFavorite ? "已收藏" : "收藏"}
+                        </button>
+                        <button
+                          type="button"
+                          className="story-mini-action"
+                          onClick={() => setRenameTarget(session)}
+                        >
+                          重命名
+                        </button>
+                        <button
+                          type="button"
+                          className="story-mini-action"
+                          data-danger="true"
+                          onClick={() => handleDeleteSession(session)}
+                        >
+                          删除
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="story-session-group-label" style={{ marginTop: 18 }}>番外（单向隔离）</div>
+              <div className="story-session-group-note">
+                可读取主线记忆与本分支上下文；绝不进入长期记忆、记忆宫殿或复杂记忆。
+              </div>
+              {extraCharacterSessions.length === 0 ? (
+                <div className="story-session-group-note" style={{ marginTop: 2 }}>
+                  还没有番外，点上方「+ 新建番外」或在任意消息长按「开分支」。
+                </div>
+              ) : (
+                <div className="story-session-list">
+                  {extraCharacterSessions.map(({ session, isBranch }) => {
+                    const active = session.id === activeSessionId;
+                    const label = getStorySessionDisplayLabel(session, currentCharacter.name);
+                    return (
+                      <div
+                        key={session.id}
+                        className="story-session-item"
+                        data-active={active ? "true" : undefined}
+                        data-extra="true"
+                        data-branch={isBranch ? "true" : undefined}
+                        onClick={() => selectStorySession(session, { closeDrawer: true })}
+                      >
+                        <div className="story-session-item-top">
+                          <span className="story-session-item-title">{label}</span>
+                          <span className="story-mode-badge" data-mode="extra">
+                            {isBranch ? "番外分支" : "番外"}
+                          </span>
+                        </div>
+                        <div className="story-session-item-preview">
+                          {session.lastMessagePreview || "还没有消息"}
+                        </div>
+                        <div className="story-session-item-actions" onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            className="story-mini-action"
+                            data-active={session.isFavorite ? "true" : undefined}
+                            onClick={() => handleToggleSessionFavorite(session.id)}
+                          >
+                            {session.isFavorite ? "已收藏" : "收藏"}
+                          </button>
+                          <button
+                            type="button"
+                            className="story-mini-action"
+                            onClick={() => setRenameTarget(session)}
+                          >
+                            重命名
+                          </button>
+                          <button
+                            type="button"
+                            className="story-mini-action"
+                            data-danger="true"
+                            onClick={() => handleDeleteSession(session)}
+                          >
+                            删除
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="story-drawer-section">
+              <div className="story-drawer-eyebrow">导出与共读</div>
+              <div className="story-drawer-btn-grid">
+                <button
+                  type="button"
+                  className="story-tool-btn"
+                  onClick={() => { setExportModal({ kind: "session" }); setDrawerOpen(false); }}
+                >
+                  下载当前剧情
+                </button>
+                <button
+                  type="button"
+                  className="story-tool-btn"
+                  onClick={() => { setShelfModal({ kind: "session" }); setDrawerOpen(false); }}
+                >
+                  加入共读书架
+                </button>
+              </div>
+            </div>
+          </>
+        ) : drawerTab === "favorites" ? (
+          <div className="story-drawer-section">
+            <div className="story-drawer-eyebrow">收藏夹</div>
+            <div className="story-fav-filters">
+              {(["all", "sessions", "messages"] as const).map((scope) => (
+                <button
+                  key={scope}
+                  type="button"
+                  className="story-mini-action"
+                  data-active={favScopeFilter === scope ? "true" : undefined}
+                  onClick={() => setFavScopeFilter(scope)}
+                >
+                  {scope === "all" ? "全部" : scope === "sessions" ? "整篇" : "片段"}
+                </button>
+              ))}
+              {(["all", "main", "extra"] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  className="story-mini-action"
+                  data-active={favModeFilter === mode ? "true" : undefined}
+                  onClick={() => setFavModeFilter(mode)}
+                >
+                  {mode === "all" ? "不限模式" : mode === "main" ? "主线" : "番外"}
+                </button>
+              ))}
+            </div>
+
+            {filteredFavoriteSessions.length === 0 && filteredFavoriteMessages.length === 0 ? (
+              <div className="story-session-group-note" style={{ marginTop: 8 }}>
+                暂无收藏。可点右上角星标收藏整篇，或长按任意消息收藏精彩片段。
+              </div>
+            ) : (
+              <div className="story-session-list">
+                {filteredFavoriteSessions.map((session) => {
+                  const ownerName = characters.find((c) => c.id === session.characterId)?.name || "角色";
+                  const extra = isExtraStorySession(session);
+                  return (
+                    <div
+                      key={`fav_sess_${session.id}`}
+                      className="story-fav-card"
+                      onClick={() => selectStorySession(session, { closeDrawer: true })}
+                    >
+                      <div className="story-session-item-top">
+                        <span className="story-session-item-title">
+                          {getStorySessionDisplayLabel(session, ownerName)}
+                        </span>
+                        <span className="story-mode-badge" data-mode={extra ? "extra" : undefined}>
+                          {extra ? "整篇番外" : "整篇主线"}
+                        </span>
+                      </div>
+                      <div className="story-session-item-preview">
+                        {session.lastMessagePreview || "还没有消息"}
+                      </div>
+                      <div className="story-session-item-actions" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          className="story-mini-action"
+                          onClick={() => { selectStorySession(session, { closeDrawer: true }); setExportModal({ kind: "session" }); }}
+                        >
+                          下载
+                        </button>
+                        <button
+                          type="button"
+                          className="story-mini-action"
+                          onClick={() => { selectStorySession(session, { closeDrawer: true }); setShelfModal({ kind: "session" }); }}
+                        >
+                          共读
+                        </button>
+                        <button
+                          type="button"
+                          className="story-mini-action"
+                          data-danger="true"
+                          onClick={() => handleToggleSessionFavorite(session.id)}
+                        >
+                          取消收藏
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {filteredFavoriteMessages.map((fav) => {
+                  const ownerName = characters.find((c) => c.id === fav.characterId)?.name || "角色";
+                  const liveSession = getStorySessionById(fav.sessionId);
+                  const liveExists = Boolean(liveSession && loadStoryMessages(fav.sessionId).some((m) => m.id === fav.messageId));
+                  return (
+                    <div
+                      key={fav.id}
+                      className="story-fav-card"
+                      onClick={() => jumpToMessage(fav.sessionId, fav.messageId)}
+                    >
+                      <div className="story-session-item-top">
+                        <span className="story-session-item-title">{ownerName}</span>
+                        <span className="story-mode-badge" data-mode={fav.isExtraSnapshot ? "extra" : undefined}>
+                          {fav.isExtraSnapshot ? "番外片段" : "主线片段"}
+                        </span>
+                      </div>
+                      <div className="story-fav-excerpt">{fav.excerpt}</div>
+                      {!liveExists ? (
+                        <div className="story-session-group-note" style={{ margin: 0 }}>原消息已删除，当前显示收藏快照</div>
+                      ) : null}
+                      <div className="story-session-item-actions" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          className="story-mini-action"
+                          onClick={() => { setExportModal({ kind: "favorite", favorite: fav }); setDrawerOpen(false); }}
+                        >
+                          下载
+                        </button>
+                        <button
+                          type="button"
+                          className="story-mini-action"
+                          onClick={() => { setShelfModal({ kind: "favorite", favorite: fav }); setDrawerOpen(false); }}
+                        >
+                          共读
+                        </button>
+                        <button
+                          type="button"
+                          className="story-mini-action"
+                          data-danger="true"
+                          onClick={() => {
+                            removeStoryFavorite(fav.id);
+                            setStorageVersion((v) => v + 1);
+                            showToast("已移除收藏");
+                          }}
+                        >
+                          移除
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        ) : (
+          <>
+            <div className="story-drawer-section">
+              <div className="story-drawer-eyebrow">显示选项</div>
+              <div style={{ padding: "10px 0", borderBottom: "1px solid var(--c-story-drawer-border, rgba(124, 104, 68, 0.08))" }}>
+                <label style={{ fontSize: "calc(13px*var(--app-text-scale,1))", color: "var(--c-story-sub, rgba(95, 82, 61, 0.72))", display: "block", marginBottom: 6 }}>
+                  折叠标签
+                </label>
+                <input
+                  type="text"
+                  value={foldTagsDraft}
+                  onChange={(e) => setFoldTagsDraft(e.target.value)}
+                  onBlur={() => applySessionUpdates({ foldTags: foldTagsDraft.trim() || undefined })}
+                  placeholder="think,thinking"
+                  style={{
+                    width: "100%", boxSizing: "border-box",
+                    padding: "8px 12px", borderRadius: 0,
+                    border: "none", boxShadow: "inset 0 1px 3px rgba(0,0,0,0.06)",
+                    background: "var(--c-story-css-box-bg, rgba(255, 251, 246, 0.88))",
+                    color: "var(--c-story-text, #4b4335)",
+                    fontSize: "calc(13px*var(--app-text-scale,1))", lineHeight: 1.6, fontFamily: "inherit",
+                  }}
+                />
+                <div style={{ fontSize: "calc(11px*var(--app-text-scale,1))", marginTop: 4, color: "var(--c-story-sub, rgba(95, 82, 61, 0.72))" }}>
+                  逗号分隔标签名，如 think,thinking,reasoning
+                </div>
+              </div>
+              <div style={{ padding: "10px 0", borderBottom: "1px solid var(--c-story-drawer-border, rgba(124, 104, 68, 0.08))" }}>
+                <label style={{ fontSize: "calc(13px*var(--app-text-scale,1))", color: "var(--c-story-sub, rgba(95, 82, 61, 0.72))", display: "block", marginBottom: 6 }}>
+                  不进上下文标签
+                </label>
+                <input
+                  type="text"
+                  value={contextExcludedTagsDraft}
+                  onChange={(e) => setContextExcludedTagsDraft(e.target.value)}
+                  onBlur={() => applySessionUpdates({ contextExcludedTags: contextExcludedTagsDraft.trim() || undefined })}
+                  placeholder="think,thinking"
+                  style={{
+                    width: "100%", boxSizing: "border-box",
+                    padding: "8px 12px", borderRadius: 0,
+                    border: "none", boxShadow: "inset 0 1px 3px rgba(0,0,0,0.06)",
+                    background: "var(--c-story-css-box-bg, rgba(255, 251, 246, 0.88))",
+                    color: "var(--c-story-text, #4b4335)",
+                    fontSize: "calc(13px*var(--app-text-scale,1))", lineHeight: 1.6, fontFamily: "inherit",
+                  }}
+                />
+                <div style={{ fontSize: "calc(11px*var(--app-text-scale,1))", marginTop: 4, color: "var(--c-story-sub, rgba(95, 82, 61, 0.72))" }}>
+                  默认 think,thinking；影响后续生成上下文，不影响显示与保存
+                </div>
+              </div>
+            </div>
+
+            <div className="story-drawer-section">
+              <div className="story-drawer-eyebrow">生成</div>
+              <button
+                type="button"
+                className="story-tool-btn"
+                data-active={streamEnabled ? "true" : undefined}
+                aria-pressed={streamEnabled}
+                onClick={() => applySessionUpdates({ stream: !streamEnabled })}
+              >
+                流式生成：{streamEnabled ? "开" : "关"}
+              </button>
+              <div style={{ fontSize: "calc(11px*var(--app-text-scale,1))", marginTop: 6, lineHeight: 1.6, color: "var(--c-story-sub, rgba(95, 82, 61, 0.72))" }}>
+                开启后剧情正文边生成边显示，可随时中断；关闭则整段生成后一次出现
+              </div>
+            </div>
+
+            <div className="story-drawer-section">
+              <div className="story-drawer-eyebrow">导出与共读</div>
+              <div className="story-drawer-btn-grid">
+                <button
+                  type="button"
+                  className="story-tool-btn"
+                  onClick={() => { setExportModal({ kind: "session" }); setDrawerOpen(false); }}
+                >
+                  下载当前剧情
+                </button>
+                <button
+                  type="button"
+                  className="story-tool-btn"
+                  onClick={() => { setShelfModal({ kind: "session" }); setDrawerOpen(false); }}
+                >
+                  加入共读书架
+                </button>
+              </div>
+            </div>
+
+            <div className="story-drawer-section">
+              <div className="story-drawer-eyebrow">工具</div>
+              <button
+                className="story-tool-btn"
+                onClick={() => {
+                  try {
+                    const rebuilt = rebuildStorySessionRenderCache(activeCharacterId, currentSession.id, { sessionFoldTags: currentSession.foldTags });
+                    setMessages(rebuilt);
+                    setStorageVersion((value) => value + 1);
+                    alert(`缓存重建完成，${rebuilt.length} 条消息已更新`);
+                  } catch (error) {
+                    alert(error instanceof Error ? error.message : "缓存重建失败，请检查 API 绑定配置");
+                  }
+                }}
+              >
+                重建渲染缓存
+              </button>
+            </div>
+          </>
+        )}
       </aside>
 
       <div className="story-shell-inner" ref={shellInnerRef}>
@@ -1164,8 +1903,24 @@ export function StoryApp({ onClose }: StoryAppProps) {
                 <SolidBackIcon size={16} />
               </button>
             </div>
-            <div className="story-header-center">Story</div>
+            <div className="story-header-center">
+              <div className="story-header-title-stack">
+                <span>Story</span>
+                <span className="story-mode-badge" data-mode={currentSessionIsExtra ? "extra" : undefined}>
+                  {currentSessionIsExtra ? "番外 · 不进记忆" : currentSession.isPrimaryMain ? "主线" : "主线分支"}
+                </span>
+              </div>
+            </div>
             <div className="story-header-right" style={{ gap: 8 }}>
+              <button
+                className="story-top-btn"
+                data-active={currentSession.isFavorite ? "true" : undefined}
+                onClick={() => handleToggleSessionFavorite(currentSession.id)}
+                aria-label={currentSession.isFavorite ? "取消收藏整篇" : "收藏整篇剧情"}
+                title={currentSession.isFavorite ? "取消收藏整篇" : "收藏整篇剧情"}
+              >
+                {currentSession.isFavorite ? <StarIcon width={16} height={16} /> : <StarOutlineIcon width={16} height={16} />}
+              </button>
               <button className="story-top-btn" onClick={() => setCssModalOpen(true)} aria-label="页面样式">
                 <PaintBrushIcon width={16} height={16} />
               </button>
@@ -1203,13 +1958,24 @@ export function StoryApp({ onClose }: StoryAppProps) {
                   )}
                 </div>
                 <div className="story-meta-body">
-                  <div className="story-meta-title">本次阅读：《 {currentCharacter.name} 》</div>
+                  <div className="story-meta-title">
+                    本次阅读：《 {getStorySessionDisplayLabel(currentSession, currentCharacter.name)} 》
+                  </div>
                   <div className="story-meta-tags">
                     {userIdentity?.name || "我"} x {currentCharacter.name}
                   </div>
+                  <div className="story-meta-badges">
+                    <span className="story-mode-badge" data-mode={currentSessionIsExtra ? "extra" : undefined}>
+                      {currentSessionIsExtra ? "番外 · 单向隔离（不进记忆）" : currentSession.isPrimaryMain ? "当前主线" : "主线分支"}
+                    </span>
+                    {currentSession.branchLabel ? (
+                      <span className="story-mode-badge">{currentSession.branchLabel}</span>
+                    ) : null}
+                  </div>
                   <div className="story-meta-desc">
-                    {/* Character type might not have description, so we use a stylized default text */}
-                    “有些故事，在开始之前就已经写好了结局。”
+                    {currentSessionIsExtra
+                      ? "“本篇为番外，可以看到主线记忆与本分支上下文，但不会写入任何长期记忆或其他 App。”"
+                      : "“有些故事，在开始之前就已经写好了结局。”"}
                   </div>
                 </div>
               </div>
@@ -1248,11 +2014,15 @@ export function StoryApp({ onClose }: StoryAppProps) {
                     : message.role === "assistant"
                       ? (currentCharacter.avatar || undefined)
                       : undefined;
+                  const isFav = isStoryMessageFavorited(message.id);
+                  const forkedBranches = branchesByMessageId.get(message.id) || [];
                   return (
                     <article
                       key={message.id}
                       className="story-row"
                       data-role={message.role}
+                      data-msg-id={message.id}
+                      data-highlight={highlightedMessageId === message.id ? "true" : undefined}
                       onPointerDown={(e) => handleMsgPointerDown(e, message.id)}
                       onPointerMove={handleMsgPointerMove}
                       onPointerUp={handleMsgPointerUp}
@@ -1270,7 +2040,10 @@ export function StoryApp({ onClose }: StoryAppProps) {
                           </div>
                           <div className="story-msg-meta">
                             <span className="story-msg-name">{speakerName}</span>
-                            <span className="story-msg-time">{formatStoryTime(message.createdAt)}</span>
+                            <span className="story-msg-time">
+                              {formatStoryTime(message.createdAt)}
+                              {isFav ? <span className="story-fav-tag"> · 已收藏</span> : null}
+                            </span>
                           </div>
                         </div>
                       ) : null}
@@ -1308,6 +2081,27 @@ export function StoryApp({ onClose }: StoryAppProps) {
                             />
                           )}
                         </div>
+                        {forkedBranches.length > 0 ? (
+                          <div className="story-branch-chips">
+                            {forkedBranches.map((branch) => {
+                              const extra = isExtraStorySession(branch);
+                              return (
+                                <button
+                                  key={branch.id}
+                                  type="button"
+                                  className="story-branch-chip"
+                                  data-extra={extra ? "true" : undefined}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    selectStorySession(branch);
+                                  }}
+                                >
+                                  分支：{branch.branchLabel || (extra ? "番外" : "主线")}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : null}
                         {activeMessageId === message.id && (() => {
                           const menu = (
                             <div
@@ -1323,8 +2117,12 @@ export function StoryApp({ onClose }: StoryAppProps) {
                                 )}
                               </div>
                               <div style={{ display: "flex" }}>
+                                <button onClick={() => handleOpenFork(message.id)} className="story-ctx-btn">开分支</button>
+                                <button onClick={() => handleToggleMessageFavorite(message)} className="story-ctx-btn">
+                                  {isFav ? "取消收藏" : "收藏"}
+                                </button>
                                 <button onClick={() => handleStoryDelete(message.id)} className="story-ctx-btn story-ctx-btn-danger">删除</button>
-                                <button onClick={() => handleStoryDeleteFrom(message.id)} className="story-ctx-btn story-ctx-btn-danger">删除以下</button>
+                                <button onClick={() => handleStoryDeleteFrom(message.id)} className="story-ctx-btn story-ctx-btn-danger">删以下</button>
                               </div>
                               <div className="story-ctx-triangle" />
                             </div>
@@ -1485,6 +2283,68 @@ export function StoryApp({ onClose }: StoryAppProps) {
           </div>
         </div>
       )}
+
+      {newSessionModalMode ? (
+        <StoryNewSessionModal
+          defaultMode={newSessionModalMode}
+          onClose={() => setNewSessionModalMode(null)}
+          onConfirm={handleCreateNewSession}
+        />
+      ) : null}
+
+      {forkTarget ? (
+        <StoryForkModal
+          sourceIsExtra={currentSessionIsExtra}
+          defaultLabel={currentSessionIsExtra ? `番外分支 #${forkTarget.floorNumber}` : `分支 #${forkTarget.floorNumber}`}
+          floorNumber={forkTarget.floorNumber}
+          onClose={() => setForkTarget(null)}
+          onConfirm={handleConfirmFork}
+        />
+      ) : null}
+
+      {renameTarget ? (
+        <StoryRenameModal
+          initialTitle={renameTarget.title || ""}
+          initialBranchLabel={renameTarget.branchLabel || ""}
+          onClose={() => setRenameTarget(null)}
+          onConfirm={handleConfirmRename}
+        />
+      ) : null}
+
+      {exportModal ? (
+        <StoryExportModal
+          sessionLabel={
+            exportModal.kind === "session"
+              ? getStorySessionDisplayLabel(currentSession, currentCharacter.name)
+              : (characters.find((c) => c.id === exportModal.favorite.characterId)?.name || currentCharacter.name)
+          }
+          messageCount={messages.length}
+          favoriteOnly={exportModal.kind === "favorite"}
+          onClose={() => setExportModal(null)}
+          onConfirm={(format, options) => { void handleConfirmExport(format, options); }}
+        />
+      ) : null}
+
+      {shelfModal ? (
+        <StoryShelfModal
+          defaultTitle={
+            shelfModal.kind === "session"
+              ? getStorySessionDisplayLabel(currentSession, currentCharacter.name)
+              : `${characters.find((c) => c.id === shelfModal.favorite.characterId)?.name || currentCharacter.name} · 收藏片段`
+          }
+          defaultCompanionId={
+            shelfModal.kind === "session"
+              ? currentCharacter.id
+              : shelfModal.favorite.characterId
+          }
+          characters={characters.map((c) => ({ id: c.id, name: c.name }))}
+          isFavoriteExcerpt={shelfModal.kind === "favorite"}
+          onClose={() => setShelfModal(null)}
+          onConfirm={(payload) => { void handleConfirmShelf(payload); }}
+        />
+      ) : null}
+
+      {toastText ? <div className="story-toast" role="status">{toastText}</div> : null}
     </div>
   );
 }

@@ -1938,7 +1938,10 @@ async function resolveStorySession(sessionName: string | undefined, ctx: MascotT
     const charNameById = new Map(chars.map((c) => [c.id, c.name || ""]));
 
     const buildDisplayName = (s: typeof sessions[number]): string => {
-        return s.title || charNameById.get((s as Record<string, unknown>).characterId as string || "") || s.id;
+        const base = s.title || charNameById.get((s as Record<string, unknown>).characterId as string || "") || s.id;
+        const modeTag = s.mode === "extra" || s.excludeFromMemory ? "番外" : "";
+        const branchTag = s.branchLabel || "";
+        return [base, modeTag, branchTag].filter(Boolean).join(" · ");
     };
 
     if (sessionName) {
