@@ -831,79 +831,70 @@ class KeepAliveService : Service() {
         if (isScreenIdleNow()) return
         val bundle = FloatCompanionStore.getNativeBgBundle(this)
         val specWrapper = bundle.optJSONObject("indulgenceSpec")
-        val spec = specWrapper?.optJSONObject("requestSpec")
+        val spec = specWrapper?.optJSONObject("requestSpec") ?: return
         val stickersMap = bundle.optJSONObject("petStickers")
-        val fallbackTip = "你在「$appLabel」这次锁定里已经手动放行第 ${result.sessionCount} 次啦，要不要先歇一下、来跟我说句话？"
+        val sessionId = specWrapper.optString("sessionId")
+        val characterId = specWrapper.optString("characterId")
+        val charName = specWrapper.optString("charName").ifBlank { "Char" }
+        val userName = specWrapper.optString("userName").ifBlank { "你" }
 
-        if (spec != null) {
-            val sessionId = specWrapper.optString("sessionId")
-            val characterId = specWrapper.optString("characterId")
-            val charName = specWrapper.optString("charName").ifBlank { "Char" }
-            val userName = specWrapper.optString("userName").ifBlank { "你" }
-
-            acquireTaskWakeLock(this)
-            networkExecutor.execute {
-                val priorPendingTurns = if (sessionId.isNotBlank()) {
-                    FloatCompanionStore.getPendingNativeTurns(this, sessionId)
-                } else {
-                    JSONArray()
-                }
-                val extraHint = buildString {
-                    append("<emergency_bypass_alert>\n")
-                    append("${userName}刚才在「$appLabel」的本次锁定遮罩上手动点击了「应急放行 1 分钟」。")
-                    append("本次锁定已累计放行 ${result.sessionCount} 次（今日累计 ${result.todayTotal} 次）。")
-                    append("请结合你们的关系与当前语境，自然温柔地发消息关心或提醒对方（简短 1-2 句即可）。\n")
-                    append("</emergency_bypass_alert>")
-                }
-                val (ok, replyOrErr) = executeProviderRequestSpec(
-                    spec = spec,
-                    extraUserHint = extraHint,
-                    imageDataUrl = "",
-                    sessionId = sessionId,
-                    characterId = characterId,
-                    charName = charName,
-                    prefetchedPendingTurns = priorPendingTurns,
-                )
-                val finalText = if (ok && replyOrErr.isNotBlank()) replyOrErr else fallbackTip
-                val prefs = parseThinkingPrefsFromSpec(spec)
-                if (ok && replyOrErr.isNotBlank() && sessionId.isNotBlank()) {
-                    val nowTs = System.currentTimeMillis()
-                    FloatCompanionStore.appendDeliveredWake(
-                        this,
-                        "bypass:$nowTs",
-                        sessionId,
-                        characterId,
-                        replyOrErr,
-                        kind = "indulgence",
-                    )
-                    val cleanedTurn = PetReplyParser.cleanNativeTurnForPrompt(
-                        replyOrErr,
-                        prefs.thinkingTag,
-                        prefs.stripTexts,
-                        prefs.outputRegexRules,
-                    )
-                    if (cleanedTurn.isNotBlank()) {
-                        FloatCompanionStore.appendPendingNativeTurn(this, sessionId, "assistant", cleanedTurn, nowTs)
-                    }
-                    FloatCompanionStore.setLastNativeProactiveAt(this, nowTs)
-                }
-                emitNativeReplyBubbles(
-                    finalText,
-                    stickersMap,
-                    showNotification = true,
-                    charName = charName,
-                    fallbackBubble = fallbackTip,
-                    extraThinkingTag = prefs.thinkingTag,
-                    stripTexts = prefs.stripTexts,
-                    outputRegexRules = prefs.outputRegexRules,
-                )
+        acquireTaskWakeLock(this)
+        networkExecutor.execute {
+            val priorPendingTurns = if (sessionId.isNotBlank()) {
+                FloatCompanionStore.getPendingNativeTurns(this, sessionId)
+            } else {
+                JSONArray()
             }
-            return
-        }
-
-        petOverlay?.showBubble(fallbackTip)
-        if (!FloatCompanionStore.isInQuietPeriod(this)) {
-            showWakeNotification(appLabel, fallbackTip)
+            val extraHint = buildString {
+                append("<emergency_bypass_alert>\n")
+                append("${userName}刚才在「$appLabel」的本次锁定遮罩上手动点击了「应急放行 1 分钟」。")
+                append("本次锁定已累计放行 ${result.sessionCount} 次（今日累计 ${result.todayTotal} 次）。\n")
+                append("</emergency_bypass_alert>")
+            }
+            val (ok, replyOrErr) = executeProviderRequestSpec(
+                spec = spec,
+                extraUserHint = extraHint,
+                imageDataUrl = "",
+                sessionId = sessionId,
+                characterId = characterId,
+                charName = charName,
+                prefetchedPendingTurns = priorPendingTurns,
+            )
+            if (!ok || replyOrErr.isBlank()) {
+                android.util.Log.w("KeepAliveService", "emergency bypass alert failed for $appPkg: $replyOrErr")
+                return@execute
+            }
+            val prefs = parseThinkingPrefsFromSpec(spec)
+            if (sessionId.isNotBlank()) {
+                val nowTs = System.currentTimeMillis()
+                FloatCompanionStore.appendDeliveredWake(
+                    this,
+                    "bypass:$nowTs",
+                    sessionId,
+                    characterId,
+                    replyOrErr,
+                    kind = "indulgence",
+                )
+                val cleanedTurn = PetReplyParser.cleanNativeTurnForPrompt(
+                    replyOrErr,
+                    prefs.thinkingTag,
+                    prefs.stripTexts,
+                    prefs.outputRegexRules,
+                )
+                if (cleanedTurn.isNotBlank()) {
+                    FloatCompanionStore.appendPendingNativeTurn(this, sessionId, "assistant", cleanedTurn, nowTs)
+                }
+                FloatCompanionStore.setLastNativeProactiveAt(this, nowTs)
+            }
+            emitNativeReplyBubbles(
+                replyOrErr,
+                stickersMap,
+                showNotification = true,
+                charName = charName,
+                extraThinkingTag = prefs.thinkingTag,
+                stripTexts = prefs.stripTexts,
+                outputRegexRules = prefs.outputRegexRules,
+            )
         }
     }
 
