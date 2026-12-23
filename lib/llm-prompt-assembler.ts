@@ -970,6 +970,7 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
     const latestStateValues = input.initialStateValues ?? findLatestStateValues(history);
     const stateStr = formatStateValuesForPrompt(latestStateValues);
 
+    let promptMacroEngine: MacroEngine | undefined;
     if (preset) {
         // ════════════════════════════════════════════════════════
         // PRESET DRIVEN PATH —— 所设即所得
@@ -979,6 +980,7 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
         // ════════════════════════════════════════════════════════
 
         const engine = new MacroEngine(character.name, resolvedUserName);
+        promptMacroEngine = engine;
         applyTimeContextToMacroEngine(engine, promptTimeContext);
         engine.lastUserMessage = history.filter(m => m.role === "user").pop()?.content ?? "";
         engine.lastCharMessage = getLastCharMessageText(history, m => m.role);
@@ -1479,10 +1481,27 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
     let visionImageSeq = 0;
     const finalPayload: LLMMessage[] = [];
     blocks.forEach(b => {
-        const inputCtx: RegexContext = b.fromHistory
-            ? { depth: b.depth, activeTags, history: true }
-            : { activeTags };
-        const processedText = b.role === "tool" ? b.text : applyInputRegex(b.text, regexes, inputCtx);
+        let processedText = b.text;
+        if (b.role !== "tool") {
+            if (b.fromHistory && b.role === "user") {
+                // placement=1 (user input): only apply to user history messages, not system prompts or assistant replies.
+                processedText = applyInputRegex(b.text, regexes, {
+                    depth: b.depth,
+                    activeTags,
+                    history: true,
+                    macroEngine: promptMacroEngine,
+                });
+            } else if (b.fromHistory && b.role === "assistant") {
+                // placement=2 (AI output) with isPrompt=true: apply promptOnly / default output rules on historical assistant turns.
+                processedText = applyRegex(b.text, regexes, 2, {
+                    isPrompt: true,
+                    depth: b.depth,
+                    activeTags,
+                    history: true,
+                    macroEngine: promptMacroEngine,
+                });
+            }
+        }
         const carriesNativeToolData = b.role === "tool" || Boolean(b.toolCalls?.length);
 
         const canMerge = preset
@@ -2823,10 +2842,23 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
     // Aggregate into final LLM messages
     const finalPayload: LLMMessage[] = [];
     blocks.forEach(b => {
-        const inputCtx: RegexContext = b.fromHistory
-            ? { depth: b.depth, activeTags, history: true }
-            : { activeTags };
-        const processedText = b.role === "tool" ? b.text : applyInputRegex(b.text, regexes, inputCtx);
+        let processedText = b.text;
+        if (b.role !== "tool") {
+            if (b.fromHistory && b.role === "user") {
+                processedText = applyInputRegex(b.text, regexes, {
+                    depth: b.depth,
+                    activeTags,
+                    history: true,
+                });
+            } else if (b.fromHistory && b.role === "assistant") {
+                processedText = applyRegex(b.text, regexes, 2, {
+                    isPrompt: true,
+                    depth: b.depth,
+                    activeTags,
+                    history: true,
+                });
+            }
+        }
         const carriesNativeToolData = b.role === "tool" || Boolean(b.toolCalls?.length);
 
         const canMerge = b.fromHistory && finalPayload.length > 0 &&
@@ -2920,7 +2952,7 @@ export function applyAllOutputRegex(text: string, regexGroups: RegexConfig[], ct
         for (const rule of group.rules) {
             if (rule.disabled) continue;
             if (!rule.placement?.includes(2)) continue;
-            if (rule.promptOnly) continue;
+            if (rule.promptOnly && !rule.markdownOnly) continue;
             if (!matchesActiveTags(rule.tags, ctx?.activeTags ?? [])) continue;
             try {
                 result = runRegexRule(rule, result, ctx?.macroEngine);
@@ -2947,7 +2979,7 @@ export function applyAllReasoningRegex(text: string, regexGroups: RegexConfig[],
         for (const rule of group.rules) {
             if (rule.disabled) continue;
             if (!rule.placement?.includes(6)) continue;
-            if (rule.promptOnly) continue;
+            if (rule.promptOnly && !rule.markdownOnly) continue;
             if (!matchesActiveTags(rule.tags, ctx?.activeTags ?? [])) continue;
             try {
                 result = runRegexRule(rule, result, ctx?.macroEngine);

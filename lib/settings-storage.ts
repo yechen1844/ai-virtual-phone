@@ -326,7 +326,8 @@ export function parsePresetFromJson(text: string, fallbackName: string = "导入
         const obj = JSON.parse(text);
         if (!obj || typeof obj !== "object") return null;
 
-        if (isUnsupportedPresetFormat(obj)) throw new Error(UNSUPPORTED_IMPORT_FORMAT);
+        // 有 prompts 数组即视为 Chat Completion 预设（兼容 SillyTavern 预设）；仅对非预设结构继续做黑名单拦截。
+        if (!Array.isArray(obj.prompts) && isUnsupportedPresetFormat(obj)) throw new Error(UNSUPPORTED_IMPORT_FORMAT);
 
         const preset = createPreset(obj.name || fallbackName);
 
@@ -391,10 +392,22 @@ export function parsePresetFromJson(text: string, fallbackName: string = "导入
             }));
         }
 
-        // Parse prompt_order from the current flat export format.
+        // Parse prompt_order: support both Float flat format and SillyTavern nested format
+        // ([{ character_id: 100000, order: [...] }, { character_id: 100001, order: [...] }]).
         if (Array.isArray(obj.prompt_order)) {
+            let sourceOrder: unknown[] = obj.prompt_order;
+            const nestedEntries = obj.prompt_order.filter(
+                (entry: unknown): entry is { character_id?: unknown; order: unknown[] } =>
+                    !!entry && typeof entry === "object" && Array.isArray((entry as { order?: unknown }).order),
+            );
+            if (nestedEntries.length > 0) {
+                const preferred = nestedEntries.find((entry: { character_id?: unknown; order: unknown[] }) => Number(entry.character_id) === 100001)
+                    ?? nestedEntries.find((entry: { character_id?: unknown; order: unknown[] }) => entry.order.length > 0)
+                    ?? nestedEntries[0];
+                sourceOrder = preferred.order;
+            }
             const rawOrder: Array<{ identifier: string; enabled?: unknown }> =
-                (obj.prompt_order as unknown[]).filter((entry: unknown): entry is { identifier: string; enabled?: unknown } =>
+                sourceOrder.filter((entry: unknown): entry is { identifier: string; enabled?: unknown } =>
                     !!entry && typeof entry === "object" && typeof (entry as { identifier?: unknown }).identifier === "string"
                 );
             if (rawOrder.length > 0) {
@@ -405,6 +418,38 @@ export function parsePresetFromJson(text: string, fallbackName: string = "导入
                     };
                 });
             }
+        }
+
+        // Respect baibaiToolkit group-level off switches (if a group is disabled, turn off its member prompts).
+        const baibaiGroups = (obj.extensions as { baibaiToolkit?: { presetPromptGroups?: { groups?: unknown; prompts?: unknown } } } | undefined)
+            ?.baibaiToolkit?.presetPromptGroups;
+        if (baibaiGroups && Array.isArray(baibaiGroups.groups) && baibaiGroups.prompts && typeof baibaiGroups.prompts === "object") {
+            const disabledGroupIds = new Set<string>();
+            for (const g of baibaiGroups.groups) {
+                if (g && typeof g === "object" && (g as { enabled?: unknown }).enabled === false && typeof (g as { id?: unknown }).id === "string") {
+                    disabledGroupIds.add((g as { id: string }).id);
+                }
+            }
+            if (disabledGroupIds.size > 0) {
+                const disabledPromptIds = new Set<string>();
+                for (const [promptId, meta] of Object.entries(baibaiGroups.prompts as Record<string, unknown>)) {
+                    if (meta && typeof meta === "object" && typeof (meta as { groupId?: unknown }).groupId === "string" && disabledGroupIds.has((meta as { groupId: string }).groupId)) {
+                        disabledPromptIds.add(promptId);
+                    }
+                }
+                if (disabledPromptIds.size > 0) {
+                    preset.prompts = preset.prompts.map(p => disabledPromptIds.has(p.identifier) ? { ...p, enabled: false } : p);
+                    if (preset.prompt_order) {
+                        preset.prompt_order = preset.prompt_order.map(e => disabledPromptIds.has(e.identifier) ? { ...e, enabled: false } : e);
+                    }
+                }
+            }
+        }
+
+        // Auto-detect <摘要> tag when preset didn't specify story_summary_tag explicitly.
+        if (!obj.story_summary_tag) {
+            const hasChineseSummaryTag = preset.prompts.some(p => p.content.includes("<摘要>") && p.content.includes("</摘要>"));
+            if (hasChineseSummaryTag) preset.story_summary_tag = "摘要";
         }
 
         // 导入的 JSON 没带顺序表时，按 prompts 数组顺序补一份，
@@ -556,6 +601,58 @@ export function createRegexGroup(name: string): RegexConfig {
     };
 }
 
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function normalizeImportedRegexRule(r: any): RegexRule {
+    // --- placement mapping ---
+    // Some imports use promptOnly/markdownOnly flags alongside placement array.
+    // If only promptOnly is set and placement is missing, default to [1] (input).
+    let placement: number[] = Array.isArray(r.placement) ? r.placement.map(Number) : [1];
+    if (r.promptOnly && !r.markdownOnly && placement.length === 0) {
+        placement = [1];
+    }
+
+    // --- trimStrings ---
+    let trimStrings: string[] | undefined;
+    if (Array.isArray(r.trimStrings) && r.trimStrings.length > 0) {
+        trimStrings = r.trimStrings.map(String);
+    }
+
+    return {
+        id: r.id || generateId("regex-rule"),
+        scriptName: String(r.scriptName || r.name || "未命名规则"),
+        findRegex: String(r.findRegex || r.regex || ""),
+        replaceString: String(r.replaceString || r.replace || ""),
+        tags: normalizeRegexRuleTags(r.tags),
+        disabled: Boolean(r.disabled || false),
+        placement,
+        trimStrings,
+        markdownOnly: r.markdownOnly === true ? true : undefined,
+        promptOnly: r.promptOnly === true ? true : undefined,
+        runOnEdit: r.runOnEdit === true ? true : undefined,
+        substituteRegex: typeof r.substituteRegex === "number" ? r.substituteRegex : undefined,
+        minDepth: typeof r.minDepth === "number" && !isNaN(r.minDepth) ? r.minDepth : undefined,
+        maxDepth: typeof r.maxDepth === "number" && !isNaN(r.maxDepth) ? r.maxDepth : undefined,
+    };
+}
+
+/** Extract SillyTavern embedded `extensions.regex_scripts` from a preset JSON, if present. */
+export function extractEmbeddedRegexGroupFromPresetJson(text: string, fallbackName: string = "导入的预设"): RegexConfig | null {
+    try {
+        const obj = JSON.parse(text);
+        if (!obj || typeof obj !== "object") return null;
+        const scripts = (obj as { extensions?: { regex_scripts?: unknown } }).extensions?.regex_scripts;
+        if (!Array.isArray(scripts) || scripts.length === 0) return null;
+        const groupName = `${(typeof obj.name === "string" && obj.name.trim()) ? obj.name.trim() : fallbackName}（自带正则）`;
+        const group = createRegexGroup(groupName);
+        group.rules = scripts
+            .filter(r => r && typeof r === "object")
+            .map(normalizeImportedRegexRule);
+        return group.rules.length > 0 ? group : null;
+    } catch {
+        return null;
+    }
+}
+
 export function parseRegexFromJson(text: string, fallbackName: string = "导入的正则组"): RegexConfig | null {
     try {
         const obj = JSON.parse(text);
@@ -582,39 +679,7 @@ export function parseRegexFromJson(text: string, fallbackName: string = "导入�
         const group = createRegexGroup(groupName);
         if (obj.description) group.description = String(obj.description);
 
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        group.rules = rulesArray.map((r: any) => {
-            // --- placement mapping ---
-            // Some imports use promptOnly/markdownOnly flags alongside placement array.
-            // If only promptOnly is set and placement is missing, default to [1] (input).
-            let placement: number[] = Array.isArray(r.placement) ? r.placement.map(Number) : [1];
-            if (r.promptOnly && !r.markdownOnly && placement.length === 0) {
-                placement = [1];
-            }
-
-            // --- trimStrings ---
-            let trimStrings: string[] | undefined;
-            if (Array.isArray(r.trimStrings) && r.trimStrings.length > 0) {
-                trimStrings = r.trimStrings.map(String);
-            }
-
-            return {
-                id: r.id || generateId("regex-rule"),
-                scriptName: String(r.scriptName || r.name || "未命名规则"),
-                findRegex: String(r.findRegex || r.regex || ""),
-                replaceString: String(r.replaceString || r.replace || ""),
-                tags: normalizeRegexRuleTags(r.tags),
-                disabled: Boolean(r.disabled || false),
-                placement,
-                trimStrings,
-                markdownOnly: r.markdownOnly === true ? true : undefined,
-                promptOnly: r.promptOnly === true ? true : undefined,
-                runOnEdit: r.runOnEdit === true ? true : undefined,
-                substituteRegex: typeof r.substituteRegex === "number" ? r.substituteRegex : undefined,
-                minDepth: typeof r.minDepth === "number" && !isNaN(r.minDepth) ? r.minDepth : undefined,
-                maxDepth: typeof r.maxDepth === "number" && !isNaN(r.maxDepth) ? r.maxDepth : undefined,
-            };
-        });
+        group.rules = rulesArray.map(normalizeImportedRegexRule);
 
         return group;
     } catch (e) {

@@ -7,6 +7,9 @@ import {
     savePresets,
     createPreset,
     parsePresetFromJson,
+    extractEmbeddedRegexGroupFromPresetJson,
+    loadRegexes,
+    saveRegexes,
     resetBuiltinPreset,
     UNSUPPORTED_IMPORT_FORMAT,
     loadBindingConfig,
@@ -332,6 +335,7 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
     const [parameterPickerOpen, setParameterPickerOpen] = useState(false);
     const [expandTarget, setExpandTarget] = useState<{ identifier: string; field: string } | null>(null);
     const [importError, setImportError] = useState<string | null>(null);
+    const [importNotice, setImportNotice] = useState<string | null>(null);
     const [customApps, setCustomApps] = useState<InstalledCustomApp[]>([]);
     // ── 角色定位：记住上次选的角色，打开时自动进入该角色绑定的预设 ──
     const [boundCharId, setBoundCharId] = useState(() => kvGet(PRESET_LAST_CHAR_KEY) || "");
@@ -1191,6 +1195,11 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
                 const parsed = parsePresetFromJson(text, fallbackName);
                 if (parsed) {
                     persist([parsed, ...presets]);
+                    const embeddedRegex = extractEmbeddedRegexGroupFromPresetJson(text, parsed.name);
+                    if (embeddedRegex) {
+                        saveRegexes([embeddedRegex, ...loadRegexes()]);
+                        setImportNotice(`已导入预设「${parsed.name}」，并一并提取了自带的 ${embeddedRegex.rules.length} 条正则到正则组「${embeddedRegex.name}」。请前往「绑定管理 → 剧情」同时绑定该预设与正则组。`);
+                    }
                 } else {
                     setImportError("无法解析预设文件，格式不正确。");
                 }
@@ -2268,6 +2277,18 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
                     cancelLabel=""
                     onConfirm={() => setImportError(null)}
                     onCancel={() => setImportError(null)}
+                />
+            )}
+
+            {importNotice && (
+                <ConfirmDialog
+                    title="导入完成"
+                    message={importNotice}
+                    icon={Check}
+                    confirmLabel="知道了"
+                    cancelLabel=""
+                    onConfirm={() => setImportNotice(null)}
+                    onCancel={() => setImportNotice(null)}
                 />
             )}
 
