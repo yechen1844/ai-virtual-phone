@@ -87,9 +87,11 @@ export async function runPalaceMemoryLinter(
     characterId,
     characterName,
     kind: "linter",
+    sourceLabel: "矛盾体检",
     prompt,
     response: res.content || res.error || "",
     model: apiConfig.defaultModel,
+    usage: res.usage,
     ok: Boolean(res.content) && !res.wasTruncated,
     error: res.error,
   });

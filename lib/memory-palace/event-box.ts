@@ -166,9 +166,11 @@ async function compressEventBox(
     characterId,
     characterName,
     kind: "box",
+    sourceLabel: "事件盒整合",
     prompt,
     response: res.content || res.error || "",
     model: apiConfig.defaultModel,
+    usage: res.usage,
     ok: Boolean(res.content) && !res.wasTruncated,
     error: res.error,
   });

@@ -3839,13 +3839,37 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
               ) : (
                 <>
                   <div className="space-y-2">
-                    {audits.slice((auditPage - 1) * 8, auditPage * 8).map((au) => (
+                    {audits.slice((auditPage - 1) * 8, auditPage * 8).map((au) => {
+                      const fallbackLabelMap: Record<string, string> = {
+                        extract: "实时·提取",
+                        migration: "迁移·提取",
+                        box: "事件盒整合",
+                        daily: "每日日记",
+                        digestion: "认知消化",
+                        reflection: "关联沉思",
+                        linter: "矛盾体检",
+                        impression: "岁月印象",
+                      };
+                      const sourceText = au.sourceLabel || fallbackLabelMap[au.kind] || au.kind;
+                      const promptTokens = au.usage?.prompt_tokens;
+                      const isHeavy = typeof promptTokens === "number" && promptTokens >= 100_000;
+                      return (
                       <details key={au.id} className="mp-subcard space-y-1.5">
                         <summary className="cursor-pointer flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2 min-w-0">
                             <span className={`mp-badge ${au.ok ? "mp-badge-accent" : "mp-badge-conflict"}`}>
-                              {au.kind}
+                              {sourceText}
                             </span>
+                            <span className={`mp-badge ${isHeavy ? "mp-badge-conflict" : ""}`}>
+                              {typeof promptTokens === "number"
+                                ? `输入 ${promptTokens.toLocaleString()} tok`
+                                : `约 ${au.prompt.length.toLocaleString()} 字`}
+                            </span>
+                            {typeof au.usage?.completion_tokens === "number" && (
+                              <span style={{ color: "var(--mp-muted)" }}>
+                                输出 {au.usage.completion_tokens.toLocaleString()} tok
+                              </span>
+                            )}
                             <span>{formatLocalDateTime(au.timestamp)}</span>
                             <span className="truncate" style={{ color: "var(--mp-muted)" }}>{au.model}</span>
                           </div>
@@ -3866,7 +3890,8 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                           </div>
                         </div>
                       </details>
-                    ))}
+                      );
+                    })}
                   </div>
                   <PaginationBar page={auditPage} pageSize={8} total={audits.length} onChange={setAuditPage} />
                 </>

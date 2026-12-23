@@ -137,10 +137,12 @@ async function callPolishBatch(params: {
     characterId,
     characterName,
     kind: "digestion",
+    sourceLabel: `第一人称翻新(${CATEGORY_LABELS[category] ?? category})`,
     date: dateString(0),
     prompt,
     response: res.content || res.error || "",
     model: apiConfig.defaultModel,
+    usage: res.usage,
     ok: Boolean(res.content) && !res.wasTruncated,
     error: res.error,
   });

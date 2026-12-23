@@ -138,9 +138,11 @@ export async function runPalaceDeepReflection(
     characterId,
     characterName,
     kind: "reflection",
+    sourceLabel: "关联沉思",
     prompt,
     response: res.content || res.error || "",
     model: apiConfig.defaultModel,
+    usage: res.usage,
     ok: Boolean(res.content) && !res.wasTruncated,
     error: res.error,
   });

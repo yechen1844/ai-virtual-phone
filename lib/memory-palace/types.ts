@@ -334,10 +334,12 @@ export type PalaceFeedAuditEntry = {
   characterId: string;
   characterName: string;
   kind: PalaceFeedAuditKind;
+  sourceLabel?: string;
   date?: string;
   prompt: string;
   response: string;
   model?: string;
+  usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
   ok: boolean;
   error?: string;
   timestamp: string;

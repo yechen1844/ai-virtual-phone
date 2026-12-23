@@ -182,7 +182,14 @@ export async function simpleLLMCall(
         /** 显式指定 API 配置 id（覆盖 config）；id 不存在时仍使用 config，保证不传时行为不变。 */
         apiConfigId?: string;
     },
-): Promise<{ content: string | null; error?: string; finishReason?: string; wasTruncated?: boolean; usedReasoningFallback?: boolean }> {
+): Promise<{
+    content: string | null;
+    error?: string;
+    finishReason?: string;
+    wasTruncated?: boolean;
+    usedReasoningFallback?: boolean;
+    usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+}> {
     // 冒险 app 等场景可以按 id 绑定一份 API 配置；找不到绑定项时沿用调用方传入的 config。
     if (options?.apiConfigId) {
         const bound = loadApiConfigs().find(c => c.id === options.apiConfigId);
@@ -312,6 +319,7 @@ export async function simpleLLMCall(
         const usedReasoningFallback = extractMeta.usedReasoningFallback === true;
         const finishReason = extractFinishReason(data);
         const wasTruncated = isTruncationFinishReason(finishReason);
+        const usage = extractUsage(data);
         pushApiLog({
             characterName: options?.label,
             source: "background",
@@ -319,15 +327,15 @@ export async function simpleLLMCall(
             durationMs: durationMs(),
             messages: messages.map(m => ({ role: m.role, content: summarizeContentForLog(m.content) })),
             rawResponse: content ?? describeEmptyLLMResponse(data, finishReason, wasTruncated, config),
-            usage: extractUsage(data),
+            usage,
         });
         if (!content) {
             console.warn("[simpleLLMCall] Empty response. Keys:", JSON.stringify(Object.keys(data || {})),
                 "Full:", JSON.stringify(data).slice(0, 500));
-            return { content: null, error: describeEmptyLLMResponse(data, finishReason, wasTruncated, config), finishReason, wasTruncated, usedReasoningFallback };
+            return { content: null, error: describeEmptyLLMResponse(data, finishReason, wasTruncated, config), finishReason, wasTruncated, usedReasoningFallback, usage };
         }
 
-        return { content, finishReason, wasTruncated, usedReasoningFallback };
+        return { content, finishReason, wasTruncated, usedReasoningFallback, usage };
     } catch (err) {
         console.warn("[simpleLLMCall] fetch error:", err);
         pushApiLog({

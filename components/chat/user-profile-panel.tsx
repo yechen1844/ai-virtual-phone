@@ -1035,11 +1035,31 @@ function ApiLogViewer({ onBack }: { onBack: () => void }) {
                                             >
                                             <div className="menu-label-group">
                                                 <div className="flex items-center gap-2 flex-wrap">
+                                                    <span className="ts-11 font-medium rounded-[4px] px-[6px] py-[1px] shrink-0 border border-[var(--c-card-border)] text-[var(--c-text-secondary)]">
+                                                        {log.source === "background"
+                                                            ? "后台"
+                                                            : log.source === "qa"
+                                                                ? "答疑"
+                                                                : "主聊天"}
+                                                    </span>
                                                     {log.characterName && (
                                                         <span className="ts-11 font-semibold text-white bg-[var(--c-icon-active)] rounded-[4px] px-[6px] py-[1px] shrink-0">
                                                             {log.characterName}
                                                         </span>
                                                     )}
+                                                    <span
+                                                        className="ts-11 font-medium rounded-[4px] px-[6px] py-[1px] shrink-0"
+                                                        style={{
+                                                            color: (log.usage?.prompt_tokens ?? 0) >= 100_000 ? "#fff" : "var(--c-text-secondary)",
+                                                            background: (log.usage?.prompt_tokens ?? 0) >= 100_000
+                                                                ? "var(--c-danger, #dc2626)"
+                                                                : "var(--c-card-bg-subtle, rgba(0,0,0,0.06))",
+                                                        }}
+                                                    >
+                                                        {typeof log.usage?.prompt_tokens === "number"
+                                                            ? `输入 ${log.usage.prompt_tokens.toLocaleString()} tok`
+                                                            : `输入约 ${log.messages.reduce((s, m) => s + m.content.length, 0).toLocaleString()} 字`}
+                                                    </span>
                                                     <span className="menu-label font-semibold">{formatTime(log.timestamp)}</span>
                                                     <span className="menu-desc">{log.messages.length} 条消息</span>
                                                     <span
@@ -1053,7 +1073,9 @@ function ApiLogViewer({ onBack }: { onBack: () => void }) {
                                                     {log.model && <span>Model: {log.model}</span>}
                                                     {log.durationMs !== undefined && <span>耗时 {(log.durationMs / 1000).toFixed(1)}s</span>}
                                                     {log.usage && (
-                                                        <span>Tokens: {log.usage.prompt_tokens ?? "—"} / {log.usage.completion_tokens ?? "—"} / {log.usage.total_tokens ?? "—"}</span>
+                                                        <span>
+                                                            输入 {log.usage.prompt_tokens?.toLocaleString() ?? "—"} / 输出 {log.usage.completion_tokens?.toLocaleString() ?? "—"} / 总计 {log.usage.total_tokens?.toLocaleString() ?? "—"}
+                                                        </span>
                                                     )}
                                                 </div>
                                             </div>

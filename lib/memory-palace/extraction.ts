@@ -312,10 +312,12 @@ export async function extractPalaceWindow(
     characterId,
     characterName,
     kind: opts?.auditKind || "extract",
+    sourceLabel: opts?.auditKind === "migration" ? "迁移·提取" : "实时·提取",
     date: anchorDate,
     prompt,
     response: llmRes.content || llmRes.error || "",
     model: apiConfig.defaultModel,
+    usage: llmRes.usage,
     ok: Boolean(llmRes.content) && !llmRes.wasTruncated,
     error: llmRes.error,
   });

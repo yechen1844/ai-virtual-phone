@@ -137,10 +137,12 @@ async function generateImpressionText(params: {
     characterId: params.characterId,
     characterName: params.characterName,
     kind: "impression",
+    sourceLabel: `岁月印象(${GRANULARITY_LABELS[params.granularity]})`,
     date: params.periodEnd,
     prompt,
     response: res.content || res.error || "",
     model: apiConfig.defaultModel,
+    usage: res.usage,
     ok: Boolean(res.content) && !res.wasTruncated,
     error: res.error,
   });
