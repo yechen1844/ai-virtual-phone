@@ -6,16 +6,20 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.util.Base64
+import android.util.DisplayMetrics
 import android.view.Display
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 /**
@@ -27,12 +31,22 @@ import java.util.concurrent.Executors
  */
 class FloatAccessibilityService : AccessibilityService() {
 
+    data class FloatingAppInfo(
+        val packageName: String,
+        val label: String,
+        val sinceMs: Long,
+        val isPrivacy: Boolean,
+        val layer: Int,
+    )
+
     companion object {
         @Volatile var instance: FloatAccessibilityService? = null
         @Volatile var currentPackage: String = ""
         @Volatile var currentAppLabel: String = ""
         @Volatile var currentPackageSince: Long = 0L
         @Volatile var screenText: String = ""
+        @Volatile var floatingApps: List<FloatingAppInfo> = emptyList()
+        @Volatile var floatingScreenText: String = ""
 
         /** 最近一次应用切换监听器（供 KeepAliveService 原生计时/锁定使用） */
         @Volatile var onPackageChangedListener: ((pkg: String, label: String) -> Unit)? = null
@@ -43,11 +57,13 @@ class FloatAccessibilityService : AccessibilityService() {
 
         /** 息屏/锁屏时人不算在使用任何 App：清掉旧的前台应用与屏幕文字，避免把上一个 App 当成现状 */
         fun clearPresenceForScreenInactive() {
-            val hadPackage = currentPackage.isNotEmpty()
+            val hadPackage = currentPackage.isNotEmpty() || floatingApps.isNotEmpty()
             currentPackage = ""
             currentAppLabel = ""
             currentPackageSince = 0L
             screenText = ""
+            floatingApps = emptyList()
+            floatingScreenText = ""
             if (hadPackage) {
                 // 通知外部（约定锁定遮挡等）当前已没有前台应用
                 onPackageChangedListener?.invoke("", "")
@@ -68,7 +84,32 @@ class FloatAccessibilityService : AccessibilityService() {
     private var lastTextUpdateAt = 0L
     private var pendingTextUpdate = false
 
-    private val labelCache = mutableMapOf<String, String>()
+    private val labelCache = ConcurrentHashMap<String, String>()
+    private val floatingSinceMap = ConcurrentHashMap<String, Long>()
+
+    private data class WindowEntry(
+        val pkg: String,
+        val label: String,
+        val layer: Int,
+        val isActive: Boolean,
+        val isFloating: Boolean,
+        val isPrivacy: Boolean,
+        val root: AccessibilityNodeInfo,
+    )
+
+    private data class VisibleExternalWindows(
+        val primary: WindowEntry?,
+        val floating: List<WindowEntry>,
+    ) {
+        fun recycleAll() {
+            @Suppress("DEPRECATION")
+            primary?.root?.recycle()
+            for (f in floating) {
+                @Suppress("DEPRECATION")
+                f.root.recycle()
+            }
+        }
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -95,6 +136,9 @@ class FloatAccessibilityService : AccessibilityService() {
         currentAppLabel = ""
         currentPackageSince = 0L
         screenText = ""
+        floatingApps = emptyList()
+        floatingScreenText = ""
+        floatingSinceMap.clear()
         mainHandler.removeCallbacksAndMessages(null)
     }
 
@@ -106,7 +150,7 @@ class FloatAccessibilityService : AccessibilityService() {
 
         // 绝不让 Float 自身悬浮窗覆盖 currentPackage
         if (pkg.isNotEmpty() && pkg != packageName && shouldTrackPackage(pkg)) {
-            if (pkg != currentPackage) {
+            if (!MainActivity.isActivityForeground && pkg != currentPackage) {
                 currentPackage = pkg
                 currentAppLabel = resolveAppLabel(pkg)
                 currentPackageSince = System.currentTimeMillis()
@@ -114,8 +158,13 @@ class FloatAccessibilityService : AccessibilityService() {
                 onPackageChangedListener?.invoke(pkg, currentAppLabel)
             }
             checkAppGate(pkg)
-            scheduleScreenTextRefresh()
         }
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
+            event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        ) {
+            syncActivePackageNow()
+        }
+        scheduleScreenTextRefresh()
     }
 
     /** 过滤系统输入法、系统弹窗、权限框等短暂包名，避免频繁抖动重置计时 */
@@ -139,71 +188,200 @@ class FloatAccessibilityService : AccessibilityService() {
         return true
     }
 
-    /** 查找当前最顶层且处于活动状态的外部应用窗口根节点 */
-    private fun findTopExternalWindowRoot(): AccessibilityNodeInfo? {
-        val active = rootInActiveWindow
-        if (active != null) {
-            val activePkg = active.packageName?.toString().orEmpty()
-            if (activePkg.isNotEmpty() && activePkg != packageName && shouldTrackPackage(activePkg)) {
-                return active
+    private fun getScreenArea(): Long {
+        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return 0L
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bounds = wm.currentWindowMetrics.bounds
+                bounds.width().toLong().coerceAtLeast(0L) * bounds.height().toLong().coerceAtLeast(0L)
+            } else {
+                val dm = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                wm.defaultDisplay.getRealMetrics(dm)
+                dm.widthPixels.toLong().coerceAtLeast(0L) * dm.heightPixels.toLong().coerceAtLeast(0L)
             }
-            @Suppress("DEPRECATION")
-            active.recycle()
+        }.getOrDefault(0L)
+    }
+
+    /**
+     * 收集当前屏幕上全部可见的外部应用窗口（严格跳过 Float 自身窗口，绝不读取 Float 自身文字）。
+     * 当 Float 在前台时，只把层级高于 Float 窗口（或画中画）的外部窗口识别为悬浮小屏，避免误抓背景旧应用。
+     */
+    private fun inspectVisibleExternalWindows(): VisibleExternalWindows {
+        val winList = runCatching { windows }.getOrNull().orEmpty()
+        val screenArea = getScreenArea()
+        val floatFg = MainActivity.isActivityForeground
+        var floatTopLayer = Int.MIN_VALUE
+
+        if (winList.isNotEmpty()) {
+            for (w in winList) {
+                if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                val r = runCatching { w.root }.getOrNull() ?: continue
+                val pkg = r.packageName?.toString().orEmpty()
+                @Suppress("DEPRECATION")
+                r.recycle()
+                if (pkg == packageName && w.layer > floatTopLayer) {
+                    floatTopLayer = w.layer
+                }
+            }
         }
 
-        val winList = runCatching { windows }.getOrNull() ?: return null
-        var bestWinRoot: AccessibilityNodeInfo? = null
-        var bestScore = Int.MIN_VALUE
+        val candidates = mutableListOf<WindowEntry>()
+        val seenLayerPkg = mutableSetOf<String>()
+        val rect = Rect()
+
         for (w in winList) {
             if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
-            val r = w.root ?: continue
-            val pkg = r.packageName?.toString().orEmpty()
+            val r = runCatching { w.root }.getOrNull() ?: continue
+            val pkg = r.packageName?.toString()?.trim().orEmpty()
+            // 严格跳过 Float 自身窗口（不读取 Float 内任何聊天/输入框/界面文字）
             if (pkg.isEmpty() || pkg == packageName || !shouldTrackPackage(pkg)) {
                 @Suppress("DEPRECATION")
                 r.recycle()
                 continue
             }
-            val score = (if (w.isActive) 10000 else 0) +
-                (if (pkg == currentPackage) 1000 else 0) +
-                w.layer
-            if (score > bestScore) {
-                bestScore = score
-                @Suppress("DEPRECATION")
-                bestWinRoot?.recycle()
-                bestWinRoot = r
-            } else {
+            val isPiP = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && runCatching { w.isInPictureInPictureMode }.getOrDefault(false)
+            w.getBoundsInScreen(rect)
+            val winArea = rect.width().toLong().coerceAtLeast(0L) * rect.height().toLong().coerceAtLeast(0L)
+            if (winArea <= 0L) {
                 @Suppress("DEPRECATION")
                 r.recycle()
+                continue
             }
+            if (floatFg && floatTopLayer != Int.MIN_VALUE && w.layer <= floatTopLayer && !isPiP) {
+                // Float 在前台时，位于 Float 下方的是背景历史窗口，不算当前可见悬浮小屏
+                @Suppress("DEPRECATION")
+                r.recycle()
+                continue
+            }
+            val areaRatio = if (screenArea > 0L) winArea.toDouble() / screenArea.toDouble() else 1.0
+            val isFloating = floatFg || isPiP || (screenArea > 0L && areaRatio < 0.85)
+            val dedupKey = "$pkg@${w.layer}"
+            if (!seenLayerPkg.add(dedupKey)) {
+                @Suppress("DEPRECATION")
+                r.recycle()
+                continue
+            }
+            candidates.add(
+                WindowEntry(
+                    pkg = pkg,
+                    label = resolveAppLabel(pkg),
+                    layer = w.layer,
+                    isActive = w.isActive,
+                    isFloating = isFloating,
+                    isPrivacy = FloatCompanionStore.isPrivacyPackage(this, pkg),
+                    root = r,
+                )
+            )
         }
-        return bestWinRoot
+
+        if (candidates.isEmpty() && !floatFg) {
+            val active = runCatching { rootInActiveWindow }.getOrNull()
+            if (active != null) {
+                val activePkg = active.packageName?.toString()?.trim().orEmpty()
+                if (activePkg.isNotEmpty() && activePkg != packageName && shouldTrackPackage(activePkg)) {
+                    return VisibleExternalWindows(
+                        primary = WindowEntry(
+                            pkg = activePkg,
+                            label = resolveAppLabel(activePkg),
+                            layer = 0,
+                            isActive = true,
+                            isFloating = false,
+                            isPrivacy = FloatCompanionStore.isPrivacyPackage(this, activePkg),
+                            root = active,
+                        ),
+                        floating = emptyList(),
+                    )
+                }
+                @Suppress("DEPRECATION")
+                active.recycle()
+            }
+            return VisibleExternalWindows(primary = null, floating = emptyList())
+        }
+
+        if (floatFg) {
+            // Float 在前台时没有外部主窗口，所有位于 Float 之上的外部窗口均视为悬浮小屏
+            candidates.sortByDescending { it.layer }
+            return VisibleExternalWindows(primary = null, floating = candidates)
+        }
+
+        val fullCandidates = candidates.filter { !it.isFloating }
+        val primary = fullCandidates.maxWithOrNull(
+            compareBy<WindowEntry>({ if (it.isActive) 1 else 0 }, { it.layer }),
+        ) ?: candidates.maxWithOrNull(
+            compareBy<WindowEntry>({ if (it.isActive) 1 else 0 }, { it.layer }),
+        )
+        val floating = candidates
+            .filter { it !== primary }
+            .sortedByDescending { it.layer }
+        return VisibleExternalWindows(primary = primary, floating = floating)
     }
 
-    /** 供原生心跳主动校准当前前台外部应用（兜底漏掉的无障碍切窗事件） */
+    private fun updateFloatingAppsSnapshot(floatingWindows: List<WindowEntry>, now: Long): List<FloatingAppInfo> {
+        val currentPkgs = mutableSetOf<String>()
+        val result = mutableListOf<FloatingAppInfo>()
+        for (fw in floatingWindows) {
+            if (!currentPkgs.add(fw.pkg)) continue
+            val since = floatingSinceMap.getOrPut(fw.pkg) { now }
+            result.add(
+                FloatingAppInfo(
+                    packageName = fw.pkg,
+                    label = fw.label,
+                    sinceMs = since,
+                    isPrivacy = fw.isPrivacy,
+                    layer = fw.layer,
+                )
+            )
+        }
+        val stale = floatingSinceMap.keys.filter { it !in currentPkgs }
+        for (s in stale) floatingSinceMap.remove(s)
+        floatingApps = result
+        return result
+    }
+
+    /** 检查所有可见外部应用窗口（含悬浮小屏）中是否仍有处于约定锁定中的应用 */
+    fun hasAnyVisibleLockedApp(): Boolean {
+        if (!isScreenUsable()) return false
+        val curPkg = currentPackage
+        if (!MainActivity.isActivityForeground && curPkg.isNotBlank() && curPkg != packageName) {
+            if (FloatCompanionStore.getActiveLockFor(this, curPkg) != null) return true
+        }
+        for (fa in floatingApps) {
+            if (FloatCompanionStore.getActiveLockFor(this, fa.packageName) != null) return true
+        }
+        return false
+    }
+
+    /** 供原生心跳主动校准当前前台外部应用与悬浮小屏（兜底漏掉的无障碍切窗事件） */
     fun syncActivePackageNow() {
-        // Float 自己在前台时没有"外部窗口"可校准，而且上一个 App 的旧屏幕文字必须立刻清掉，
-        // 否则会把小说页面的残留内容当成"此刻正在看的内容"继续喂给角色。
         if (!isScreenUsable()) {
             clearPresenceForScreenInactive()
             return
         }
-        if (MainActivity.isActivityForeground) {
-            screenText = ""
-            return
-        }
+        val now = System.currentTimeMillis()
         runCatching {
-            val root = findTopExternalWindowRoot() ?: return
-            val pkg = root.packageName?.toString()?.trim().orEmpty()
-            @Suppress("DEPRECATION")
-            root.recycle()
-            if (pkg.isNotEmpty() && pkg != packageName && shouldTrackPackage(pkg) && pkg != currentPackage) {
-                currentPackage = pkg
-                currentAppLabel = resolveAppLabel(pkg)
-                currentPackageSince = System.currentTimeMillis()
-                screenText = ""
-                onPackageChangedListener?.invoke(pkg, currentAppLabel)
-                checkAppGate(pkg)
-                scheduleScreenTextRefresh()
+            val snap = inspectVisibleExternalWindows()
+            try {
+                updateFloatingAppsSnapshot(snap.floating, now)
+                if (!MainActivity.isActivityForeground) {
+                    val primaryPkg = snap.primary?.pkg.orEmpty()
+                    if (primaryPkg.isNotEmpty() && primaryPkg != currentPackage) {
+                        currentPackage = primaryPkg
+                        currentAppLabel = snap.primary?.label ?: resolveAppLabel(primaryPkg)
+                        currentPackageSince = now
+                        screenText = ""
+                        onPackageChangedListener?.invoke(primaryPkg, currentAppLabel)
+                    }
+                    if (primaryPkg.isNotEmpty()) checkAppGate(primaryPkg)
+                } else if (snap.floating.isEmpty()) {
+                    screenText = ""
+                    floatingScreenText = ""
+                }
+                for (fw in snap.floating) {
+                    checkAppGate(fw.pkg)
+                }
+            } finally {
+                snap.recycleAll()
             }
         }
     }
@@ -234,8 +412,9 @@ class FloatAccessibilityService : AccessibilityService() {
     }
 
     private fun scheduleScreenTextRefresh() {
-        if (FloatCompanionStore.isPausedReading(this) || FloatCompanionStore.isPrivacyPackage(this, currentPackage)) {
+        if (FloatCompanionStore.isPausedReading(this)) {
             screenText = ""
+            floatingScreenText = ""
             return
         }
         val now = System.currentTimeMillis()
@@ -251,29 +430,89 @@ class FloatAccessibilityService : AccessibilityService() {
     }
 
     fun refreshScreenTextNow() {
-        lastTextUpdateAt = System.currentTimeMillis()
-        // 人在 Float 里时不能再去抓屏：抓到的只会是上一个 App 的旧窗口，等于把小说内容当现状。
-        if (MainActivity.isActivityForeground || !isScreenUsable()) {
-            screenText = ""
+        val now = System.currentTimeMillis()
+        lastTextUpdateAt = now
+        if (!isScreenUsable()) {
+            clearPresenceForScreenInactive()
             return
         }
-        if (FloatCompanionStore.isPausedReading(this) || FloatCompanionStore.isPrivacyPackage(this, currentPackage)) {
+        if (FloatCompanionStore.isPausedReading(this)) {
             screenText = ""
+            floatingScreenText = ""
             return
         }
         runCatching {
-            // 只选取唯一一个真正处于前台的外部活动窗口，绝不把多个窗口混在一起
-            val targetRoot = findTopExternalWindowRoot() ?: return
-            val sb = StringBuilder()
-            collectNodeText(targetRoot, sb, 0, 0)
-            @Suppress("DEPRECATION")
-            targetRoot.recycle()
-            screenText = if (sb.length > 2000) sb.substring(0, 2000) else sb.toString()
+            val snap = inspectVisibleExternalWindows()
+            try {
+                updateFloatingAppsSnapshot(snap.floating, now)
+                val floatFg = MainActivity.isActivityForeground
+
+                // 先采集非隐私的悬浮小屏窗口文字（绝不会包含 Float 自身窗口）
+                val floatParts = mutableListOf<String>()
+                val floatQuota = if (!floatFg && snap.primary != null && !snap.primary.isPrivacy) 1200 else 2000
+                var remainingFloat = floatQuota
+                for (fw in snap.floating) {
+                    if (fw.isPrivacy || remainingFloat <= 60) continue
+                    val sb = StringBuilder()
+                    collectNodeText(fw.root, sb, 0, 0, remainingFloat)
+                    val txt = sb.toString().trim()
+                    if (txt.isNotEmpty()) {
+                        val segment = "[悬浮小屏·${fw.label}] $txt"
+                        floatParts.add(segment)
+                        remainingFloat -= segment.length
+                    }
+                }
+                val fText = floatParts.joinToString("\n").let {
+                    if (it.length > floatQuota) it.substring(0, floatQuota) else it
+                }
+                floatingScreenText = fText
+
+                if (floatFg) {
+                    // Float 在前台：只保留上方外部悬浮小屏的文字，绝不读 Float 自身文字
+                    screenText = fText
+                    return
+                }
+
+                val primary = snap.primary
+                if (primary != null && primary.pkg != currentPackage) {
+                    currentPackage = primary.pkg
+                    currentAppLabel = primary.label
+                    currentPackageSince = now
+                    onPackageChangedListener?.invoke(primary.pkg, primary.label)
+                }
+
+                if (primary == null || primary.isPrivacy) {
+                    screenText = fText
+                    return
+                }
+
+                val mainQuota = if (fText.isNotEmpty()) (2000 - fText.length).coerceAtLeast(400) else 2000
+                val mainSb = StringBuilder()
+                collectNodeText(primary.root, mainSb, 0, 0, mainQuota)
+                val mainTxt = mainSb.toString().trim()
+
+                screenText = when {
+                    fText.isEmpty() -> mainTxt
+                    mainTxt.isEmpty() -> fText
+                    else -> {
+                        val merged = "$fText\n[主屏·${primary.label}] $mainTxt"
+                        if (merged.length > 2000) merged.substring(0, 2000) else merged
+                    }
+                }
+            } finally {
+                snap.recycleAll()
+            }
         }
     }
 
-    private fun collectNodeText(node: AccessibilityNodeInfo?, sb: StringBuilder, depth: Int, count: Int): Int {
-        if (node == null || depth > 24 || count > 140 || sb.length >= 2000) return count
+    private fun collectNodeText(
+        node: AccessibilityNodeInfo?,
+        sb: StringBuilder,
+        depth: Int,
+        count: Int,
+        maxChars: Int = 2000,
+    ): Int {
+        if (node == null || depth > 24 || count > 140 || sb.length >= maxChars) return count
         // 跳过不可见子节点（防止微信/小红书等页面切换后把隐藏在底下的旧列表文字读进来）
         if (depth > 0 && !node.isVisibleToUser) return count
         var curCount = count
@@ -286,8 +525,8 @@ class FloatAccessibilityService : AccessibilityService() {
             curCount++
         }
         for (i in 0 until node.childCount) {
-            curCount = collectNodeText(node.getChild(i), sb, depth + 1, curCount)
-            if (curCount > 140 || sb.length >= 2000) break
+            curCount = collectNodeText(node.getChild(i), sb, depth + 1, curCount, maxChars)
+            if (curCount > 140 || sb.length >= maxChars) break
         }
         return curCount
     }

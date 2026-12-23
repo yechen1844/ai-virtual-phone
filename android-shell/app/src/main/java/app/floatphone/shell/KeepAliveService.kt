@@ -177,6 +177,9 @@ class KeepAliveService : Service() {
             onSendChatMessage = { userText, includeScreen ->
                 handleNativePetChatSend(userText, includeScreen)
             },
+            onEmergencyBypassGranted = { pkg, label, result ->
+                handleEmergencyBypassGranted(pkg, label, result)
+            },
         )
         petOverlay?.refreshConfig()
         petOverlay?.setAppForeground(isAppForeground)
@@ -186,9 +189,14 @@ class KeepAliveService : Service() {
             petOverlay?.showAppGateOverlay(pkg, label, reason, unlockAt)
         }
         FloatAccessibilityService.onPackageChangedListener = { pkg, _ ->
-            // 绝不能因为弹出本应用的约定锁定遮罩（pkg == packageName）而把自己刚弹出的遮罩关掉
-            if (pkg != packageName && FloatCompanionStore.getActiveLockFor(this, pkg) == null) {
-                petOverlay?.hideAppGateOverlay()
+            // 绝不能因为弹出本应用的约定锁定遮罩（pkg == packageName）或主屏切到背景应用而把悬浮小屏的锁误关掉
+            if (pkg != packageName) {
+                val svc = FloatAccessibilityService.instance
+                val stillHasLocked = svc?.hasAnyVisibleLockedApp()
+                    ?: (FloatCompanionStore.getActiveLockFor(this, pkg) != null)
+                if (!stillHasLocked) {
+                    petOverlay?.hideAppGateOverlay()
+                }
             }
         }
 
@@ -701,24 +709,44 @@ class KeepAliveService : Service() {
         }
         val curPkg = FloatAccessibilityService.currentPackage
         val curLabel = FloatAccessibilityService.currentAppLabel.ifBlank { curPkg }
+        val floatingAppsNow = if (screenUsable) FloatAccessibilityService.floatingApps else emptyList()
 
-        // 人在 Float 前台时，currentPackage 仍是切出去前的旧 App，拿它查约定锁定会在 Float 里误弹"该休息了"。
+        // 收集所有当前可见的外部应用（主屏外部应用 + 悬浮小屏应用；Float 在前台时只检查上方悬浮小屏）
+        val visibleExternalMap = LinkedHashMap<String, Pair<String, Long>>()
         if (!isAppForeground && screenUsable && curPkg.isNotBlank() && curPkg != packageName) {
-            FloatCompanionStore.getActiveLockFor(this, curPkg)?.let { lock ->
-                petOverlay?.showAppGateOverlay(
-                    curPkg,
-                    curLabel,
-                    lock.optString("reason", "约定休息时间到啦，先陪我歇一会儿吧"),
-                    lock.optLong("unlockAt", 0L),
-                )
+            visibleExternalMap[curPkg] = curLabel to FloatAccessibilityService.currentPackageSince
+        }
+        if (screenUsable) {
+            for (fa in floatingAppsNow) {
+                if (fa.packageName.isNotBlank() && fa.packageName != packageName && !visibleExternalMap.containsKey(fa.packageName)) {
+                    visibleExternalMap[fa.packageName] = fa.label.ifBlank { fa.packageName } to fa.sinceMs
+                }
             }
         }
-        // 不在到期前提前续租云端宽限：壳的云端宽限已有 90 秒，真正开始发请求时会按任务续租，
-        // 心跳里再提前推迟会让「该到点的任务」总被推到下一轮。
+
+        // 检查所有可见外部应用（含悬浮小屏）的约定锁定
+        if (screenUsable) {
+            for ((pkg, pair) in visibleExternalMap) {
+                FloatCompanionStore.getActiveLockFor(this, pkg)?.let { lock ->
+                    petOverlay?.showAppGateOverlay(
+                        pkg,
+                        pair.first,
+                        lock.optString("reason", "约定休息时间到啦，先陪我歇一会儿吧"),
+                        lock.optLong("unlockAt", 0L),
+                    )
+                }
+            }
+        }
+
         if (isAppForeground) {
-            // 回到 Float 前台后清空所有沉溺累计计时
-            indulgenceAccumMs.clear()
-            indulgenceLastSeenAt.clear()
+            // 回到 Float 前台后：如果没有外部悬浮小屏，清空沉溺累计；有悬浮小屏则继续只追踪浮窗应用
+            if (visibleExternalMap.isEmpty()) {
+                indulgenceAccumMs.clear()
+                indulgenceLastSeenAt.clear()
+                return
+            }
+            if (FloatCompanionStore.isPausedReading(this) || !screenUsable) return
+            updateIndulgenceForVisibleApps(visibleExternalMap, now, rawDelta)
             return
         }
 
@@ -734,47 +762,148 @@ class KeepAliveService : Service() {
         if (FloatCompanionStore.isPausedReading(this)) return
         // 息屏/锁屏期间不算在刷任何 App：不累计、不触发沉溺提醒（上面的主动消息仍照常）
         if (!screenUsable) return
+        updateIndulgenceForVisibleApps(visibleExternalMap, now, rawDelta)
+    }
+
+    private fun updateIndulgenceForVisibleApps(
+        visibleExternalMap: Map<String, Pair<String, Long>>,
+        now: Long,
+        rawDelta: Long,
+    ) {
         val rules = FloatCompanionStore.getRulesObject(this)
         val indulgenceApps = rules.optJSONArray("indulgenceApps") ?: return
 
-        // 清理已切走超过 60 秒的沉溺 App 累计时长（短弹窗/广告/切屏 60 秒内不重置）
+        // 清理已消失超过 60 秒的沉溺 App 累计时长（短弹窗/广告/切屏 60 秒内不重置）
         val stalePkgs = indulgenceLastSeenAt.entries
-            .filter { it.key != curPkg && now - it.value > 60_000L }
+            .filter { it.key !in visibleExternalMap.keys && now - it.value > 60_000L }
             .map { it.key }
         for (pkg in stalePkgs) {
             indulgenceAccumMs.remove(pkg)
             indulgenceLastSeenAt.remove(pkg)
         }
 
-        if (curPkg.isBlank() || curPkg == packageName) return
+        if (visibleExternalMap.isEmpty()) return
 
         for (i in 0 until indulgenceApps.length()) {
             val item = indulgenceApps.optJSONObject(i) ?: continue
-            if (item.optString("packageName") != curPkg) continue
+            val targetPkg = item.optString("packageName")
+            val info = visibleExternalMap[targetPkg] ?: continue
 
-            val prevAccum = indulgenceAccumMs[curPkg]
+            val prevAccum = indulgenceAccumMs[targetPkg]
             val accumMs = if (prevAccum == null) {
-                val since = FloatAccessibilityService.currentPackageSince
-                val seed = if (since > 0L) (now - since).coerceIn(0L, 120_000L) else rawDelta
-                seed
+                val since = info.second
+                if (since > 0L) (now - since).coerceIn(0L, 120_000L) else rawDelta
             } else {
                 prevAccum + rawDelta
             }
-            indulgenceAccumMs[curPkg] = accumMs
-            indulgenceLastSeenAt[curPkg] = now
+            indulgenceAccumMs[targetPkg] = accumMs
+            indulgenceLastSeenAt[targetPkg] = now
 
             val limitMin = item.optInt("limitMinutes", 20).coerceAtLeast(1)
             val forceReturn = item.optBoolean("forceReturn", false)
             val stayMinutes = accumMs / 60_000L
             if (stayMinutes >= limitMin) {
-                val lastNotify = lastIndulgenceNotifyAt[curPkg] ?: 0L
+                val lastNotify = lastIndulgenceNotifyAt[targetPkg] ?: 0L
                 val cooldownMs = rules.optInt("cooldownMinutes", 10).coerceAtLeast(1) * 60_000L
                 if (now - lastNotify >= cooldownMs) {
-                    lastIndulgenceNotifyAt[curPkg] = now
-                    triggerNativeIndulgenceTimeout(curPkg, curLabel, stayMinutes, forceReturn)
+                    lastIndulgenceNotifyAt[targetPkg] = now
+                    triggerNativeIndulgenceTimeout(targetPkg, info.first, stayMinutes, forceReturn)
                 }
             }
-            break
+        }
+    }
+
+    private fun handleEmergencyBypassGranted(
+        appPkg: String,
+        appLabel: String,
+        result: FloatCompanionStore.BypassGrantResult,
+    ) {
+        if (result.sessionCount <= 4) return
+        if (!FloatCompanionStore.tryClaimBypassAlert(this, appPkg, result.lockId, 60_000L)) return
+        triggerNativeEmergencyBypassAlert(appPkg, appLabel, result)
+    }
+
+    private fun triggerNativeEmergencyBypassAlert(
+        appPkg: String,
+        appLabel: String,
+        result: FloatCompanionStore.BypassGrantResult,
+    ) {
+        if (isScreenIdleNow()) return
+        val bundle = FloatCompanionStore.getNativeBgBundle(this)
+        val specWrapper = bundle.optJSONObject("indulgenceSpec")
+        val spec = specWrapper?.optJSONObject("requestSpec")
+        val stickersMap = bundle.optJSONObject("petStickers")
+        val fallbackTip = "你在「$appLabel」这次锁定里已经手动放行第 ${result.sessionCount} 次啦，要不要先歇一下、来跟我说句话？"
+
+        if (spec != null) {
+            val sessionId = specWrapper.optString("sessionId")
+            val characterId = specWrapper.optString("characterId")
+            val charName = specWrapper.optString("charName").ifBlank { "Char" }
+            val userName = specWrapper.optString("userName").ifBlank { "你" }
+
+            acquireTaskWakeLock(this)
+            networkExecutor.execute {
+                val priorPendingTurns = if (sessionId.isNotBlank()) {
+                    FloatCompanionStore.getPendingNativeTurns(this, sessionId)
+                } else {
+                    JSONArray()
+                }
+                val extraHint = buildString {
+                    append("<emergency_bypass_alert>\n")
+                    append("${userName}刚才在「$appLabel」的本次锁定遮罩上手动点击了「应急放行 1 分钟」。")
+                    append("本次锁定已累计放行 ${result.sessionCount} 次（今日累计 ${result.todayTotal} 次）。")
+                    append("请结合你们的关系与当前语境，自然温柔地发消息关心或提醒对方（简短 1-2 句即可）。\n")
+                    append("</emergency_bypass_alert>")
+                }
+                val (ok, replyOrErr) = executeProviderRequestSpec(
+                    spec = spec,
+                    extraUserHint = extraHint,
+                    imageDataUrl = "",
+                    sessionId = sessionId,
+                    characterId = characterId,
+                    charName = charName,
+                    prefetchedPendingTurns = priorPendingTurns,
+                )
+                val finalText = if (ok && replyOrErr.isNotBlank()) replyOrErr else fallbackTip
+                val prefs = parseThinkingPrefsFromSpec(spec)
+                if (ok && replyOrErr.isNotBlank() && sessionId.isNotBlank()) {
+                    val nowTs = System.currentTimeMillis()
+                    FloatCompanionStore.appendDeliveredWake(
+                        this,
+                        "bypass:$nowTs",
+                        sessionId,
+                        characterId,
+                        replyOrErr,
+                        kind = "indulgence",
+                    )
+                    val cleanedTurn = PetReplyParser.cleanNativeTurnForPrompt(
+                        replyOrErr,
+                        prefs.thinkingTag,
+                        prefs.stripTexts,
+                        prefs.outputRegexRules,
+                    )
+                    if (cleanedTurn.isNotBlank()) {
+                        FloatCompanionStore.appendPendingNativeTurn(this, sessionId, "assistant", cleanedTurn, nowTs)
+                    }
+                    FloatCompanionStore.setLastNativeProactiveAt(this, nowTs)
+                }
+                emitNativeReplyBubbles(
+                    finalText,
+                    stickersMap,
+                    showNotification = true,
+                    charName = charName,
+                    fallbackBubble = fallbackTip,
+                    extraThinkingTag = prefs.thinkingTag,
+                    stripTexts = prefs.stripTexts,
+                    outputRegexRules = prefs.outputRegexRules,
+                )
+            }
+            return
+        }
+
+        petOverlay?.showBubble(fallbackTip)
+        if (!FloatCompanionStore.isInQuietPeriod(this)) {
+            showWakeNotification(appLabel, fallbackTip)
         }
     }
 
@@ -1311,6 +1440,35 @@ class KeepAliveService : Service() {
         return "- 当前正在使用应用：$label"
     }
 
+    private fun buildFloatingAndBypassHintLines(screenUsable: Boolean): String {
+        val sb = StringBuilder()
+        if (screenUsable) {
+            val floatings = FloatAccessibilityService.floatingApps
+            if (floatings.isNotEmpty()) {
+                val now = System.currentTimeMillis()
+                val desc = floatings.joinToString("、") { fa ->
+                    val min = ((now - fa.sinceMs) / 60_000L).coerceAtLeast(0L)
+                    val suffix = when {
+                        fa.isPrivacy -> "（隐私免读）"
+                        min > 0L -> "（已停留 $min 分钟）"
+                        else -> ""
+                    }
+                    "${fa.label}$suffix"
+                }
+                sb.append("\n- 悬浮小屏：$desc")
+            }
+        }
+        val bypassSummary = FloatCompanionStore.getBypassSummary(this)
+        if (bypassSummary.activeLocks.isNotEmpty()) {
+            val detail = bypassSummary.activeLocks.joinToString("、") { "「${it.label}」本次已放行 ${it.sessionCount} 次" }
+            val totalSuffix = if (bypassSummary.todayTotal > 0) "（今日累计 ${bypassSummary.todayTotal} 次）" else ""
+            sb.append("\n- 手动应急放行（1分钟）：$detail$totalSuffix")
+        } else if (bypassSummary.todayTotal > 0) {
+            sb.append("\n- 手动应急放行（1分钟）：今日累计 ${bypassSummary.todayTotal} 次")
+        }
+        return sb.toString()
+    }
+
     private fun buildLivePhoneHint(commitStepBaseline: Boolean = false): String {
         val pausedReading = FloatCompanionStore.isPausedReading(this)
         val floatForeground = MainActivity.isActivityForeground
@@ -1318,13 +1476,20 @@ class KeepAliveService : Service() {
         val curPkg = FloatAccessibilityService.currentPackage
         val appLine = buildCurrentAppPromptLine()
         val isPrivacy = !floatForeground && screenUsable && FloatCompanionStore.isPrivacyPackage(this, curPkg)
-        if (pausedReading || isPrivacy) return ""
-        // 无障碍完全没数据（未授权/刚启动）且不在 Float、也没息屏时，不硬编"桌面"
-        if (!floatForeground && screenUsable && FloatAccessibilityService.currentAppLabel.isBlank()) return ""
-        if (!floatForeground && screenUsable) {
+        if (pausedReading) return ""
+        if (screenUsable) {
             FloatAccessibilityService.instance?.refreshScreenTextNow()
         }
-        val txt = if (floatForeground || !screenUsable) "" else FloatAccessibilityService.screenText.take(300)
+        val hasFloating = screenUsable && FloatAccessibilityService.floatingApps.isNotEmpty()
+        if (isPrivacy && !hasFloating) return ""
+        // 无障碍完全没数据（未授权/刚启动）且不在 Float、也没息屏、也没悬浮小屏时，不硬编"桌面"
+        if (!floatForeground && screenUsable && !hasFloating && FloatAccessibilityService.currentAppLabel.isBlank()) return ""
+        val txt = when {
+            !screenUsable -> ""
+            floatForeground -> FloatAccessibilityService.floatingScreenText.take(300)
+            else -> FloatAccessibilityService.screenText.take(300)
+        }
+        val extraLines = buildFloatingAndBypassHintLines(screenUsable)
         val stepsLine = if (PhoneStatsAlarmHelper.hasStepPermission(this)) {
             val steps = FloatCompanionStore.getTodayRecordedSteps(this)
             if (steps > 0) {
@@ -1335,9 +1500,9 @@ class KeepAliveService : Service() {
             ""
         }
         return if (txt.isNotBlank()) {
-            "<real_phone_context>\n$appLine$stepsLine\n- 屏幕文字摘要：$txt\n</real_phone_context>"
+            "<real_phone_context>\n$appLine$extraLines$stepsLine\n- 屏幕文字摘要：$txt\n</real_phone_context>"
         } else {
-            "<real_phone_context>\n$appLine$stepsLine\n</real_phone_context>"
+            "<real_phone_context>\n$appLine$extraLines$stepsLine\n</real_phone_context>"
         }
     }
 
@@ -2846,16 +3011,22 @@ class KeepAliveService : Service() {
         val appLine = buildCurrentAppPromptLine()
         val pausedReading = FloatCompanionStore.isPausedReading(this)
         val isPrivacy = !floatForeground && screenUsable && FloatCompanionStore.isPrivacyPackage(this, FloatAccessibilityService.currentPackage)
-        val hasRealContext = floatForeground || !screenUsable || FloatAccessibilityService.currentAppLabel.isNotBlank()
-        if (!pausedReading && !isPrivacy && hasRealContext) {
-            if (!floatForeground && screenUsable) {
-                FloatAccessibilityService.instance?.refreshScreenTextNow()
+        if (!pausedReading && screenUsable) {
+            FloatAccessibilityService.instance?.refreshScreenTextNow()
+        }
+        val hasFloating = screenUsable && FloatAccessibilityService.floatingApps.isNotEmpty()
+        val hasRealContext = floatForeground || !screenUsable || hasFloating || FloatAccessibilityService.currentAppLabel.isNotBlank()
+        if (!pausedReading && (!isPrivacy || hasFloating) && hasRealContext) {
+            val txt = when {
+                !screenUsable -> ""
+                floatForeground -> FloatAccessibilityService.floatingScreenText.take(300)
+                else -> FloatAccessibilityService.screenText.take(300)
             }
-            val txt = if (floatForeground || !screenUsable) "" else FloatAccessibilityService.screenText.take(300)
+            val extraLines = buildFloatingAndBypassHintLines(screenUsable)
             val realHint = if (txt.isNotBlank()) {
-                "<real_phone_context>\n$appLine\n- 屏幕文字摘要：$txt\n</real_phone_context>"
+                "<real_phone_context>\n$appLine$extraLines\n- 屏幕文字摘要：$txt\n</real_phone_context>"
             } else {
-                "<real_phone_context>\n$appLine\n</real_phone_context>"
+                "<real_phone_context>\n$appLine$extraLines\n</real_phone_context>"
             }
             messagesArr.put(JSONObject().apply {
                 put("role", "system")

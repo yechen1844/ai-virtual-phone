@@ -43,6 +43,7 @@ class FloatPetOverlay(
     private val context: Context,
     private val onBeforeOpenChatPanel: (() -> Unit)? = null,
     private val onSendChatMessage: (text: String, includeScreen: Boolean) -> Unit,
+    private val onEmergencyBypassGranted: ((pkg: String, label: String, result: FloatCompanionStore.BypassGrantResult) -> Unit)? = null,
 ) {
     private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -1222,14 +1223,16 @@ class FloatPetOverlay(
                     FloatAccessibilityService.instance?.goHome()
                 }
             }
+            val usedCount = FloatCompanionStore.getLockBypassCount(context, pkg)
             val emergencyBtn = Button(context).apply {
-                text = "应急放行 1 分钟"
+                text = "应急放行 1 分钟（本次已用 $usedCount 次）"
                 textSize = 12f
                 setTextColor(Color.parseColor("#9CA3AF"))
                 setBackgroundColor(Color.TRANSPARENT)
                 setOnClickListener {
-                    FloatCompanionStore.grantEmergencyBypass(context, pkg, 60)
+                    val result = FloatCompanionStore.grantEmergencyBypass(context, pkg, 60, appLabel)
                     hideAppGateOverlay()
+                    onEmergencyBypassGranted?.invoke(pkg, appLabel, result)
                 }
             }
             root.addView(badge)

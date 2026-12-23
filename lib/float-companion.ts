@@ -63,6 +63,20 @@ export interface RealPhoneState {
   screenOffSeconds?: number;
   /** 人此刻就在 Float 里（无障碍看不到自己，靠 Activity 前台标记补齐） */
   floatForeground?: boolean;
+  hasFloatingApp?: boolean;
+  floatingApps?: Array<{
+    packageName: string;
+    name: string;
+    staySeconds: number;
+    isPrivacyApp?: boolean;
+  }>;
+  bypassTodayTotal?: number;
+  activeLockBypasses?: Array<{
+    packageName: string;
+    name: string;
+    sessionCount: number;
+    unlockAt: number;
+  }>;
   keepAliveRunning: boolean;
   mediaSessionActive: boolean;
   usageStatsGranted?: boolean;
@@ -635,6 +649,26 @@ export function buildRealPhoneContextForPrompt(
     "<real_phone_context>",
     appLine,
   ];
+  if (!screenIdle && Array.isArray(st.floatingApps) && st.floatingApps.length > 0) {
+    const desc = st.floatingApps
+      .map((fa) => {
+        const min = Math.floor((fa.staySeconds || 0) / 60);
+        if (fa.isPrivacyApp) return `${fa.name}（隐私免读）`;
+        return min > 0 ? `${fa.name}（已停留 ${min} 分钟）` : fa.name;
+      })
+      .join("、");
+    lines.push(`- 悬浮小屏：${desc}`);
+  }
+  const activeBypasses = Array.isArray(st.activeLockBypasses) ? st.activeLockBypasses : [];
+  const bypassToday = typeof st.bypassTodayTotal === "number" ? Math.max(0, Math.floor(st.bypassTodayTotal)) : 0;
+  if (activeBypasses.length > 0) {
+    const detail = activeBypasses
+      .map((b) => `「${b.name}」本次已放行 ${b.sessionCount} 次`)
+      .join("、");
+    lines.push(`- 手动应急放行（1分钟）：${detail}${bypassToday > 0 ? `（今日累计 ${bypassToday} 次）` : ""}`);
+  } else if (bypassToday > 0) {
+    lines.push(`- 手动应急放行（1分钟）：今日累计 ${bypassToday} 次`);
+  }
   if (st.battery >= 0) {
     lines.push(`- 手机电量：${st.battery}%${st.charging ? "（充电中）" : ""}`);
   }
@@ -652,11 +686,14 @@ export function buildRealPhoneContextForPrompt(
   if (st.inQuietPeriod) {
     lines.push(`- 免打扰状态：${who}当前处于【上课/静音免打扰时段】，请保持安静，不要发起全屏来电提醒，用柔和文字气泡交流即可。`);
   }
-  if (st.isPrivacyApp) {
+  const hasFloatingNonPrivacy = Array.isArray(st.floatingApps) && st.floatingApps.some((fa) => !fa.isPrivacyApp);
+  if (st.isPrivacyApp && !hasFloatingNonPrivacy) {
     lines.push("- 屏幕内容：当前为隐私敏感应用，已自动屏蔽读屏。");
   } else if (st.screenText && st.screenText.trim().length > 0 && !screenIdle) {
     const snippet = st.screenText.trim().slice(0, 600);
     lines.push(`- 屏幕文字摘要：${snippet}`);
+  } else if (st.isPrivacyApp && hasFloatingNonPrivacy) {
+    lines.push("- 主屏内容：当前为隐私敏感应用，已自动屏蔽读屏。");
   }
   lines.push("</real_phone_context>");
   return lines.join("\n");

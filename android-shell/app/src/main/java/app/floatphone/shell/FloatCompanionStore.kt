@@ -26,6 +26,7 @@ object FloatCompanionStore {
     private const val KEY_SCREEN_OFF_SINCE = "screen_off_since_ms"
     private const val KEY_APP_LOCKS_JSON = "app_locks_json"
     private const val KEY_EMERGENCY_BYPASS_JSON = "emergency_bypass_json"
+    private const val KEY_EMERGENCY_BYPASS_LOG_JSON = "emergency_bypass_log_json"
     private const val KEY_PET_CONFIG_JSON = "pet_config_json"
     private const val KEY_TIMED_WAKES_JSON = "native_timed_wakes_json"
     private const val KEY_LLM_CONFIG_JSON = "native_llm_config_json"
@@ -207,12 +208,184 @@ object FloatCompanionStore {
         return false
     }
 
-    /** 授予某应用 1 分钟应急放行后门 */
-    fun grantEmergencyBypass(ctx: Context, packageName: String, seconds: Int = 60) {
-        val raw = prefs(ctx).getString(KEY_EMERGENCY_BYPASS_JSON, "{}") ?: "{}"
-        val obj = runCatching { JSONObject(raw) }.getOrElse { JSONObject() }
-        obj.put(packageName, System.currentTimeMillis() + seconds * 1000L)
-        prefs(ctx).edit().putString(KEY_EMERGENCY_BYPASS_JSON, obj.toString()).apply()
+    data class BypassGrantResult(
+        val lockId: String,
+        val sessionCount: Int,
+        val todayTotal: Int,
+        val label: String,
+    )
+
+    data class ActiveLockBypassInfo(
+        val packageName: String,
+        val label: String,
+        val lockId: String,
+        val sessionCount: Int,
+        val unlockAt: Long,
+    )
+
+    data class BypassSummary(
+        val todayTotal: Int,
+        val activeLocks: List<ActiveLockBypassInfo>,
+    )
+
+    private fun resolveAppLabelFallback(ctx: Context, pkg: String, explicitLabel: String): String {
+        val trimmed = explicitLabel.trim()
+        if (trimmed.isNotEmpty()) return trimmed
+        return runCatching {
+            val ai = ctx.packageManager.getApplicationInfo(pkg, 0)
+            ctx.packageManager.getApplicationLabel(ai).toString().trim()
+        }.getOrDefault("").ifEmpty { pkg }
+    }
+
+    /** 读取当前锁定会话内已使用「应急放行 1 分钟」的次数 */
+    @Synchronized
+    fun getLockBypassCount(ctx: Context, packageName: String): Int {
+        val locks = getAppLocks(ctx)
+        val info = locks.optJSONObject(packageName) ?: return 0
+        val unlockAt = info.optLong("unlockAt", 0L)
+        if (unlockAt <= System.currentTimeMillis()) return 0
+        return info.optInt("bypassCount", 0).coerceAtLeast(0)
+    }
+
+    /** 授予某应用 1 分钟应急放行，并按「本次锁定」独立计数 + 记录自然日总参考数 */
+    @Synchronized
+    fun grantEmergencyBypass(
+        ctx: Context,
+        packageName: String,
+        seconds: Int = 60,
+        appLabel: String = "",
+    ): BypassGrantResult {
+        val now = System.currentTimeMillis()
+        val label = resolveAppLabelFallback(ctx, packageName, appLabel)
+
+        val bypassRaw = prefs(ctx).getString(KEY_EMERGENCY_BYPASS_JSON, "{}") ?: "{}"
+        val bypassObj = runCatching { JSONObject(bypassRaw) }.getOrElse { JSONObject() }
+        bypassObj.put(packageName, now + seconds * 1000L)
+
+        // 1) 更新本次锁定会话计数
+        val locks = getAppLocks(ctx)
+        val lockInfo = locks.optJSONObject(packageName)
+        var lockId = ""
+        var sessionCount = 0
+        if (lockInfo != null && lockInfo.optLong("unlockAt", 0L) > now) {
+            lockId = lockInfo.optString("lockId", "").ifBlank {
+                "lock_${lockInfo.optLong("unlockAt", now)}".also { lockInfo.put("lockId", it) }
+            }
+            sessionCount = lockInfo.optInt("bypassCount", 0).coerceAtLeast(0) + 1
+            lockInfo.put("bypassCount", sessionCount)
+            lockInfo.put("lastBypassAt", now)
+            if (lockInfo.optString("label").isBlank()) lockInfo.put("label", label)
+            locks.put(packageName, lockInfo)
+        }
+
+        // 2) 更新自然日累计汇总（仅作爱人参考，不用于阈值触发）
+        val today = todayDateKey()
+        val logRaw = prefs(ctx).getString(KEY_EMERGENCY_BYPASS_LOG_JSON, "{}") ?: "{}"
+        val parsedLog = runCatching { JSONObject(logRaw) }.getOrElse { JSONObject() }
+        val logObj = if (parsedLog.optString("day") == today) parsedLog else JSONObject().apply {
+            put("day", today)
+            put("totalCount", 0)
+            put("byPackage", JSONObject())
+            put("events", JSONArray())
+        }
+        val todayTotal = logObj.optInt("totalCount", 0).coerceAtLeast(0) + 1
+        logObj.put("totalCount", todayTotal)
+
+        val byPkg = logObj.optJSONObject("byPackage") ?: JSONObject().also { logObj.put("byPackage", it) }
+        val entry = byPkg.optJSONObject(packageName) ?: JSONObject()
+        entry.put("label", label)
+        entry.put("count", entry.optInt("count", 0).coerceAtLeast(0) + 1)
+        entry.put("lastAt", now)
+        byPkg.put(packageName, entry)
+
+        val events = logObj.optJSONArray("events") ?: JSONArray()
+        events.put(
+            JSONObject().apply {
+                put("pkg", packageName)
+                put("label", label)
+                put("at", now)
+                put("lockId", lockId)
+            },
+        )
+        val trimmedEvents = JSONArray()
+        val startIdx = (events.length() - 20).coerceAtLeast(0)
+        for (i in startIdx until events.length()) {
+            trimmedEvents.put(events.opt(i))
+        }
+        logObj.put("events", trimmedEvents)
+
+        prefs(ctx).edit()
+            .putString(KEY_EMERGENCY_BYPASS_JSON, bypassObj.toString())
+            .putString(KEY_APP_LOCKS_JSON, locks.toString())
+            .putString(KEY_EMERGENCY_BYPASS_LOG_JSON, logObj.toString())
+            .apply()
+
+        return BypassGrantResult(
+            lockId = lockId,
+            sessionCount = sessionCount,
+            todayTotal = todayTotal,
+            label = label,
+        )
+    }
+
+    /** 检查并原子占位本次锁定的超限放行提醒（防连点重复发消息） */
+    @Synchronized
+    fun tryClaimBypassAlert(
+        ctx: Context,
+        packageName: String,
+        lockId: String,
+        cooldownMs: Long = 60_000L,
+    ): Boolean {
+        val now = System.currentTimeMillis()
+        val locks = getAppLocks(ctx)
+        val lockInfo = locks.optJSONObject(packageName) ?: return false
+        if (lockInfo.optLong("unlockAt", 0L) <= now) return false
+        val currentLockId = lockInfo.optString("lockId", "")
+        if (lockId.isNotBlank() && currentLockId.isNotBlank() && currentLockId != lockId) return false
+        val lastAlertAt = lockInfo.optLong("lastBypassAlertAt", 0L)
+        if (lastAlertAt > 0L && now - lastAlertAt < cooldownMs) return false
+        lockInfo.put("lastBypassAlertAt", now)
+        locks.put(packageName, lockInfo)
+        prefs(ctx).edit().putString(KEY_APP_LOCKS_JSON, locks.toString()).apply()
+        return true
+    }
+
+    /** 读取当前生效锁定的放行次数与今日累计参考数 */
+    @Synchronized
+    fun getBypassSummary(ctx: Context): BypassSummary {
+        val now = System.currentTimeMillis()
+        val today = todayDateKey()
+        val logRaw = prefs(ctx).getString(KEY_EMERGENCY_BYPASS_LOG_JSON, "{}") ?: "{}"
+        val logObj = runCatching { JSONObject(logRaw) }.getOrElse { JSONObject() }
+        val todayTotal = if (logObj.optString("day") == today) {
+            logObj.optInt("totalCount", 0).coerceAtLeast(0)
+        } else {
+            0
+        }
+
+        val locks = getAppLocks(ctx)
+        val activeList = mutableListOf<ActiveLockBypassInfo>()
+        val keys = locks.keys()
+        while (keys.hasNext()) {
+            val pkg = keys.next()
+            val info = locks.optJSONObject(pkg) ?: continue
+            val unlockAt = info.optLong("unlockAt", 0L)
+            if (unlockAt <= now) continue
+            val count = info.optInt("bypassCount", 0).coerceAtLeast(0)
+            if (count <= 0) continue
+            val label = resolveAppLabelFallback(ctx, pkg, info.optString("label", ""))
+            activeList.add(
+                ActiveLockBypassInfo(
+                    packageName = pkg,
+                    label = label,
+                    lockId = info.optString("lockId", ""),
+                    sessionCount = count,
+                    unlockAt = unlockAt,
+                ),
+            )
+        }
+        activeList.sortByDescending { it.sessionCount }
+        return BypassSummary(todayTotal = todayTotal, activeLocks = activeList)
     }
 
     private fun isInEmergencyBypass(ctx: Context, packageName: String): Boolean {
@@ -224,11 +397,19 @@ object FloatCompanionStore {
 
     fun lockApp(ctx: Context, packageName: String, minutes: Int, reason: String = ""): Boolean {
         if (isProtectedPackage(ctx, packageName)) return false
+        val now = System.currentTimeMillis()
         val locks = getAppLocks(ctx)
-        val unlockAt = System.currentTimeMillis() + minutes.coerceAtLeast(1) * 60_000L
+        val unlockAt = now + minutes.coerceAtLeast(1) * 60_000L
+        val lockId = "lock_${now}_${(Math.random() * 100000).toInt()}"
+        val label = resolveAppLabelFallback(ctx, packageName, "")
         val info = JSONObject().apply {
+            put("lockId", lockId)
+            put("label", label)
             put("unlockAt", unlockAt)
             put("reason", reason)
+            put("bypassCount", 0)
+            put("lastBypassAt", 0L)
+            put("lastBypassAlertAt", 0L)
         }
         locks.put(packageName, info)
         prefs(ctx).edit().putString(KEY_APP_LOCKS_JSON, locks.toString()).apply()

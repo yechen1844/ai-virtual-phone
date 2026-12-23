@@ -144,6 +144,19 @@ class FloatCompanionBridge(
         // 人就在 Float 里时，无障碍看到的仍是切出去前的那个 App。这里统一改口，
         // 否则角色会一直以为对方还在刷小说，进而误判对方没睡、反复强行切回与追加主动消息。
         val floatForeground = MainActivity.isActivityForeground
+        val nowMs = System.currentTimeMillis()
+        val floatingList = if (screenIdle) emptyList() else FloatAccessibilityService.floatingApps
+        val floatingArr = JSONArray()
+        for (fa in floatingList) {
+            floatingArr.put(
+                JSONObject().apply {
+                    put("packageName", fa.packageName)
+                    put("name", fa.label)
+                    put("staySeconds", ((nowMs - fa.sinceMs) / 1000L).coerceAtLeast(0L))
+                    put("isPrivacyApp", fa.isPrivacy)
+                },
+            )
+        }
         val effectiveAppName = when {
             floatForeground -> "Float（正在和你聊天）"
             screenIdle -> "（已息屏）"
@@ -154,11 +167,23 @@ class FloatCompanionBridge(
         val screenOffSeconds = if (screenIdle) FloatCompanionStore.getScreenOffSeconds(context) else 0L
 
         val screenText = when {
-            floatForeground -> ""
             screenIdle -> ""
             pausedReading -> ""
-            isPrivacyApp -> ""
+            floatForeground -> FloatAccessibilityService.floatingScreenText
+            isPrivacyApp -> FloatAccessibilityService.floatingScreenText
             else -> FloatAccessibilityService.screenText
+        }
+        val bypassSummary = FloatCompanionStore.getBypassSummary(context)
+        val activeBypassArr = JSONArray()
+        for (b in bypassSummary.activeLocks) {
+            activeBypassArr.put(
+                JSONObject().apply {
+                    put("packageName", b.packageName)
+                    put("name", b.label)
+                    put("sessionCount", b.sessionCount)
+                    put("unlockAt", b.unlockAt)
+                },
+            )
         }
         val usageGranted = PhoneStatsAlarmHelper.hasUsageStatsPermission(context)
         val stepGranted = PhoneStatsAlarmHelper.hasStepPermission(context)
@@ -174,6 +199,10 @@ class FloatCompanionBridge(
             put("currentAppName", effectiveAppName)
             put("staySeconds", effectiveStaySeconds)
             put("isPrivacyApp", effectivePrivacy)
+            put("hasFloatingApp", floatingList.isNotEmpty())
+            put("floatingApps", floatingArr)
+            put("bypassTodayTotal", bypassSummary.todayTotal)
+            put("activeLockBypasses", activeBypassArr)
             put("screenText", screenText)
             put("battery", batteryPct)
             put("charging", isCharging)
