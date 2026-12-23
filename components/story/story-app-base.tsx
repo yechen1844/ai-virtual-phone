@@ -84,8 +84,10 @@ import {
   exportStorySessionFile,
   extractCleanStoryText,
   getStorySessionDisplayLabel,
+  resolveStoryMessageRenderedText,
   type StoryExportFormat,
   type StoryExportOptions,
+  type StoryRenderContext,
 } from "@/lib/story-export";
 import {
   StoryExportModal,
@@ -99,7 +101,8 @@ import { SessionCustomCSS } from "@/components/ui/session-custom-css";
 import { STORY_CSS_EXAMPLE } from "@/lib/css-examples";
 import { applyEditOutputRegex } from "@/lib/llm-prompt-assembler";
 import { MacroEngine } from "@/lib/macro-engine";
-import { cleanStreamText } from "@/lib/stream-preview";
+import { cleanStreamText, createStreamPreviewThrottle } from "@/lib/stream-preview";
+import { parseStoryStreamPreview } from "@/lib/story-parser";
 
 type StoryAppProps = {
   onClose: () => void;
@@ -235,10 +238,12 @@ function StoryStreamingBubble({
   characterName,
   avatar,
   text,
+  rendered,
 }: {
   characterName: string;
   avatar?: string;
   text: string;
+  rendered?: boolean;
 }) {
   return (
     <article className="story-row" data-role="assistant">
@@ -253,7 +258,15 @@ function StoryStreamingBubble({
       </div>
       <div className="story-bubble-wrap">
         <div className="story-bubble story-streaming-bubble" aria-label="正在流式生成剧情">
-          <div className="story-stream-text">{text}</div>
+          {rendered ? (
+            <StoryHtmlRenderer
+              content={text}
+              messageId="story-stream-preview"
+              serifIframeFallback
+            />
+          ) : (
+            <div className="story-stream-text">{text}</div>
+          )}
         </div>
       </div>
     </article>
@@ -350,10 +363,11 @@ export function StoryApp({ onClose }: StoryAppProps) {
   const [contextExcludedTagsDraft, setContextExcludedTagsDraft] = useState("");
   // 生成状态按会话记录：避免在 A 会话生成时切到 B 会话也显示"正在生成"
   const [generatingSessionIds, setGeneratingSessionIds] = useState<ReadonlySet<string>>(() => new Set());
-  // 流式生成预览：累积增量 + rAF 节流后的可见正文（仅当前会话生成期间有值）
-  const [streamPreview, setStreamPreview] = useState<string | null>(null);
+  // 流式生成预览：累积增量 + 节流正则渲染后的内容（仅当前会话生成期间有值）
+  const [streamPreview, setStreamPreview] = useState<{ text: string; rendered: boolean } | null>(null);
   const streamAccumRef = useRef("");
   const streamParseFrameRef = useRef(0);
+  const streamThrottleRef = useRef(createStreamPreviewThrottle(140));
   // 抽屉滑动手势用 ref 而不是 state：手指按住时 touchmove 每帧都在触发，
   // 逐帧 setState 会让整个剧情页以事件频率重渲染（iOS 上拉到顶/底按住不动时
   // 表现为持续的重排/闪烁）
@@ -482,6 +496,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
       cancelAnimationFrame(streamParseFrameRef.current);
       streamParseFrameRef.current = 0;
     }
+    streamThrottleRef.current.reset();
     streamAccumRef.current = "";
     setStreamPreview(null);
   }, []);
@@ -514,21 +529,55 @@ export function StoryApp({ onClose }: StoryAppProps) {
   /** 当前会话是否开启流式生成（按会话独立，默认关） */
   const streamEnabled = currentSession?.stream === true;
 
-  /** 构造流式增量回调：累积原文 → rAF 节流 → 净化后显示。
-   *  净化会剥掉折叠标签等配置型标签块，避免流式阶段把 <think> 原文露在气泡里。 */
-  const createStreamDeltaHandler = useCallback((foldTags: string | undefined, isCurrent: () => boolean) => {
-    const stripXmlTags = (foldTags ?? "think,thinking")
+  /** 构造流式增量回调：累积原文 → 140ms 节流 → 正则解析 + 折叠隐藏 → StoryHtmlRenderer 实时渲染。
+   *  解析异常（如未绑 API）时自动回退到 cleanStreamText 纯文本预览。 */
+  const createStreamDeltaHandler = useCallback((characterId: string, foldTags: string | undefined, isCurrent: () => boolean) => {
+    const effectiveFoldTags = foldTags?.trim() || "think,thinking,summary";
+    const stripXmlTags = effectiveFoldTags
       .split(",").map(tag => tag.trim()).filter(Boolean);
+    let renderConfig: { regexes: ReturnType<typeof getStoryRenderSignature>["regexes"]; summaryTag: string; macroEngine: MacroEngine } | null = null;
+    try {
+      const { regexes } = getStoryRenderSignature(characterId);
+      const char = loadCharacters().find((c) => c.id === characterId);
+      const user = resolveUserIdentity(characterId, "story") ?? resolveUserIdentity(characterId) ?? resolveUserIdentity();
+      const bindings = loadBindingConfig();
+      const slot = resolveBinding(bindings, characterId, "story");
+      const presets = loadPresets();
+      const boundPreset = slot.presetId
+        ? presets.find((p) => p.id === slot.presetId)
+        : presets.find((p) => p.builtIn);
+      const summaryTag = boundPreset?.story_summary_tag?.trim() || "summary";
+      const macroEngine = new MacroEngine(char?.name ?? "", user?.name ?? "用户");
+      renderConfig = { regexes, summaryTag, macroEngine };
+    } catch {
+      renderConfig = null;
+    }
     return (delta: string) => {
       if (!isCurrent()) return;
       streamAccumRef.current += delta;
-      // 剧情正文较长且解析（净化）较重：合并到下一帧统一处理，避免一帧多段增量重复计算
-      if (streamParseFrameRef.current) return;
-      streamParseFrameRef.current = window.requestAnimationFrame(() => {
-        streamParseFrameRef.current = 0;
-        if (!isCurrent()) return;
-        const cleaned = cleanStreamText(streamAccumRef.current, { stripXmlTags });
-        setStreamPreview(cleaned || null);
+      // 节流（140ms 最多重算一次）：正则 + marked 解析成本随文本增长，避免 60fps 卡顿
+      streamThrottleRef.current.schedule(() => {
+        if (streamParseFrameRef.current) return;
+        streamParseFrameRef.current = window.requestAnimationFrame(() => {
+          streamParseFrameRef.current = 0;
+          if (!isCurrent()) return;
+          if (renderConfig) {
+            try {
+              const renderedText = parseStoryStreamPreview(streamAccumRef.current, renderConfig.regexes, {
+                summaryTag: renderConfig.summaryTag,
+                foldTags: effectiveFoldTags,
+                macroEngine: renderConfig.macroEngine,
+                activeTags: ["story"],
+              });
+              setStreamPreview(renderedText ? { text: renderedText, rendered: true } : null);
+              return;
+            } catch {
+              // 兜底走纯文本净化
+            }
+          }
+          const cleaned = cleanStreamText(streamAccumRef.current, { stripXmlTags });
+          setStreamPreview(cleaned ? { text: cleaned, rendered: false } : null);
+        });
       });
     };
   }, []);
@@ -862,7 +911,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
         sessionContextExcludedTags: targetSession?.contextExcludedTags,
         signal: generationRun.controller.signal,
         onStreamDelta: targetSession?.stream === true
-          ? createStreamDeltaHandler(targetSession?.foldTags, isCurrentGeneration)
+          ? createStreamDeltaHandler(characterId, targetSession?.foldTags, isCurrentGeneration)
           : undefined,
       });
       if (!isCurrentGeneration()) return;
@@ -1099,13 +1148,39 @@ export function StoryApp({ onClose }: StoryAppProps) {
     }, 120);
   }
 
+  function buildRenderContext(characterId: string, foldTags?: string): StoryRenderContext | undefined {
+    try {
+      const { regexes, regexSignature, parserVersion } = getStoryRenderSignature(characterId);
+      const char = characters.find((c) => c.id === characterId);
+      const user = resolveUserIdentity(characterId, "story") ?? resolveUserIdentity(characterId) ?? resolveUserIdentity();
+      const bindings = loadBindingConfig();
+      const slot = resolveBinding(bindings, characterId, "story");
+      const presets = loadPresets();
+      const boundPreset = slot.presetId
+        ? presets.find((p) => p.id === slot.presetId)
+        : presets.find((p) => p.builtIn);
+      const summaryTag = boundPreset?.story_summary_tag?.trim() || "summary";
+      return {
+        regexes,
+        regexSignature,
+        parserVersion,
+        foldTags: foldTags?.trim() || "think,thinking,summary",
+        summaryTag,
+        macroEngine: new MacroEngine(char?.name ?? "", user?.name ?? "用户"),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
   function handleToggleMessageFavorite(msg: StoryMessage) {
     if (!currentSession) return;
     if (isStoryMessageFavorited(msg.id)) {
       removeStoryFavoriteByMessage(msg.id);
       showToast("已取消收藏");
     } else {
-      const excerpt = buildStoryExcerpt(msg, currentSession.foldTags, 180);
+      const renderContext = buildRenderContext(currentSession.characterId, currentSession.foldTags);
+      const excerpt = buildStoryExcerpt(msg, currentSession.foldTags, 180, renderContext);
       addStoryFavorite({ sessionId: currentSession.id, messageId: msg.id, excerpt });
       showToast("已加入收藏夹");
     }
@@ -1218,6 +1293,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
     if (!exportModal || !currentCharacter) return;
     try {
       if (exportModal.kind === "session" && currentSession) {
+        const renderContext = buildRenderContext(currentSession.characterId, currentSession.foldTags);
         await exportStorySessionFile({
           characterName: currentCharacter.name,
           userName: userIdentity?.name || "我",
@@ -1227,7 +1303,8 @@ export function StoryApp({ onClose }: StoryAppProps) {
           options: {
             ...options,
             foldTags: currentSession.foldTags,
-            summaryTag: resolveCurrentSummaryTag(),
+            summaryTag: renderContext?.summaryTag || resolveCurrentSummaryTag(),
+            renderContext,
           },
         });
         showToast("已开始下载");
@@ -1236,11 +1313,13 @@ export function StoryApp({ onClose }: StoryAppProps) {
         const owner = characters.find((c) => c.id === fav.characterId)?.name || currentCharacter.name;
         const liveMsg = loadStoryMessages(fav.sessionId).find((m) => m.id === fav.messageId);
         const liveSess = getStorySessionById(fav.sessionId);
+        const renderContext = buildRenderContext(fav.characterId, liveSess?.foldTags);
         await exportStoryFavoriteFile({
           characterName: owner,
           favorite: fav,
-          rawContent: liveMsg?.rawContent,
+          message: liveMsg,
           foldTags: liveSess?.foldTags,
+          renderContext,
           format: format === "json" ? "md" : format,
         });
         showToast("已开始下载");
@@ -1263,6 +1342,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
     try {
       const companionName = characters.find((c) => c.id === payload.companionCharacterId)?.name || currentCharacter.name;
       if (shelfModal.kind === "session" && currentSession) {
+        const renderContext = buildRenderContext(currentSession.characterId, currentSession.foldTags);
         await addStoryToReadingShelf({
           title: payload.title,
           author: `${userIdentity?.name || "我"} x ${currentCharacter.name}`,
@@ -1274,7 +1354,8 @@ export function StoryApp({ onClose }: StoryAppProps) {
           excludeFoldTags: payload.excludeFoldTags,
           foldTags: currentSession.foldTags,
           includeSummary: payload.includeSummary,
-          summaryTag: resolveCurrentSummaryTag(),
+          summaryTag: renderContext?.summaryTag || resolveCurrentSummaryTag(),
+          renderContext,
         });
         showToast(`已加入共读书架，默认陪伴：${companionName}`);
       } else if (shelfModal.kind === "favorite") {
@@ -1282,11 +1363,14 @@ export function StoryApp({ onClose }: StoryAppProps) {
         const owner = characters.find((c) => c.id === fav.characterId)?.name || currentCharacter.name;
         const liveMsg = loadStoryMessages(fav.sessionId).find((m) => m.id === fav.messageId);
         const liveSess = getStorySessionById(fav.sessionId);
+        const renderContext = buildRenderContext(fav.characterId, liveSess?.foldTags);
         const content = liveMsg
-          ? extractCleanStoryText(liveMsg.rawContent, {
+          ? extractCleanStoryText(resolveStoryMessageRenderedText(liveMsg, renderContext), {
             excludeFoldTags: true,
             foldTags: liveSess?.foldTags,
             includeSummary: false,
+            summaryTag: renderContext?.summaryTag,
+            stripMarkdown: true,
           })
           : fav.excerpt;
         await addFavoriteToReadingShelf({
@@ -1339,7 +1423,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
         sessionContextExcludedTags: targetSession?.contextExcludedTags,
         signal: generationRun.controller.signal,
         onStreamDelta: targetSession?.stream === true
-          ? createStreamDeltaHandler(targetSession?.foldTags, isCurrentGeneration)
+          ? createStreamDeltaHandler(characterId, targetSession?.foldTags, isCurrentGeneration)
           : undefined,
       });
       if (!isCurrentGeneration()) return;
@@ -2140,7 +2224,8 @@ export function StoryApp({ onClose }: StoryAppProps) {
                 <StoryStreamingBubble
                   characterName={currentCharacter.name}
                   avatar={currentCharacter.avatar || undefined}
-                  text={streamPreview}
+                  text={streamPreview.text}
+                  rendered={streamPreview.rendered}
                 />
               ) : (
                 <StoryGeneratingIndicator

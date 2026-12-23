@@ -128,3 +128,73 @@ export function parseStoryResponse(
     summaryText,
   };
 }
+
+/**
+ * 流式预览专用解析：
+ * - 先把末尾「尚未闭合」的折叠标签（如 <think>…）、HTML 草稿注释（<!--…）、
+ *   以及未闭合的 ```html 代码块暂时隐藏，避免流式过程中露出原始思维链或标签残片；
+ * - 已闭合的块照常保留，并复用 parseStoryResponse 跑输出正则 + 推理正则 + 折叠标记，
+ *   让流式生成期间就能看到和最终落库一致的排版渲染效果。
+ */
+export function parseStoryStreamPreview(
+  rawAccumulated: string,
+  regexes: RegexConfig[],
+  options?: { summaryTag?: string; foldTags?: string; macroEngine?: MacroEngine; activeTags?: string[] },
+): string {
+  if (!rawAccumulated) return "";
+  let text = rawAccumulated;
+
+  // 1. 隐藏未闭合的折叠标签块（已闭合的保留给 parseStoryResponse 正常折叠）
+  const effectiveSummaryTag = options?.summaryTag?.trim();
+  const foldList = Array.from(new Set(
+    [
+      ...(options?.foldTags ?? "think,thinking,summary").split(",").map((t) => t.trim()).filter(Boolean),
+      ...(effectiveSummaryTag ? [effectiveSummaryTag] : []),
+    ]
+  ));
+  for (const tag of foldList) {
+    const escaped = escapeTagName(tag);
+    // 先把已闭合的该标签块临时占位，再剥掉任何未闭合的开标签到结尾，最后还原已闭合块
+    const closed: string[] = [];
+    const openCloseRx = new RegExp(`<${escaped}>[\\s\\S]*?<\\/${escaped}>`, "gi");
+    text = text.replace(openCloseRx, (match) => {
+      const token = `\x00STREAM_CLOSED_${closed.length}\x00`;
+      closed.push(match);
+      return token;
+    });
+    text = text.replace(new RegExp(`<${escaped}(?:\\s[^>]*)?>[\\s\\S]*$`, "gi"), "");
+    // 也处理末尾刚吐了一半的开标签，如 "<thi" 或 "<summa"
+    const lastLt = text.lastIndexOf("<");
+    if (lastLt !== -1 && text.indexOf(">", lastLt) === -1) {
+      const partial = text.slice(lastLt + 1).toLowerCase();
+      if (partial.length > 0 && tag.toLowerCase().startsWith(partial)) {
+        text = text.slice(0, lastLt);
+      }
+    }
+    for (let i = 0; i < closed.length; i++) {
+      text = text.replace(`\x00STREAM_CLOSED_${i}\x00`, closed[i]);
+    }
+  }
+
+  // 2. 隐藏末尾尚未闭合的 HTML 注释（如 4a4c 草稿注释）
+  const lastCommentOpen = text.lastIndexOf("<!--");
+  if (lastCommentOpen !== -1 && text.indexOf("-->", lastCommentOpen) === -1) {
+    text = text.slice(0, lastCommentOpen);
+  }
+
+  // 3. 隐藏末尾尚未闭合的 ```html 代码块，避免卡片代码裸露闪烁
+  const closedHtmlBlocks: string[] = [];
+  text = text.replace(/```html\s*\n[\s\S]*?```/gi, (match) => {
+    const token = `\x00STREAM_HTML_${closedHtmlBlocks.length}\x00`;
+    closedHtmlBlocks.push(match);
+    return token;
+  });
+  text = text.replace(/```html[\s\S]*$/i, "");
+  for (let i = 0; i < closedHtmlBlocks.length; i++) {
+    text = text.replace(`\x00STREAM_HTML_${i}\x00`, closedHtmlBlocks[i]);
+  }
+
+  if (!text.trim()) return "";
+
+  return parseStoryResponse(text, regexes, options).renderedText;
+}

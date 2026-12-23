@@ -1,6 +1,9 @@
 import { downloadFile } from "./download-utils";
+import type { MacroEngine } from "./macro-engine";
 import { addBook, saveChapters, saveProgress } from "./reading-storage";
 import type { Book, BookChapter } from "./reading-types";
+import type { RegexConfig } from "./settings-types";
+import { parseStoryResponse } from "./story-parser";
 import {
   isExtraStorySession,
   type StoryFavoriteItem,
@@ -10,12 +13,22 @@ import {
 
 export type StoryExportFormat = "md" | "txt" | "json";
 
+export type StoryRenderContext = {
+  regexes: RegexConfig[];
+  regexSignature?: string;
+  parserVersion?: number;
+  foldTags?: string;
+  summaryTag?: string;
+  macroEngine?: MacroEngine;
+};
+
 export type StoryExportOptions = {
   excludeFoldTags: boolean;
   includeSummary: boolean;
   includeSystem: boolean;
   foldTags?: string;
   summaryTag?: string;
+  renderContext?: StoryRenderContext;
 };
 
 const DEFAULT_STRIP_TAGS = ["think", "thinking", "reasoning"];
@@ -42,27 +55,95 @@ function normalizeTagList(raw?: string): string[] {
   return Array.from(new Set([...DEFAULT_STRIP_TAGS, ...list]));
 }
 
+/**
+ * 获取一条剧情消息「正则解析后」的文本。
+ * 优先复用与当前正则签名一致的 renderedContent；否则现场跑 parseStoryResponse。
+ */
+export function resolveStoryMessageRenderedText(
+  message: Pick<StoryMessage, "role" | "rawContent" | "renderedContent" | "regexSignature" | "parserVersion">,
+  renderContext?: StoryRenderContext,
+): string {
+  if (message.role !== "assistant") return message.rawContent || "";
+
+  const cacheFresh = Boolean(
+    message.renderedContent
+    && (!renderContext?.regexSignature || message.regexSignature === renderContext.regexSignature)
+    && (!renderContext?.parserVersion || message.parserVersion === renderContext.parserVersion)
+  );
+  if (cacheFresh && message.renderedContent) {
+    return message.renderedContent;
+  }
+
+  if (renderContext?.regexes) {
+    try {
+      return parseStoryResponse(message.rawContent || "", renderContext.regexes, {
+        summaryTag: renderContext.summaryTag,
+        foldTags: renderContext.foldTags,
+        macroEngine: renderContext.macroEngine,
+        activeTags: ["story"],
+      }).renderedText;
+    } catch {
+      // 回退到已有渲染缓存或原文
+    }
+  }
+
+  return message.renderedContent || message.rawContent || "";
+}
+
+/**
+ * 把「正则解析后的文本」清洗为可读正文：
+ * - 去掉 <!--RHR-FOLD:...--> 折叠块（思维链、摘要等，除非明确要求保留摘要）；
+ * - 去掉 <details> 折叠块、```html 卡片代码块、<style>/<script> 与 HTML 注释；
+ * - 去掉残留的思考/折叠标签及 HTML 标签，解码实体；
+ * - 去掉每行段首多余的半角/全角空格（避免导入阅读器后重复缩进）。
+ */
 export function extractCleanStoryText(
-  rawText: string,
+  textInput: string,
   options?: {
     excludeFoldTags?: boolean;
     foldTags?: string;
     includeSummary?: boolean;
     summaryTag?: string;
+    stripMarkdown?: boolean;
   },
 ): string {
-  let text = rawText || "";
+  let text = textInput || "";
   const effectiveSummaryTag = (options?.summaryTag?.trim() || "summary").toLowerCase();
+  const isSummaryLabel = (label: string) => {
+    const low = label.trim().toLowerCase();
+    return low === effectiveSummaryTag || low === "summary" || low === "摘要";
+  };
 
-  // 移除草稿 / 内部 HTML 注释（如 4a4c 草稿注释与折叠标记注释）
+  // 1. 先处理 parseStoryResponse 产出的折叠标记块 <!--RHR-FOLD:label-->...<!--/RHR-FOLD-->
+  text = text.replace(
+    /<!--RHR-FOLD:([^>]+)-->\s*([\s\S]*?)\s*<!--\/RHR-FOLD-->/gi,
+    (_match, label: string, inner: string) => {
+      if (options?.includeSummary && isSummaryLabel(label)) {
+        return `\n${inner.trim()}\n`;
+      }
+      return "";
+    },
+  );
+
+  // 2. 移除 ```html ... ``` 渲染卡片代码块（书籍正文中不显示 HTML 源码）
+  text = text.replace(/```html\s*\n[\s\S]*?```/gi, "");
+
+  // 3. 移除 style / script 块
+  text = text.replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "");
+  text = text.replace(/<script[^>]*>[\s\S]*?<\/script>/gi, "");
+
+  // 4. 移除 <details>...</details> 折叠块（如正则生成的思考/状态/草稿折叠）
+  if (options?.excludeFoldTags !== false) {
+    text = text.replace(/<details\b[^>]*>[\s\S]*?<\/details>/gi, "");
+  }
+
+  // 5. 移除剩余 HTML 注释（如 4a4c 草稿注释）
   text = text.replace(/<!--[\s\S]*?-->/g, "");
 
-  // 移除思考与折叠标签块
+  // 6. 移除尚未被折叠标记处理的思考与折叠标签块
   if (options?.excludeFoldTags !== false) {
     const tags = normalizeTagList(options?.foldTags).filter((tag) => {
-      if (options?.includeSummary && (tag === effectiveSummaryTag || tag === "summary" || tag === "摘要")) {
-        return false;
-      }
+      if (options?.includeSummary && isSummaryLabel(tag)) return false;
       return true;
     });
     if (tags.length > 0) {
@@ -71,32 +152,52 @@ export function extractCleanStoryText(
     }
   }
 
-  // 根据选项保留或移除摘要标签
+  // 7. 根据选项保留或移除摘要标签
   if (!options?.includeSummary) {
     const summaryTags = Array.from(new Set([effectiveSummaryTag, "summary", "摘要"].filter(Boolean)));
     const alt = summaryTags.map(escapeRegExp).join("|");
     text = text.replace(new RegExp(`<(${alt})>[\\s\\S]*?<\\/\\1>`, "gi"), "");
   }
 
-  // 移除 style / script 块，避免导出 HTML 代码噪声
-  text = text.replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "");
-  text = text.replace(/<script[^>]*>[\s\S]*?<\/script>/gi, "");
-
-  // 常见块级 HTML 标签转换行
+  // 8. 常见块级 HTML 标签转换行，再移除剩余标签
   text = text
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<\/(p|div|li|blockquote|h[1-6]|tr)>/gi, "\n")
     .replace(/<[^>]+>/g, "");
 
   text = decodeHtmlEntities(text);
-  return text.replace(/\r\n/g, "\n").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+
+  if (options?.stripMarkdown) {
+    text = text
+      .replace(/^#{1,6}\s+/gm, "")
+      .replace(/\*\*(.*?)\*\*/g, "$1")
+      .replace(/\*(.*?)\*/g, "$1");
+  }
+
+  // 9. 归一化换行并去掉每行段首多余半角/全角空格
+  text = text
+    .replace(/\r\n/g, "\n")
+    .replace(/^[ \t\u3000\u00a0]+/gm, "")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  return text;
 }
 
-export function buildStoryExcerpt(message: StoryMessage, foldTags?: string, maxLen = 180): string {
-  const cleaned = extractCleanStoryText(message.rawContent, {
+export function buildStoryExcerpt(
+  message: StoryMessage,
+  foldTags?: string,
+  maxLen = 180,
+  renderContext?: StoryRenderContext,
+): string {
+  const source = resolveStoryMessageRenderedText(message, renderContext);
+  const cleaned = extractCleanStoryText(source, {
     excludeFoldTags: true,
     foldTags,
     includeSummary: false,
+    summaryTag: renderContext?.summaryTag,
+    stripMarkdown: true,
   })
     .replace(/[#>*_`]+/g, "")
     .replace(/\s+/g, " ")
@@ -163,7 +264,8 @@ export function formatStoryAsMarkdown(
 
   for (const msg of messages) {
     if (msg.role === "system" && !opts.includeSystem) continue;
-    const body = extractCleanStoryText(msg.rawContent, {
+    const source = resolveStoryMessageRenderedText(msg, opts.renderContext);
+    const body = extractCleanStoryText(source, {
       excludeFoldTags: opts.excludeFoldTags,
       foldTags: opts.foldTags,
       includeSummary: opts.includeSummary,
@@ -202,15 +304,14 @@ export function formatStoryAsPlainText(
 
   for (const msg of messages) {
     if (msg.role === "system" && !opts.includeSystem) continue;
-    const body = extractCleanStoryText(msg.rawContent, {
+    const source = resolveStoryMessageRenderedText(msg, opts.renderContext);
+    const body = extractCleanStoryText(source, {
       excludeFoldTags: opts.excludeFoldTags,
       foldTags: opts.foldTags,
       includeSummary: opts.includeSummary,
       summaryTag: opts.summaryTag,
-    })
-      .replace(/^#{1,6}\s+/gm, "")
-      .replace(/\*\*(.*?)\*\*/g, "$1")
-      .replace(/\*(.*?)\*/g, "$1");
+      stripMarkdown: true,
+    });
     if (!body) continue;
     const speaker = formatRoleLabel(msg.role, characterName, userName);
     lines.push(`【${speaker}】`);
@@ -296,13 +397,20 @@ export async function exportStorySessionFile(params: {
 export async function exportStoryFavoriteFile(params: {
   characterName: string;
   favorite: StoryFavoriteItem;
-  rawContent?: string;
+  message?: StoryMessage;
   foldTags?: string;
+  renderContext?: StoryRenderContext;
   format: "md" | "txt";
 }): Promise<void> {
-  const { characterName, favorite, rawContent, foldTags, format } = params;
-  const text = rawContent
-    ? extractCleanStoryText(rawContent, { excludeFoldTags: true, foldTags, includeSummary: false })
+  const { characterName, favorite, message, foldTags, renderContext, format } = params;
+  const text = message
+    ? extractCleanStoryText(resolveStoryMessageRenderedText(message, renderContext), {
+      excludeFoldTags: true,
+      foldTags,
+      includeSummary: false,
+      summaryTag: renderContext?.summaryTag,
+      stripMarkdown: format === "txt",
+    })
     : favorite.excerpt;
   const modeLabel = favorite.isExtraSnapshot ? "番外收藏" : "主线收藏";
   const content = format === "md"
@@ -333,6 +441,7 @@ export async function addStoryToReadingShelf(params: {
   foldTags?: string;
   includeSummary?: boolean;
   summaryTag?: string;
+  renderContext?: StoryRenderContext;
 }): Promise<Book> {
   const now = new Date().toISOString();
   const bookId = `book_story_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -341,11 +450,12 @@ export async function addStoryToReadingShelf(params: {
     .filter((msg) => msg.role !== "system")
     .map((msg) => ({
       role: msg.role,
-      text: extractCleanStoryText(msg.rawContent, {
+      text: extractCleanStoryText(resolveStoryMessageRenderedText(msg, params.renderContext), {
         excludeFoldTags: params.excludeFoldTags ?? true,
         foldTags: params.foldTags,
         includeSummary: params.includeSummary ?? false,
         summaryTag: params.summaryTag,
+        stripMarkdown: true,
       }),
     }))
     .filter((item) => item.text.length > 0);

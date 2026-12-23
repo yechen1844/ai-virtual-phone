@@ -189,7 +189,7 @@ function MarkdownSegment({ content, scopeClass }: { content: string; scopeClass:
         const preprocessed = content
             .replace(/<\/?([a-zA-Z][a-zA-Z0-9_-]*)[^>]*>/g, (match, tag) =>  // strip all non-standard HTML tags (keep content)
                 STANDARD_TAGS.has(tag.toLowerCase()) ? match : "")
-            .replace(/^[ \t]+/gm, "")                     // strip leading whitespace (prevents marked treating indented HTML as code blocks)
+            .replace(/^[ \t\u3000]+/gm, "")               // strip leading half/full-width spaces (prevents code blocks & double indent with CSS text-indent: 2em)
             .replace(/\n{3,}/g, "\n\n")                    // max 2 consecutive newlines
             .replace(/(>)\s*\n\n\s*(<)/g, "$1\n$2");       // remove blank lines between HTML tags
 
@@ -204,6 +204,8 @@ function MarkdownSegment({ content, scopeClass }: { content: string; scopeClass:
         //     标准的 each-line 关键字浏览器均未实现，这里在每个 <br> 后插入
         //     2em 占位符模拟；折叠块/系统消息内由 CSS 把占位符宽度归零
         clean = clean.replace(/<br\s*\/?>/gi, '<br><span class="story-br-indent"></span>');
+        // 清理正则或模型残留的段首全角/半角空格（避免与 text-indent: 2em / story-br-indent 叠加成空四格）
+        clean = clean.replace(/(<p(?:\s[^>]*)?>|<span class="story-br-indent"><\/span>)[ \t\u3000\u00a0]+/gi, "$1");
 
         // 3. Scope <style> blocks to prevent CSS leaking
         const scoped = scopeStyles(clean, scopeClass);
