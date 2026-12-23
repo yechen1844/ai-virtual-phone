@@ -938,15 +938,77 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
         updatePreset(preset.id, { ...updates, prompts: newPrompts });
     };
 
-    // ── Prompt reorder (shared by HTML5 drag & touch sort) ──
-    // 多选模式下拖动选中的条目 → 整组批量移动；否则单条目移动。
+    // Helper: consumptively rebuild prompt_order from a display projection (keeps orphan/duplicate order entries).
+    const rebuildPromptOrderPreservingExtras = (preset: PresetConfig, newDisplayed: Prompt[]): PromptOrderEntry[] => {
+        const remaining = [...(preset.prompt_order ?? [])];
+        const newOrder = newDisplayed.map(p => {
+            const idx = remaining.findIndex(o => o.identifier === p.identifier);
+            const enabled = idx >= 0 ? remaining.splice(idx, 1)[0].enabled : p.enabled;
+            return { identifier: p.identifier, enabled };
+        });
+        return [...newOrder, ...remaining];
+    };
+
+    // ── Prompt & Group reorder (shared by HTML5 drag & touch sort) ──
+    // 多选模式下拖动选中的条目 → 整组批量移动；分组视图下跨组拖放同时更新所属分组；拖动分组标题则整体移动分组及其注入顺序。
     const handlePromptReorder = useCallback((fromRenderIndex: number, toRenderIndex: number) => {
         if (!editingId) return;
         const preset = presets.find(p => p.id === editingId);
         if (!preset) return;
         const fromRenderItem = promptRenderItems[fromRenderIndex];
         const toRenderItem = promptRenderItems[toRenderIndex];
-        if (fromRenderItem?.type !== "item" || !toRenderItem) return;
+        if (!fromRenderItem || !toRenderItem || fromRenderIndex === toRenderIndex) return;
+
+        // Case 1: Dragging a user group header to reorder the whole group (and keep prompt_order synced!)
+        if (fromRenderItem.type === "user-group-header") {
+            if (fromRenderItem.isVirtual) return;
+            const pg = preset.prompt_groups;
+            if (!pg?.groups?.length) return;
+            let targetGroupId: string | null = null;
+            if (toRenderItem.type === "user-group-header") {
+                if (toRenderItem.isVirtual) return;
+                targetGroupId = toRenderItem.group.id;
+            } else if (toRenderItem.type === "item" && toRenderItem.parentGroupId && toRenderItem.parentGroupId !== "__ungrouped__") {
+                targetGroupId = toRenderItem.parentGroupId;
+            }
+            if (!targetGroupId || targetGroupId === fromRenderItem.group.id) return;
+
+            const nextGroups = [...pg.groups];
+            const fromGIdx = nextGroups.findIndex(g => g.id === fromRenderItem.group.id);
+            const toGIdx = nextGroups.findIndex(g => g.id === targetGroupId);
+            if (fromGIdx < 0 || toGIdx < 0) return;
+            const [movedGroup] = nextGroups.splice(fromGIdx, 1);
+            nextGroups.splice(toGIdx, 0, movedGroup);
+
+            // Sync real prompt_order to match the new group order
+            const displayed = buildDisplayedPrompts(preset);
+            const validIds = new Set(nextGroups.map(g => g.id));
+            const byGroup = new Map<string, Prompt[]>();
+            const ungrouped: Prompt[] = [];
+            for (const p of displayed) {
+                const gid = pg.prompts?.[p.identifier];
+                if (gid && validIds.has(gid)) {
+                    const list = byGroup.get(gid) || [];
+                    list.push(p);
+                    byGroup.set(gid, list);
+                } else {
+                    ungrouped.push(p);
+                }
+            }
+            const newDisplayed: Prompt[] = [];
+            for (const g of nextGroups) {
+                newDisplayed.push(...(byGroup.get(g.id) || []));
+            }
+            newDisplayed.push(...ungrouped);
+
+            updatePreset(preset.id, {
+                prompt_groups: { ...pg, groups: nextGroups },
+                prompt_order: rebuildPromptOrderPreservingExtras(preset, newDisplayed),
+            });
+            return;
+        }
+
+        if (fromRenderItem.type !== "item") return;
 
         // DOM 索引来自当前筛选/折叠视图；先按 identifier 映射回完整顺序，避免拖错条目。
         const displayed = buildDisplayedPrompts(preset);
@@ -956,18 +1018,72 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
         const isBulk = selectMode
             && actionableSelectedIds.size > 1
             && actionableSelectedIds.has(dragged.identifier);
-        // 落在折叠行 / 展开组标题上时，它们不是条目，要换算成完整顺序里的位置，否则这次拖拽会被丢弃。
-        const toIndex = toRenderItem.type === "item"
-            ? displayed.findIndex(prompt => prompt.identifier === toRenderItem.prompt.identifier)
-            : resolveGroupRowDropIndex(
+        const isMoving = (prompt: Prompt) => (isBulk ? actionableSelectedIds.has(prompt.identifier) : prompt.identifier === dragged.identifier);
+
+        // Determine target group id when dropping in grouped view
+        let nextPromptGroups: PresetPromptGroups | undefined = preset.prompt_groups;
+        let toIndex = -1;
+        if (toRenderItem.type === "item") {
+            toIndex = displayed.findIndex(prompt => prompt.identifier === toRenderItem.prompt.identifier);
+            if (isUserGroupedView && preset.prompt_groups) {
+                const targetGid = toRenderItem.parentGroupId;
+                const nextPrompts = { ...preset.prompt_groups.prompts };
+                for (const p of displayed) {
+                    if (!isMoving(p)) continue;
+                    if (!targetGid || targetGid === "__ungrouped__") delete nextPrompts[p.identifier];
+                    else nextPrompts[p.identifier] = targetGid;
+                }
+                nextPromptGroups = { ...preset.prompt_groups, prompts: nextPrompts };
+            }
+        } else if (toRenderItem.type === "user-group-header" && preset.prompt_groups) {
+            const targetGid = toRenderItem.isVirtual ? "__ungrouped__" : toRenderItem.group.id;
+            const nextPrompts = { ...preset.prompt_groups.prompts };
+            for (const p of displayed) {
+                if (!isMoving(p)) continue;
+                if (targetGid === "__ungrouped__") delete nextPrompts[p.identifier];
+                else nextPrompts[p.identifier] = targetGid;
+            }
+            nextPromptGroups = { ...preset.prompt_groups, prompts: nextPrompts };
+
+            // Place relative to the target group's members in prompt_order (or just re-group if target is empty)
+            const validIds = new Set(preset.prompt_groups.groups.map(g => g.id));
+            const targetMemberIndices = displayed
+                .map((p, idx) => ({ p, idx }))
+                .filter(({ p }) => {
+                    if (isMoving(p)) return false;
+                    const gid = preset.prompt_groups!.prompts?.[p.identifier];
+                    const normalized = gid && validIds.has(gid) ? gid : "__ungrouped__";
+                    return normalized === targetGid;
+                })
+                .map(({ idx }) => idx);
+            if (targetMemberIndices.length === 0) {
+                updatePreset(preset.id, { prompt_groups: nextPromptGroups });
+                return;
+            }
+            if (toRenderIndex > fromRenderIndex) {
+                const last = Math.max(...targetMemberIndices);
+                toIndex = last > fromIndex ? last : last + 1;
+            } else {
+                const first = Math.min(...targetMemberIndices);
+                toIndex = first < fromIndex ? first : first - 1;
+            }
+        } else {
+            // 落在折叠行 / 展开组标题上时，它们不是条目，要换算成完整顺序里的位置，否则这次拖拽会被丢弃。
+            toIndex = resolveGroupRowDropIndex(
                 promptRenderItems,
                 fromRenderIndex,
                 toRenderIndex,
                 displayed,
                 fromIndex,
-                prompt => (isBulk ? actionableSelectedIds.has(prompt.identifier) : prompt.identifier === dragged.identifier),
+                isMoving,
             );
-        if (toIndex < 0) return;
+        }
+        if (toIndex < 0) {
+            if (nextPromptGroups !== preset.prompt_groups) {
+                updatePreset(preset.id, { prompt_groups: nextPromptGroups });
+            }
+            return;
+        }
 
         let newDisplayed: Prompt[];
         if (isBulk) {
@@ -984,23 +1100,16 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
             newDisplayed = [...rest.slice(0, insertPos), ...selected, ...rest.slice(insertPos)];
         } else {
             // 单条目移动（未选中条目 / 单选）
+            const clampedTo = Math.min(Math.max(0, toIndex), displayed.length - 1);
             const [item] = displayed.splice(fromIndex, 1);
-            displayed.splice(toIndex, 0, item);
+            displayed.splice(clampedTo, 0, item);
             newDisplayed = displayed;
         }
-        // 排序只更新 prompt_order；prompts 是原始数据源，不能用去重后的显示投影覆盖。
-        // displayed 是「去重后的显示投影」，会丢掉两类数据：落在 prompt_order 但 prompts 里
-        // 已无对应条目的落单引用、以及 prompt_order 里的重复条目。直接用投影覆盖会让它们
-        // 永久消失，所以这里做「消耗式」重建：每消费掉一个原有 order 条目才移除，没消费完的
-        // 一律按原顺序补回末尾，保证原有 order 一个不丢。
-        const remaining = [...(preset.prompt_order ?? [])];
-        const newOrder = newDisplayed.map(p => {
-            const idx = remaining.findIndex(o => o.identifier === p.identifier);
-            const enabled = idx >= 0 ? remaining.splice(idx, 1)[0].enabled : p.enabled;
-            return { identifier: p.identifier, enabled };
+        updatePreset(preset.id, {
+            prompt_order: rebuildPromptOrderPreservingExtras(preset, newDisplayed),
+            ...(nextPromptGroups !== preset.prompt_groups ? { prompt_groups: nextPromptGroups } : {}),
         });
-        updatePreset(preset.id, { prompt_order: [...newOrder, ...remaining] });
-    }, [actionableSelectedIds, editingId, presets, promptRenderItems, selectMode]);
+    }, [actionableSelectedIds, editingId, isUserGroupedView, presets, promptRenderItems, selectMode]);
 
     const getPromptDragIndices = useCallback((pressedIndex: number) => {
         const pressedItem = promptRenderItems[pressedIndex];
@@ -1962,15 +2071,49 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
                                                         className="ui-entry-card ui-entry-collapsed-group"
                                                         data-app-match="1"
                                                         data-disabled={!group.enabled ? "true" : undefined}
+                                                        data-drag-over={dragOverIndex === index ? "true" : undefined}
+                                                        draggable={!isVirtual && allowHtml5Drag}
+                                                        onTouchStart={isVirtual ? undefined : (e) => { lastTouchAtRef.current = Date.now(); onPromptTouchStart(index, e); }}
+                                                        onDragStart={(e) => {
+                                                            if (isVirtual) { e.preventDefault(); return; }
+                                                            if (Date.now() - lastTouchAtRef.current < 1500) { e.preventDefault(); return; }
+                                                            setDraggedPromptIndex(index);
+                                                            setDragOverIndex(null);
+                                                            swipe.close();
+                                                            e.dataTransfer.effectAllowed = "move";
+                                                            try { e.dataTransfer.setData("text/plain", String(index)); } catch { /* ignore */ }
+                                                        }}
+                                                        onDragOver={(e) => {
+                                                            if (draggedPromptIndex == null || draggedPromptIndex === index) return;
+                                                            e.preventDefault();
+                                                            e.dataTransfer.dropEffect = "move";
+                                                            setDragOverIndex(index);
+                                                        }}
+                                                        onDragLeave={() => setDragOverIndex((cur) => (cur === index ? null : cur))}
+                                                        onDrop={(e) => {
+                                                            e.preventDefault();
+                                                            if (draggedPromptIndex != null && draggedPromptIndex !== index) {
+                                                                handlePromptReorder(draggedPromptIndex, index);
+                                                            }
+                                                            setDraggedPromptIndex(null);
+                                                            setDragOverIndex(null);
+                                                        }}
+                                                        onDragEnd={() => { setDraggedPromptIndex(null); setDragOverIndex(null); }}
                                                         onClick={() => toggleUserGroupCollapsed(preset, group.id)}
                                                         style={{
                                                             marginTop: "6px",
                                                             borderLeft: isVirtual ? undefined : (group.enabled ? "3px solid var(--c-icon-active)" : "3px solid rgba(0,0,0,0.18)"),
                                                             opacity: group.enabled ? 1 : 0.62,
+                                                            userSelect: "none",
+                                                            WebkitUserSelect: "none",
+                                                            ...(dragOverIndex === index
+                                                                ? { boxShadow: "inset 0 0 0 2px var(--c-icon-active)" }
+                                                                : {}),
                                                         }}
                                                     >
                                                         <div className="flex items-center justify-between gap-2 cursor-pointer">
                                                             <div className="flex items-center gap-2 min-w-0 flex-1">
+                                                                {!isVirtual && <GripVertical size={14} className="shrink-0 text-[var(--c-text)]" style={{ opacity: 0.45 }} />}
                                                                 <ChevronDown
                                                                     size={16}
                                                                     className="shrink-0"
@@ -2025,7 +2168,7 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
                                             const effectiveEnabled = preset.prompt_order
                                                 ? (preset.prompt_order.find(e => e.identifier === prompt.identifier)?.enabled ?? prompt.enabled)
                                                 : prompt.enabled;
-                                            const canDragPrompt = !isEditing && allowHtml5Drag && !isUserGroupedView;
+                                            const canDragPrompt = !isEditing && allowHtml5Drag;
                                             const promptTags = getPromptTags(prompt);
                                             const matchedTagGroup = findTagGroupForTags(tagGroups, promptTags);
                                             const isCustomPromptTags = promptTags.length > 0 && !matchedTagGroup;
@@ -2043,7 +2186,7 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
                                                     leftSwipeDisabled={selectMode}
                                                     rightSwipeEnabled
                                                     onSwipeRight={() => handleSwipeRightSelect(prompt.identifier)}
-                                                    onTouchStart={(isEditing || isUserGroupedView) ? undefined : (e) => { lastTouchAtRef.current = Date.now(); onPromptTouchStart(index, e); }}
+                                                    onTouchStart={isEditing ? undefined : (e) => { lastTouchAtRef.current = Date.now(); onPromptTouchStart(index, e); }}
                                                     actions={selectMode ? null : (
                                                         <>
                                                             <button
