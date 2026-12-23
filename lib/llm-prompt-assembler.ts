@@ -4,7 +4,7 @@ import { Character } from "./character-types";
 import { ChatMessage } from "./chat-storage";
 import type { StateValue } from "./chat-storage";
 import type { StatusRegionConfig } from "./chat-status-region";
-import { PresetConfig, Prompt, PromptOrderEntry, WorldBookConfig, RegexConfig, WorldBookEntry } from "./settings-types";
+import { PresetConfig, PresetPromptGroups, Prompt, PromptOrderEntry, WorldBookConfig, RegexConfig, WorldBookEntry } from "./settings-types";
 import type { UserIdentity } from "@/components/settings/user-identity";
 import { MacroEngine, postProcessTrim } from "./macro-engine";
 import type { RecentBlock, UnifiedRecentItem } from "./short-term-assembler";
@@ -554,8 +554,18 @@ function getPromptTags(p: Prompt): string[] | null {
     return legacy.length > 0 ? legacy : null;
 }
 
-// ── Helper: check if prompt is enabled (prompt_order overrides prompt.enabled) ──
-function isPromptEnabled(prompt: Prompt, promptOrder?: PromptOrderEntry[]): boolean {
+// ── Helper: check if prompt's group is enabled (non-destructive master gate) ──
+function isPromptGroupEnabled(identifier: string, promptGroups?: PresetPromptGroups): boolean {
+    if (!promptGroups?.groups?.length) return true;
+    const groupId = promptGroups.prompts?.[identifier];
+    if (!groupId) return true;
+    const group = promptGroups.groups.find(g => g.id === groupId);
+    return group ? group.enabled !== false : true;
+}
+
+// ── Helper: check if prompt is enabled (group master switch > prompt_order > prompt.enabled) ──
+function isPromptEnabled(prompt: Prompt, promptOrder?: PromptOrderEntry[], promptGroups?: PresetPromptGroups): boolean {
+    if (!isPromptGroupEnabled(prompt.identifier, promptGroups)) return false;
     if (promptOrder) {
         const entry = promptOrder.find(e => e.identifier === prompt.identifier);
         if (entry) return entry.enabled;
@@ -1099,7 +1109,7 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
                 continue;
             }
 
-            if (!isPromptEnabled(p, preset!.prompt_order)) continue;
+            if (!isPromptEnabled(p, preset!.prompt_order, preset!.prompt_groups)) continue;
 
             // Tag-based filtering: 条目 tag 必须是当前激活范围的子集（预设路径口径，与群聊路径一致）。
             if (filterEnabled && !p.marker) {
@@ -1260,7 +1270,7 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
     // 条目存在且开启才注入；条目被关闭或预设中没有该条目都不注入（没有就没有）。
     // 仅在完全未选择预设时保持注入兜底。
     const historyInjectionEnabled = !preset
-        || (historyMarkerPrompt ? isPromptEnabled(historyMarkerPrompt, preset.prompt_order) : false);
+        || (historyMarkerPrompt ? isPromptEnabled(historyMarkerPrompt, preset.prompt_order, preset.prompt_groups) : false);
     const useChronologicalShortTerm = Boolean(input.unifiedRecentItems && input.unifiedRecentItems.length > 0);
     const turnRecallMap = historyInjectionEnabled
         ? buildAssistantTurnRecallMap(history, input.statusRegionRecallConfig)
@@ -2487,7 +2497,7 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
 
         if (preset) {
             for (const p of processingOrder) {
-                if (!isPromptEnabled(p, preset!.prompt_order)) continue;
+                if (!isPromptEnabled(p, preset!.prompt_order, preset!.prompt_groups)) continue;
                 if (!p.marker) continue; // only process markers inside member blocks
 
                 // Skip markers handled at group level
@@ -2612,7 +2622,7 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
                 continue;
             }
 
-            if (!isPromptEnabled(p, preset!.prompt_order)) continue;
+            if (!isPromptEnabled(p, preset!.prompt_order, preset!.prompt_groups)) continue;
 
             const gcTags = getPromptTags(p);
             if (gcTags && !gcTags.every(t => activeTags.includes(t))) continue;
@@ -2667,7 +2677,7 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
     // 条目存在且开启才注入；条目被关闭或预设中没有该条目都不注入（没有就没有）。
     // 仅在完全未选择预设时保持注入兜底。
     const historyInjectionEnabled = !preset
-        || (groupHistoryMarkerPrompt ? isPromptEnabled(groupHistoryMarkerPrompt, preset.prompt_order) : false);
+        || (groupHistoryMarkerPrompt ? isPromptEnabled(groupHistoryMarkerPrompt, preset.prompt_order, preset.prompt_groups) : false);
     const groupTurnRecallMap = historyInjectionEnabled
         ? buildAssistantTurnRecallMap(history, input.statusRegionRecallConfig)
         : new Map<number, string>();

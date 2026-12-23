@@ -21,7 +21,7 @@ import { kvGet, kvSet } from "@/lib/kv-db";
 
 /** 预设管理器上次选中的角色：重启后打开直接定位到它绑定的预设 */
 const PRESET_LAST_CHAR_KEY = "float_preset_manager_last_char";
-import type { GenerationParameterKey, PresetConfig, Prompt, PromptOrderEntry } from "@/lib/settings-types";
+import type { GenerationParameterKey, PresetConfig, PresetPromptGroups, Prompt, PromptGroup, PromptOrderEntry } from "@/lib/settings-types";
 import {
     GENERATION_PARAMETER_KEYS,
     resolveEnabledGenerationParameters,
@@ -143,9 +143,76 @@ const GENERATION_PARAMETER_OPTIONS: Array<{ key: GenerationParameterKey; label: 
 ];
 
 type PromptRenderItem =
-    | { type: "item"; prompt: Prompt }
+    | { type: "item"; prompt: Prompt; parentGroupId?: string; parentGroupDisabled?: boolean }
     | { type: "collapsed"; prompts: Prompt[]; groupKey: string; label: string }
-    | { type: "collapse-header"; groupKey: string; label: string; count: number };
+    | { type: "collapse-header"; groupKey: string; label: string; count: number }
+    | { type: "user-group-header"; group: PromptGroup; totalCount: number; enabledCount: number; isVirtual?: boolean };
+
+function getEffectiveEntryEnabled(preset: PresetConfig, prompt: Prompt): boolean {
+    if (preset.prompt_order) {
+        const entry = preset.prompt_order.find(e => e.identifier === prompt.identifier);
+        if (entry) return entry.enabled;
+    }
+    return prompt.enabled;
+}
+
+function buildUserGroupRenderItems(
+    preset: PresetConfig,
+    filterTags: Set<string>,
+    filterMode: AppFilterMode,
+): PromptRenderItem[] {
+    const pg = preset.prompt_groups;
+    if (!pg?.groups?.length) return [];
+    const allPrompts = buildDisplayedPrompts(preset);
+    const shouldFilter = filterMode === "only-show" && filterTags.size > 0;
+    const validGroupIds = new Set(pg.groups.map(g => g.id));
+    const membersByGroup = new Map<string, Prompt[]>();
+    const ungrouped: Prompt[] = [];
+
+    for (const p of allPrompts) {
+        if (shouldFilter && !matchesSelectedAppTags(p, filterTags)) continue;
+        const gid = pg.prompts?.[p.identifier];
+        if (gid && validGroupIds.has(gid)) {
+            const list = membersByGroup.get(gid) || [];
+            list.push(p);
+            membersByGroup.set(gid, list);
+        } else {
+            ungrouped.push(p);
+        }
+    }
+
+    const result: PromptRenderItem[] = [];
+    for (const group of pg.groups) {
+        const members = membersByGroup.get(group.id) || [];
+        if (shouldFilter && members.length === 0) continue;
+        const enabledCount = members.filter(p => getEffectiveEntryEnabled(preset, p)).length;
+        result.push({ type: "user-group-header", group, totalCount: members.length, enabledCount });
+        if (!group.collapsed || shouldFilter) {
+            for (const prompt of members) {
+                result.push({
+                    type: "item",
+                    prompt,
+                    parentGroupId: group.id,
+                    parentGroupDisabled: group.enabled === false,
+                });
+            }
+        }
+    }
+    if (ungrouped.length > 0) {
+        const enabledCount = ungrouped.filter(p => getEffectiveEntryEnabled(preset, p)).length;
+        result.push({
+            type: "user-group-header",
+            group: { id: "__ungrouped__", name: "未分组", collapsed: false, enabled: true },
+            totalCount: ungrouped.length,
+            enabledCount,
+            isVirtual: true,
+        });
+        for (const prompt of ungrouped) {
+            result.push({ type: "item", prompt, parentGroupId: "__ungrouped__", parentGroupDisabled: false });
+        }
+    }
+    return result;
+}
 
 /**
  * 拖拽落点是「折叠行」或「展开组标题」时，换算成完整顺序里的目标下标。
@@ -163,7 +230,7 @@ function resolveGroupRowDropIndex(
     isMoving: (prompt: Prompt) => boolean,
 ): number {
     const target = renderItems[toRenderIndex];
-    if (!target || target.type === "item") return -1;
+    if (!target || target.type === "item" || target.type === "user-group-header") return -1;
     const members = target.type === "collapsed"
         ? target.prompts
         : renderItems
@@ -356,6 +423,10 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
     const [appFilterMode, setAppFilterMode] = useState<AppFilterMode>("highlight");
     const [appFilterTags, setAppFilterTags] = useState<Set<string>>(new Set()); // 选中的大类 tag 集合（可多选）
     const [expandedCollapseGroups, setExpandedCollapseGroups] = useState<Set<string>>(new Set()); // 已展开的折叠组 key
+    const [flatViewMode, setFlatViewMode] = useState(false); // true = 忽略分组按顺序平铺显示（方便拖拽排序）
+    const [groupSheet, setGroupSheet] = useState<{ mode: "create" } | { mode: "edit"; groupId: string } | null>(null);
+    const [groupNameInput, setGroupNameInput] = useState("");
+    const [ungroupedCollapsed, setUngroupedCollapsed] = useState(false);
     const [draggedPromptIndex, setDraggedPromptIndex] = useState<number | null>(null); // 电脑端 HTML5 拖拽源 index
     const [dragOverIndex, setDragOverIndex] = useState<number | null>(null); // 电脑端拖拽悬停目标 index
 
@@ -416,12 +487,19 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
         () => presets.find(preset => preset.id === editingId) ?? null,
         [editingId, presets],
     );
-    const promptRenderItems = useMemo(
-        () => activePreset
-            ? buildPromptRenderItems(activePreset, tagGroups, appFilterMode, appFilterTags, expandedCollapseGroups)
-            : [],
-        [activePreset, appFilterMode, appFilterTags, expandedCollapseGroups, tagGroups],
-    );
+    const hasUserGroups = Boolean(activePreset?.prompt_groups?.groups?.length);
+    const isUserGroupedView = hasUserGroups && !flatViewMode && appFilterMode !== "collapse" && appFilterMode !== "group-collapse";
+    const promptRenderItems = useMemo(() => {
+        if (!activePreset) return [];
+        if (isUserGroupedView) {
+            return buildUserGroupRenderItems(activePreset, appFilterTags, appFilterMode).filter((item, idx, arr) => {
+                if (ungroupedCollapsed && item.type === "item" && item.parentGroupId === "__ungrouped__") return false;
+                void idx; void arr;
+                return true;
+            });
+        }
+        return buildPromptRenderItems(activePreset, tagGroups, appFilterMode, appFilterTags, expandedCollapseGroups);
+    }, [activePreset, appFilterMode, appFilterTags, expandedCollapseGroups, isUserGroupedView, tagGroups, ungroupedCollapsed]);
     const visiblePromptIds = useMemo(
         () => new Set(
             promptRenderItems
@@ -740,6 +818,95 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
 
     const updatePreset = (id: string, updates: Partial<PresetConfig>) => {
         persist(presets.map(p => p.id === id ? { ...p, ...updates, updatedAt: Date.now() } : p));
+    };
+
+    const ensurePresetPromptGroups = (preset: PresetConfig): PresetPromptGroups => (
+        preset.prompt_groups ?? { version: 1, groups: [], prompts: {} }
+    );
+
+    const toggleUserGroupCollapsed = (preset: PresetConfig, groupId: string) => {
+        if (groupId === "__ungrouped__") {
+            setUngroupedCollapsed(prev => !prev);
+            return;
+        }
+        const pg = ensurePresetPromptGroups(preset);
+        updatePreset(preset.id, {
+            prompt_groups: {
+                ...pg,
+                groups: pg.groups.map(g => g.id === groupId ? { ...g, collapsed: !g.collapsed } : g),
+            },
+        });
+    };
+
+    const toggleUserGroupEnabled = (preset: PresetConfig, groupId: string, enabled: boolean) => {
+        const pg = ensurePresetPromptGroups(preset);
+        updatePreset(preset.id, {
+            prompt_groups: {
+                ...pg,
+                groups: pg.groups.map(g => g.id === groupId ? { ...g, enabled } : g),
+            },
+        });
+    };
+
+    const setAllUserGroupsCollapsed = (preset: PresetConfig, collapsed: boolean) => {
+        const pg = ensurePresetPromptGroups(preset);
+        setUngroupedCollapsed(collapsed);
+        updatePreset(preset.id, {
+            prompt_groups: {
+                ...pg,
+                groups: pg.groups.map(g => ({ ...g, collapsed })),
+            },
+        });
+    };
+
+    const createUserGroup = (preset: PresetConfig, rawName: string) => {
+        const name = rawName.trim();
+        if (!name) return;
+        const pg = ensurePresetPromptGroups(preset);
+        const newGroup: PromptGroup = {
+            id: `grp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            name,
+            collapsed: false,
+            enabled: true,
+        };
+        setFlatViewMode(false);
+        updatePreset(preset.id, {
+            prompt_groups: { ...pg, groups: [...pg.groups, newGroup] },
+        });
+    };
+
+    const renameUserGroup = (preset: PresetConfig, groupId: string, rawName: string) => {
+        const name = rawName.trim();
+        if (!name) return;
+        const pg = ensurePresetPromptGroups(preset);
+        updatePreset(preset.id, {
+            prompt_groups: {
+                ...pg,
+                groups: pg.groups.map(g => g.id === groupId ? { ...g, name } : g),
+            },
+        });
+    };
+
+    const deleteUserGroup = (preset: PresetConfig, groupId: string) => {
+        const pg = ensurePresetPromptGroups(preset);
+        const nextPrompts = { ...pg.prompts };
+        for (const [pid, gid] of Object.entries(nextPrompts)) {
+            if (gid === groupId) delete nextPrompts[pid];
+        }
+        const nextGroups = pg.groups.filter(g => g.id !== groupId);
+        updatePreset(preset.id, {
+            prompt_groups: nextGroups.length > 0 ? { ...pg, groups: nextGroups, prompts: nextPrompts } : undefined,
+        });
+    };
+
+    const movePromptToGroup = (preset: PresetConfig, promptId: string, groupId: string) => {
+        const pg = ensurePresetPromptGroups(preset);
+        const nextPrompts = { ...pg.prompts };
+        if (!groupId || groupId === "__ungrouped__") delete nextPrompts[promptId];
+        else nextPrompts[promptId] = groupId;
+        updatePreset(preset.id, {
+            prompt_groups: { ...pg, prompts: nextPrompts },
+        });
     };
 
     const toggleGenerationParameter = (preset: PresetConfig, key: GenerationParameterKey) => {
@@ -1654,6 +1821,46 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
                                         )}
                                     </div>
 
+                                    <div className="mx-2 flex items-center gap-2 flex-wrap">
+                                        {hasUserGroups && (
+                                            <>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setFlatViewMode(prev => !prev)}
+                                                    className={`inline-flex h-7 items-center justify-center gap-1 rounded-full border px-3 text-xs font-bold shadow-sm transition-all active:scale-95 ${!flatViewMode ? "border-[var(--c-icon-active)] bg-[var(--c-icon-active)] text-white" : "border-black/10 bg-white text-gray-800 hover:bg-gray-50"}`}
+                                                >
+                                                    <span>{!flatViewMode ? "按分组" : "按顺序"}</span>
+                                                </button>
+                                                {isUserGroupedView && (
+                                                    <>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setAllUserGroupsCollapsed(preset, false)}
+                                                            className="inline-flex h-7 items-center justify-center rounded-full border border-black/10 bg-white px-2.5 text-xs font-medium text-gray-700 shadow-sm transition-all hover:bg-gray-50 active:scale-95"
+                                                        >
+                                                            全部展开
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setAllUserGroupsCollapsed(preset, true)}
+                                                            className="inline-flex h-7 items-center justify-center rounded-full border border-black/10 bg-white px-2.5 text-xs font-medium text-gray-700 shadow-sm transition-all hover:bg-gray-50 active:scale-95"
+                                                        >
+                                                            全部折叠
+                                                        </button>
+                                                    </>
+                                                )}
+                                            </>
+                                        )}
+                                        <button
+                                            type="button"
+                                            onClick={() => { setGroupNameInput(""); setGroupSheet({ mode: "create" }); }}
+                                            className="inline-flex h-7 items-center justify-center gap-1 rounded-full border border-black/10 bg-white px-2.5 text-xs font-medium text-gray-700 shadow-sm transition-all hover:bg-gray-50 active:scale-95"
+                                        >
+                                            <Plus size={12} strokeWidth={2} />
+                                            <span>分组</span>
+                                        </button>
+                                    </div>
+
                                     {selectMode && (
                                         <div className="multi-select-float-bar">
                                             <div className="msfb-main">
@@ -1746,13 +1953,79 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
                                                     </div>,
                                                 ];
                                             }
+                                            if (renderItem.type === "user-group-header") {
+                                                const { group, totalCount, enabledCount, isVirtual } = renderItem;
+                                                const isCollapsed = isVirtual ? ungroupedCollapsed : Boolean(group.collapsed);
+                                                return [
+                                                    <div
+                                                        key={`user-group-${group.id}`}
+                                                        className="ui-entry-card ui-entry-collapsed-group"
+                                                        data-app-match="1"
+                                                        data-disabled={!group.enabled ? "true" : undefined}
+                                                        onClick={() => toggleUserGroupCollapsed(preset, group.id)}
+                                                        style={{
+                                                            marginTop: "6px",
+                                                            borderLeft: isVirtual ? undefined : (group.enabled ? "3px solid var(--c-icon-active)" : "3px solid rgba(0,0,0,0.18)"),
+                                                            opacity: group.enabled ? 1 : 0.62,
+                                                        }}
+                                                    >
+                                                        <div className="flex items-center justify-between gap-2 cursor-pointer">
+                                                            <div className="flex items-center gap-2 min-w-0 flex-1">
+                                                                <ChevronDown
+                                                                    size={16}
+                                                                    className="shrink-0"
+                                                                    style={{
+                                                                        transform: isCollapsed ? "rotate(-90deg)" : undefined,
+                                                                        transition: "transform 150ms ease",
+                                                                    }}
+                                                                />
+                                                                <span className="text-xs font-bold text-gray-800 truncate">{group.name}</span>
+                                                                <span className="menu-desc ts-11 shrink-0">
+                                                                    已开 {enabledCount}/{totalCount}
+                                                                </span>
+                                                                {!group.enabled && !isVirtual && (
+                                                                    <span className="ui-status-tag shrink-0">已关闭</span>
+                                                                )}
+                                                            </div>
+                                                            {!isVirtual && (
+                                                                <div className="flex items-center gap-2 shrink-0" onClick={(e) => e.stopPropagation()}>
+                                                                    <button
+                                                                        type="button"
+                                                                        aria-label="管理分组"
+                                                                        title="管理分组"
+                                                                        onClick={() => {
+                                                                            setGroupNameInput(group.name);
+                                                                            setGroupSheet({ mode: "edit", groupId: group.id });
+                                                                        }}
+                                                                        className="inline-flex h-6 w-6 items-center justify-center rounded-full text-gray-500 hover:bg-black/5 active:scale-95"
+                                                                    >
+                                                                        <MoreHorizontal size={15} />
+                                                                    </button>
+                                                                    <label className="ui-mini-toggle">
+                                                                        <input
+                                                                            type="checkbox"
+                                                                            checked={group.enabled}
+                                                                            onChange={(e) => toggleUserGroupEnabled(preset, group.id, e.target.checked)}
+                                                                            className="ui-mini-toggle-track"
+                                                                        />
+                                                                        <span className="ui-mini-toggle-thumb" />
+                                                                    </label>
+                                                                </div>
+                                                            )}
+                                                        </div>
+                                                    </div>,
+                                                ];
+                                            }
+
                                             const prompt = renderItem.prompt;
+                                            const parentGroupDisabled = Boolean(renderItem.parentGroupDisabled);
                                             const isEditing = editingPromptId === prompt.identifier;
                                             const isPromptSelected = selectionPresetId === editingId && selectedIds.has(prompt.identifier);
                                             // Effective enabled: prompt_order overrides prompt.enabled
                                             const effectiveEnabled = preset.prompt_order
                                                 ? (preset.prompt_order.find(e => e.identifier === prompt.identifier)?.enabled ?? prompt.enabled)
                                                 : prompt.enabled;
+                                            const canDragPrompt = !isEditing && allowHtml5Drag && !isUserGroupedView;
                                             const promptTags = getPromptTags(prompt);
                                             const matchedTagGroup = findTagGroupForTags(tagGroups, promptTags);
                                             const isCustomPromptTags = promptTags.length > 0 && !matchedTagGroup;
@@ -1770,7 +2043,7 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
                                                     leftSwipeDisabled={selectMode}
                                                     rightSwipeEnabled
                                                     onSwipeRight={() => handleSwipeRightSelect(prompt.identifier)}
-                                                    onTouchStart={isEditing ? undefined : (e) => { lastTouchAtRef.current = Date.now(); onPromptTouchStart(index, e); }}
+                                                    onTouchStart={(isEditing || isUserGroupedView) ? undefined : (e) => { lastTouchAtRef.current = Date.now(); onPromptTouchStart(index, e); }}
                                                     actions={selectMode ? null : (
                                                         <>
                                                             <button
@@ -1826,14 +2099,14 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
                                                     className="ui-entry-card"
                                                     data-active={isEditing}
                                                     data-selected={selectMode && isPromptSelected ? "true" : undefined}
-                                                    data-disabled={!effectiveEnabled}
+                                                    data-disabled={!effectiveEnabled || parentGroupDisabled}
                                                     data-drag-over={dragOverIndex === index ? "true" : undefined}
                                                     data-app-match={(() => {
                                                         if (appFilterTags.size === 0) return undefined;
                                                         if (appFilterMode === "only-show") return undefined;
                                                         return matchesSelectedAppTags(prompt, appFilterTags) ? "1" : "0";
                                                     })()}
-                                                    draggable={!isEditing && allowHtml5Drag}
+                                                    draggable={canDragPrompt}
                                                     onDragStart={(e) => {
                                                         if (isEditing) { e.preventDefault(); return; }
                                                         // 触摸刚发生过 → 这是浏览器接管长按发起的原生拖拽，必须让位给触摸排序
@@ -1912,6 +2185,9 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
                                                                 </div>
                                                                 {!isEditing && (
                                                                     <div className="ts-12 flex items-center gap-[6px] flex-wrap mt-[2px]">
+                                                                        {parentGroupDisabled && (
+                                                                            <span className="ui-status-tag">随组关闭</span>
+                                                                        )}
                                                                         {prompt.marker && (
                                                                             <span className="ui-status-tag" data-variant="warning">
                                                                                 Marker
@@ -2147,6 +2423,19 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
                                                                     }} />
                                                                     Marker
                                                                 </label>
+                                                                {preset.prompt_groups && preset.prompt_groups.groups.length > 0 && (
+                                                                    <select
+                                                                        value={preset.prompt_groups.prompts?.[prompt.identifier] || "__ungrouped__"}
+                                                                        onChange={(e) => movePromptToGroup(preset, prompt.identifier, e.target.value)}
+                                                                        className="ui-select ts-12 px-2 py-[4px] rounded-[6px]"
+                                                                        aria-label="所属分组"
+                                                                    >
+                                                                        <option value="__ungrouped__">分组：未分组</option>
+                                                                        {preset.prompt_groups.groups.map(g => (
+                                                                            <option key={g.id} value={g.id}>分组：{g.name}</option>
+                                                                        ))}
+                                                                    </select>
+                                                                )}
                                                                 <span className="menu-desc ts-11 whitespace-nowrap">
                                                                     实际标签：{getPromptTagsInlineLabel(prompt)}
                                                                 </span>
@@ -2517,6 +2806,46 @@ export function PresetManager({ isActive = true }: { isActive?: boolean } = {}) 
                     </BottomSheet>
                 );
             })()}
+            {groupSheet && activePreset && (
+                <BottomSheet
+                    title={groupSheet.mode === "create" ? "新建分组" : "管理分组"}
+                    onClose={() => setGroupSheet(null)}
+                >
+                    <div className="flex flex-col gap-3">
+                        <input
+                            type="text"
+                            value={groupNameInput}
+                            onChange={(e) => setGroupNameInput(e.target.value)}
+                            placeholder="输入分组名称"
+                            className="ui-input w-full px-3 py-2 text-sm"
+                        />
+                        <button
+                            type="button"
+                            disabled={!groupNameInput.trim()}
+                            onClick={() => {
+                                if (groupSheet.mode === "create") createUserGroup(activePreset, groupNameInput);
+                                else renameUserGroup(activePreset, groupSheet.groupId, groupNameInput);
+                                setGroupSheet(null);
+                            }}
+                            className="ui-btn w-full"
+                        >
+                            {groupSheet.mode === "create" ? "创建分组" : "保存名称"}
+                        </button>
+                        {groupSheet.mode === "edit" && (
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    deleteUserGroup(activePreset, groupSheet.groupId);
+                                    setGroupSheet(null);
+                                }}
+                                className="ui-btn w-full text-red-600"
+                            >
+                                删除该分组（组内条目保留至未分组）
+                            </button>
+                        )}
+                    </div>
+                </BottomSheet>
+            )}
             {copyToPresetOpen && (() => {
                 const targets = presets.filter(p => p.id !== editingId);
                 return (

@@ -33,6 +33,20 @@ export type PromptOrderEntry = {
     enabled: boolean;
 };
 
+export type PromptGroup = {
+    id: string;
+    name: string;
+    collapsed?: boolean;
+    enabled: boolean;
+};
+
+export type PresetPromptGroups = {
+    version: 1;
+    groups: PromptGroup[];
+    /** Maps prompt identifier -> group id */
+    prompts: Record<string, string>;
+};
+
 export type GenerationParameterKey =
     | "temperature"
     | "top_p"
@@ -112,6 +126,7 @@ export type PresetConfig = SettingItemMeta & {
      *  生成时即删除，不进入消息、不进入发给模型的记录。 */
     strip_texts?: string[];
     prompt_order?: PromptOrderEntry[];
+    prompt_groups?: PresetPromptGroups;
     prompts: Prompt[];
 };
 

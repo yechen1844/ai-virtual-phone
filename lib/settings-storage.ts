@@ -13,6 +13,8 @@ import type {
     BindingSlot,
     CharacterBinding,
     Prompt,
+    PromptGroup,
+    PresetPromptGroups,
     PromptOrderEntry,
 } from "./settings-types";
 import type { UserIdentity } from "@/components/settings/user-identity";
@@ -321,6 +323,40 @@ export function createPreset(name: string): PresetConfig {
     };
 }
 
+function normalizePresetPromptGroups(raw: unknown): PresetPromptGroups | undefined {
+    if (!raw || typeof raw !== "object") return undefined;
+    const src = raw as { groups?: unknown; prompts?: unknown };
+    if (!Array.isArray(src.groups) || src.groups.length === 0) return undefined;
+
+    const groups: PromptGroup[] = src.groups
+        .filter((g): g is Record<string, unknown> => !!g && typeof g === "object" && typeof (g as { id?: unknown }).id === "string")
+        .sort((a, b) => (typeof a.order === "number" ? a.order : 0) - (typeof b.order === "number" ? b.order : 0))
+        .map(g => ({
+            id: String(g.id),
+            name: typeof g.name === "string" && g.name.trim() ? g.name.trim() : "未命名分组",
+            collapsed: g.collapsed === true,
+            enabled: g.enabled !== false,
+        }));
+    if (groups.length === 0) return undefined;
+
+    const validGroupIds = new Set(groups.map(g => g.id));
+    const prompts: Record<string, string> = {};
+    if (src.prompts && typeof src.prompts === "object") {
+        for (const [promptId, val] of Object.entries(src.prompts as Record<string, unknown>)) {
+            const gid = typeof val === "string"
+                ? val
+                : (val && typeof val === "object" && typeof (val as { groupId?: unknown }).groupId === "string"
+                    ? (val as { groupId: string }).groupId
+                    : "");
+            if (gid && validGroupIds.has(gid)) {
+                prompts[promptId] = gid;
+            }
+        }
+    }
+
+    return { version: 1, groups, prompts };
+}
+
 export function parsePresetFromJson(text: string, fallbackName: string = "导入的预设"): PresetConfig | null {
     try {
         const obj = JSON.parse(text);
@@ -420,30 +456,17 @@ export function parsePresetFromJson(text: string, fallbackName: string = "导入
             }
         }
 
-        // Respect baibaiToolkit group-level off switches (if a group is disabled, turn off its member prompts).
-        const baibaiGroups = (obj.extensions as { baibaiToolkit?: { presetPromptGroups?: { groups?: unknown; prompts?: unknown } } } | undefined)
-            ?.baibaiToolkit?.presetPromptGroups;
-        if (baibaiGroups && Array.isArray(baibaiGroups.groups) && baibaiGroups.prompts && typeof baibaiGroups.prompts === "object") {
-            const disabledGroupIds = new Set<string>();
-            for (const g of baibaiGroups.groups) {
-                if (g && typeof g === "object" && (g as { enabled?: unknown }).enabled === false && typeof (g as { id?: unknown }).id === "string") {
-                    disabledGroupIds.add((g as { id: string }).id);
-                }
-            }
-            if (disabledGroupIds.size > 0) {
-                const disabledPromptIds = new Set<string>();
-                for (const [promptId, meta] of Object.entries(baibaiGroups.prompts as Record<string, unknown>)) {
-                    if (meta && typeof meta === "object" && typeof (meta as { groupId?: unknown }).groupId === "string" && disabledGroupIds.has((meta as { groupId: string }).groupId)) {
-                        disabledPromptIds.add(promptId);
-                    }
-                }
-                if (disabledPromptIds.size > 0) {
-                    preset.prompts = preset.prompts.map(p => disabledPromptIds.has(p.identifier) ? { ...p, enabled: false } : p);
-                    if (preset.prompt_order) {
-                        preset.prompt_order = preset.prompt_order.map(e => disabledPromptIds.has(e.identifier) ? { ...e, enabled: false } : e);
-                    }
-                }
-            }
+        // Preserve prompt groups (Float native format or SillyTavern baibaiToolkit format).
+        // Group `enabled: false` acts as a non-destructive master switch in the assembler and UI,
+        // so individual entry switches inside disabled groups are kept intact.
+        const nativeGroups = normalizePresetPromptGroups(obj.prompt_groups);
+        const baibaiGroups = normalizePresetPromptGroups(
+            (obj.extensions as { baibaiToolkit?: { presetPromptGroups?: unknown } } | undefined)?.baibaiToolkit?.presetPromptGroups,
+        );
+        if (nativeGroups) {
+            preset.prompt_groups = nativeGroups;
+        } else if (baibaiGroups) {
+            preset.prompt_groups = baibaiGroups;
         }
 
         // Auto-detect <摘要> tag when preset didn't specify story_summary_tag explicitly.
