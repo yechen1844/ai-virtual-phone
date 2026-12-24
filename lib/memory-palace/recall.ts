@@ -36,6 +36,7 @@ import type {
   PalacePlate,
   PalacePlateRoom,
   PalaceRecallItem,
+  PalaceRecallSectionStat,
   PalaceTensionItem,
 } from "./types";
 import { clampNum, dateString, formatLocalDateTime, normalizeEntityKey } from "./utils";
@@ -678,7 +679,7 @@ export async function buildPalaceContextBundle(
     }
   }
 
-  const recalledText = kept
+  const recalledMainText = kept
     .map((item) => {
       const head =
         item.kind === "box"
@@ -692,14 +693,70 @@ export async function buildPalaceContextBundle(
       const warn = item.suppressedNote ? `\n  ⚠️ ${item.suppressedNote}` : "";
       return `${head} ${item.content}${linkLine}${warn}`;
     })
-    .concat(
-      archivedHits.map(
-        (item) => `[已归档旧状态 · ${item.timestamp.slice(0, 10)}] 【${item.title || "旧状态"}】${item.content}`,
-      ),
+    .join("\n\n");
+  const archivedHitsText = archivedHits
+    .map(
+      (item) => `[已归档旧状态 · ${item.timestamp.slice(0, 10)}] 【${item.title || "旧状态"}】${item.content}`,
     )
     .join("\n\n");
+  const recalledText = [recalledMainText, archivedHitsText].filter(Boolean).join("\n\n");
 
   const receiptItems = [...anchorRes.triggeredItems, ...kept, ...archivedHits];
+
+  const makeStat = (
+    key: string,
+    label: string,
+    text: string,
+    count?: number,
+    exempt?: boolean,
+  ): PalaceRecallSectionStat | null => {
+    if (!text) return null;
+    return {
+      key,
+      label,
+      ...(typeof count === "number" ? { count } : {}),
+      chars: text.length,
+      tokens: estimateTokens(text),
+      ...(exempt ? { exempt: true } : {}),
+    };
+  };
+
+  const activeAtticCount = Math.min(
+    6,
+    tensions.filter((t) => t.kind === "attic" && t.status === "active").length,
+  );
+  const activeWinCount = Math.min(
+    6,
+    tensions.filter((t) => t.kind === "windowsill" && t.status === "active").length,
+  );
+  const sectionStats: PalaceRecallSectionStat[] = [
+    makeStat(
+      "plates",
+      "常驻门牌",
+      platesText,
+      plates.reduce((s, p) => s + p.entries.length, 0),
+    ),
+    makeStat("anchor_index", "日历索引", anchorRes.indexLine),
+    makeStat("imp_recent", "近期印象", impRes.recentText, impRes.recent.length),
+    makeStat("imp_annual", "年度印象", impRes.annualText, impRes.annual.length, true),
+    makeStat("active_states", "活跃状态板", activeStatesText, activeStates.length),
+    makeStat(
+      "emotion_tensions",
+      "心境/牵挂/期盼",
+      emotionText,
+      activeAtticCount + activeWinCount,
+    ),
+    makeStat(
+      "anchors_expanded",
+      "纪念日展开",
+      anchorRes.expandedText,
+      anchorRes.triggeredItems.length,
+    ),
+    makeStat("recent_nodes", "最近节点", recentNodesText, recentNodes.length),
+    makeStat("yesterday_daily", "昨日日记", yesterdayDailyText, yesterday ? 1 : 0),
+    makeStat("recalled", "按需召回", recalledMainText, kept.length),
+    makeStat("archived_states", "已归档旧状态", archivedHitsText, archivedHits.length),
+  ].filter((x): x is PalaceRecallSectionStat => x !== null);
 
   if (!options?.skipBoost) {
     if (kept.length > 0) {
@@ -723,6 +780,7 @@ export async function buildPalaceContextBundle(
       recalledItems: receiptItems,
       tokenEstimate: usedTokens,
       budgetExemptTokens,
+      sectionStats,
     });
   }
 

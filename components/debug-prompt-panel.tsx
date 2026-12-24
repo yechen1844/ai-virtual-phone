@@ -53,6 +53,7 @@ import { previewInterviewMagazinePromptPayload } from "@/lib/interview-magazine-
 import { hydrateMapStorage, loadMapWorlds, getLatestSave } from "@/lib/map-storage";
 import { previewAdventureCompanionPromptPayload } from "@/lib/map-rpg-engine";
 import { resolveUserIdentity } from "@/lib/settings-storage";
+import { estimateTokens } from "@/lib/token-counter";
 import type { BookChapter } from "@/lib/reading-types";
 import type { CoCreateMode } from "@/lib/cocreate-types";
 import type { MapWorld, GameSave } from "@/lib/map-types";
@@ -98,6 +99,129 @@ function stringifyContent(content: UnifiedMessage["content"]): string {
 function splitMarkerBadges(marker?: string): string[] {
     if (!marker) return [];
     return marker.split(" + ").map(part => part.trim()).filter(Boolean);
+}
+
+type PromptSectionStat = {
+    key: string;
+    label: string;
+    chars: number;
+    tokens: number;
+    exempt?: boolean;
+};
+
+const PALACE_SECTION_HEADERS: Array<{ key: string; header: string; label: string; exempt?: boolean; keepBracketBlocks?: boolean; splitLineOnly?: boolean }> = [
+    { key: "plate_user", header: "【关于 TA 的稳定认知】", label: "门牌 · 关于 TA" },
+    { key: "plate_self", header: "【关于我自己的认知】", label: "门牌 · 关于我" },
+    { key: "plate_bond", header: "【我们之间的相处与默契】", label: "门牌 · 我们之间" },
+    { key: "plate_jokes", header: "【共同梗与小约定】", label: "门牌 · 共同梗" },
+    { key: "anchor_index", header: "【重要日历索引】", label: "重要日历索引", splitLineOnly: true },
+    { key: "imp_recent", header: "【岁月回望 · 近期印象】", label: "岁月 · 近期印象" },
+    { key: "imp_annual", header: "【岁月回望 · 年度印象】", label: "岁月 · 年度印象（免算）", exempt: true },
+    { key: "active_states", header: "【近期生活状况】", label: "活跃时效状态板" },
+    { key: "emotion", header: "【延续至今的心境余温】", label: "心境余温", splitLineOnly: true },
+    { key: "attic", header: "【阁楼 · 心里还在牵挂的事】", label: "阁楼 · 牵挂" },
+    { key: "windowsill", header: "【窗台 · 小约定与期盼】", label: "窗台 · 期盼" },
+    { key: "anchors_exp", header: "【重要日历与纪念回忆展开】", label: "纪念日详情展开" },
+    { key: "recent_wrap", header: "【最近发生的事】", label: "最近节点/昨日日记" },
+    { key: "recalled", header: "【记忆宫殿 · 关联回想】", label: "关联回想（含归档命中）", keepBracketBlocks: true },
+];
+
+function extractMemorySectionStats(messages: UnifiedMessage[]): PromptSectionStat[] {
+    const agg = new Map<string, PromptSectionStat>();
+    const addStat = (key: string, label: string, text: string, exempt?: boolean) => {
+        const trimmed = text.trim();
+        if (!trimmed) return;
+        const prev = agg.get(key);
+        const chars = trimmed.length;
+        const tokens = estimateTokens(trimmed);
+        if (prev) {
+            prev.chars += chars;
+            prev.tokens += tokens;
+        } else {
+            agg.set(key, { key, label, chars, tokens, exempt });
+        }
+    };
+
+    for (const msg of messages) {
+        const raw = stringifyContent(msg.content);
+        if (!raw || !raw.includes("【")) continue;
+
+        const positions: Array<{ idx: number; spec: (typeof PALACE_SECTION_HEADERS)[number] }> = [];
+        for (const spec of PALACE_SECTION_HEADERS) {
+            let searchFrom = 0;
+            while (searchFrom < raw.length) {
+                const pos = raw.indexOf(spec.header, searchFrom);
+                if (pos < 0) break;
+                if (pos === 0 || raw[pos - 1] === "\n") {
+                    positions.push({ idx: pos, spec });
+                }
+                searchFrom = pos + spec.header.length;
+            }
+        }
+        if (positions.length === 0) continue;
+        positions.sort((a, b) => a.idx - b.idx);
+
+        for (let i = 0; i < positions.length; i++) {
+            const cur = positions[i];
+            const nextPos = i + 1 < positions.length ? positions[i + 1].idx : raw.length;
+            let slice = raw.slice(cur.idx, nextPos);
+
+            if (cur.spec.splitLineOnly) {
+                const lineEnd = slice.indexOf("\n");
+                if (lineEnd >= 0) slice = slice.slice(0, lineEnd);
+            } else {
+                // 若紧跟非记忆块（如其它预设条目 / XML 标签 / 未知【标题】），在空行边界截断
+                const chunks = slice.split(/\n\n+/);
+                const kept: string[] = [chunks[0]];
+                for (let c = 1; c < chunks.length; c++) {
+                    const part = chunks[c].trimStart();
+                    if (!part) continue;
+                    if (cur.spec.keepBracketBlocks) {
+                        if (
+                            part.startsWith("[事件盒·") ||
+                            part.startsWith("[日记·") ||
+                            part.startsWith("[生活主题·") ||
+                            part.startsWith("[回忆·") ||
+                            part.startsWith("[已归档旧状态")
+                        ) {
+                            kept.push(chunks[c]);
+                            continue;
+                        }
+                        break;
+                    }
+                    if (part.startsWith("【") || part.startsWith("<") || part.startsWith("---")) {
+                        break;
+                    }
+                    if (cur.spec.key === "recent_wrap") {
+                        if (part.startsWith("[")) {
+                            kept.push(chunks[c]);
+                            continue;
+                        }
+                        break;
+                    }
+                    break;
+                }
+                slice = kept.join("\n\n");
+            }
+
+            if (cur.spec.key === "recalled") {
+                const archivedIdx = slice.indexOf("\n\n[已归档旧状态");
+                if (archivedIdx >= 0) {
+                    const mainPart = slice.slice(0, archivedIdx);
+                    const archPart = slice.slice(archivedIdx + 2);
+                    addStat("recalled_main", "按需关联回想", mainPart);
+                    addStat("archived_states", "已归档旧状态", archPart);
+                    continue;
+                }
+                addStat("recalled_main", "按需关联回想", slice);
+                continue;
+            }
+
+            addStat(cur.spec.key, cur.spec.label, slice, cur.spec.exempt);
+        }
+    }
+
+    return Array.from(agg.values()).sort((a, b) => b.tokens - a.tokens);
 }
 
 function isExtraPromptMode(mode: DebugMode): mode is ExtraPromptAppId {
@@ -188,6 +312,7 @@ export function DebugPromptPanel() {
     const [loading, setLoading] = useState(false);
     const [expandedIdx, setExpandedIdx] = useState<Set<number>>(new Set());
     const [badgesShownIdx, setBadgesShownIdx] = useState<Set<number>>(new Set());
+    const [breakdownOpen, setBreakdownOpen] = useState(false);
     const scrollRef = useRef<HTMLDivElement>(null);
     // 聊天存储是异步水合的：面板可能在水合完成前就算出空的会话列表，
     // 之后不点进聊天室依赖不变化，列表永远是空的。这里等水合完成后主动刷新一次。
@@ -836,8 +961,43 @@ export function DebugPromptPanel() {
         setMode(nextMode);
     }
 
-    const totalChars = displayMessages.reduce((sum, m) => sum + stringifyContent(m.content).length, 0);
-    const estimatedTokens = Math.round(totalChars / 2);
+    const msgTokenStats = useMemo(
+        () =>
+            displayMessages.map((m) => {
+                const text = stringifyContent(m.content);
+                return { chars: text.length, tokens: estimateTokens(text) };
+            }),
+        [displayMessages],
+    );
+    const totalChars = useMemo(
+        () => msgTokenStats.reduce((sum, s) => sum + s.chars, 0),
+        [msgTokenStats],
+    );
+    const estimatedTokens = useMemo(
+        () => msgTokenStats.reduce((sum, s) => sum + s.tokens, 0),
+        [msgTokenStats],
+    );
+    const memorySectionStats = useMemo(
+        () => extractMemorySectionStats(displayMessages),
+        [displayMessages],
+    );
+    const memorySectionTotalTokens = useMemo(
+        () => memorySectionStats.reduce((sum, s) => sum + s.tokens, 0),
+        [memorySectionStats],
+    );
+    const topMessageStats = useMemo(
+        () =>
+            displayMessages
+                .map((m, idx) => ({
+                    key: `msg-${idx}`,
+                    label: `#${idx + 1} ${m.role}${m.marker ? ` · ${m.marker.slice(0, 22)}` : ""}`,
+                    chars: msgTokenStats[idx]?.chars ?? 0,
+                    tokens: msgTokenStats[idx]?.tokens ?? 0,
+                }))
+                .sort((a, b) => b.tokens - a.tokens)
+                .slice(0, 6),
+        [displayMessages, msgTokenStats],
+    );
 
     const debugTabs: [DebugMode, string][] = [
         ["chat", "聊天"],
@@ -1293,12 +1453,86 @@ export function DebugPromptPanel() {
             <div ref={scrollRef} className="pv-body">
                 {error && <div className="pv-error">{error}</div>}
 
+                {displayMessages.length > 0 && (
+                    <div
+                        style={{
+                            marginBottom: 8,
+                            border: "1px solid rgba(255,255,255,0.12)",
+                            borderRadius: 8,
+                            background: "rgba(255,255,255,0.03)",
+                            fontSize: 11,
+                        }}
+                    >
+                        <button
+                            type="button"
+                            onClick={() => setBreakdownOpen((v) => !v)}
+                            style={{
+                                width: "100%",
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                padding: "6px 10px",
+                                background: "transparent",
+                                border: "none",
+                                color: "inherit",
+                                cursor: "pointer",
+                                textAlign: "left",
+                            }}
+                        >
+                            <span>
+                                {memorySectionStats.length > 0
+                                    ? `记忆分项消耗（${memorySectionStats.length} 项 · ~${memorySectionTotalTokens.toLocaleString()}tok / 占 ${estimatedTokens > 0 ? Math.round((memorySectionTotalTokens / estimatedTokens) * 100) : 0}%）`
+                                    : `消息消耗 Top ${topMessageStats.length}（总 ~${estimatedTokens.toLocaleString()}tok）`}
+                            </span>
+                            <span style={{ opacity: 0.7 }}>{breakdownOpen ? "收起 ▲" : "展开 ▼"}</span>
+                        </button>
+                        {breakdownOpen && (
+                            <div style={{ padding: "0 10px 8px", display: "flex", flexDirection: "column", gap: 4 }}>
+                                {(memorySectionStats.length > 0 ? memorySectionStats : topMessageStats).map((item) => {
+                                    const pct = estimatedTokens > 0 ? Math.round((item.tokens / estimatedTokens) * 100) : 0;
+                                    const isHeavy = item.tokens >= 2000;
+                                    return (
+                                        <div key={item.key} style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                                            <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                                                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                                    {item.label}
+                                                </span>
+                                                <span
+                                                    style={{
+                                                        flexShrink: 0,
+                                                        fontVariantNumeric: "tabular-nums",
+                                                        color: isHeavy ? "#f87171" : "inherit",
+                                                        opacity: isHeavy ? 1 : 0.78,
+                                                    }}
+                                                >
+                                                    {item.chars.toLocaleString()}字 · ~{item.tokens.toLocaleString()}tok ({pct}%)
+                                                </span>
+                                            </div>
+                                            <div style={{ height: 3, borderRadius: 2, background: "rgba(255,255,255,0.08)", overflow: "hidden" }}>
+                                                <div
+                                                    style={{
+                                                        width: `${Math.min(100, Math.max(pct, item.tokens > 0 ? 1 : 0))}%`,
+                                                        height: "100%",
+                                                        background: isHeavy ? "#f87171" : "rgba(125,211,252,0.7)",
+                                                    }}
+                                                />
+                                            </div>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        )}
+                    </div>
+                )}
+
                 {displayMessages.map((msg, idx) => {
                     const isExpanded = expandedIdx.has(idx);
                     const textContent = stringifyContent(msg.content);
                     const preview = textContent.slice(0, 120);
                     const needsTruncation = textContent.length > 120;
                     const markerBadges = splitMarkerBadges(msg.marker);
+                    const msgTok = msgTokenStats[idx]?.tokens ?? estimateTokens(textContent);
 
                     const badgesVisible = badgesShownIdx.has(idx);
 
@@ -1323,7 +1557,7 @@ export function DebugPromptPanel() {
                                 )}
                                 <span style={{ flex: 1 }} />
                                 <span className="pv-msg-toggle">
-                                    {isExpanded ? "▼" : "▶"} {textContent.length}c
+                                    {isExpanded ? "▼" : "▶"} {textContent.length.toLocaleString()}字 · ~{msgTok.toLocaleString()}tok
                                 </span>
                             </div>
                             {badgesVisible && markerBadges.length > 0 && (

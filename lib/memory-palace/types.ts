@@ -384,6 +384,15 @@ export type PalaceLintIssue = {
   action: "delete_plate_entry" | "expire_state" | "note_only";
 };
 
+export type PalaceRecallSectionStat = {
+  key: string;
+  label: string;
+  count?: number;
+  chars: number;
+  tokens: number;
+  exempt?: boolean;
+};
+
 /** Phase 3 · 本轮召回回执（记录给爱人到底注入了什么） */
 export type PalaceRecallReceipt = {
   id: string;
@@ -401,4 +410,5 @@ export type PalaceRecallReceipt = {
   recalledItems: PalaceRecallItem[];
   tokenEstimate: number;
   budgetExemptTokens?: number;
+  sectionStats?: PalaceRecallSectionStat[];
 };

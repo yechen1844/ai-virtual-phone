@@ -3441,6 +3441,35 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                           <span className="mp-badge">最近片段 {rc.recentNodesCount}</span>
                           <span className="mp-badge">按需召回 {rc.recalledItems.length}</span>
                         </div>
+                        {Array.isArray(rc.sectionStats) && rc.sectionStats.length > 0 && (
+                          <div
+                            className="grid grid-cols-1 sm:grid-cols-2 gap-1 pt-1"
+                            style={{ borderTop: "1px solid var(--mp-border)" }}
+                          >
+                            {rc.sectionStats
+                              .slice()
+                              .sort((a, b) => b.tokens - a.tokens)
+                              .map((st) => (
+                                <div
+                                  key={st.key}
+                                  className="flex items-center justify-between gap-2 text-[11px] px-2 py-1 rounded"
+                                  style={{ background: "rgba(0,0,0,0.12)" }}
+                                >
+                                  <span className="truncate">
+                                    {st.label}
+                                    {typeof st.count === "number" ? ` (${st.count})` : ""}
+                                    {st.exempt ? " · 免算" : ""}
+                                  </span>
+                                  <span
+                                    className="shrink-0 tabular-nums"
+                                    style={{ color: st.tokens >= 2000 ? "#f87171" : "var(--mp-muted)" }}
+                                  >
+                                    {st.chars.toLocaleString()}字 · ~{st.tokens.toLocaleString()}tok
+                                  </span>
+                                </div>
+                              ))}
+                          </div>
+                        )}
                         {rc.activeStates.length > 0 && (
                           <div className="text-[11px]" style={{ color: "var(--mp-accent)" }}>
                             近期状况：{rc.activeStates.join("；")}
