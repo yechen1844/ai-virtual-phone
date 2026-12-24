@@ -82,6 +82,7 @@ import {
   loadPalaceTensions,
   mirrorPalaceCoreToFloat,
   mirrorPalaceNodeToFloat,
+  normalizeMonthDay,
   palacePlateId,
   pausePalaceMigration,
   resumePalaceMigration,
@@ -1977,9 +1978,11 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                                     setEditingKey(eKey);
                                     setEditBody(imp.summary);
                                     setEditTitle(imp.emotionalTone);
+                                    setEditValidUntil(imp.periodStart);
+                                    setEditAffects(imp.periodEnd);
                                   }}
                                   className="mp-btn py-0.5 px-1.5"
-                                  title="修改印象措辞"
+                                  title="修改印象日期与措辞"
                                 >
                                   <Edit3 className="w-3 h-3" strokeWidth={1.35} />
                                 </button>
@@ -2000,6 +2003,22 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                             </div>
                             {isEdit ? (
                               <div className="space-y-1.5">
+                                <div className="grid grid-cols-2 gap-1.5">
+                                  <input
+                                    type="date"
+                                    className="mp-input"
+                                    value={editValidUntil}
+                                    onChange={(e) => setEditValidUntil(e.target.value)}
+                                    title="周期开始日期"
+                                  />
+                                  <input
+                                    type="date"
+                                    className="mp-input"
+                                    value={editAffects}
+                                    onChange={(e) => setEditAffects(e.target.value)}
+                                    title="周期结束日期"
+                                  />
+                                </div>
                                 <input
                                   className="mp-input"
                                   value={editTitle}
@@ -2017,8 +2036,16 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                                   <button
                                     type="button"
                                     onClick={async () => {
+                                      const nextStart = editValidUntil.trim() || imp.periodStart;
+                                      const nextEnd = editAffects.trim() || imp.periodEnd;
+                                      if (nextStart > nextEnd) {
+                                        setBanner("周期开始日期不能晚于结束日期。");
+                                        return;
+                                      }
                                       await savePalaceImpression({
                                         ...imp,
+                                        periodStart: nextStart,
+                                        periodEnd: nextEnd,
                                         emotionalTone: editTitle.trim() || imp.emotionalTone,
                                         summary: editBody.trim() || imp.summary,
                                         updatedAt: new Date().toISOString(),
@@ -2118,35 +2145,138 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                   <div className="space-y-1.5">
                     {calendarAnchors
                       .filter((a) => matchesQuery(a.monthDay, a.title, a.summary))
-                      .map((anchor) => (
-                        <div key={anchor.id} className="mp-subcard flex items-start justify-between gap-2">
-                          <div className="space-y-0.5 flex-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="mp-badge mp-badge-accent">{anchor.monthDay}</span>
-                              <span className="font-medium">{anchor.title}</span>
-                              {anchor.stickyTurnsLeft > 0 && (
-                                <span className="mp-badge">对话展开保持中（余 {anchor.stickyTurnsLeft} 轮）</span>
-                              )}
+                      .map((anchor) => {
+                        const aKey = `anchor:${anchor.id}`;
+                        const isEdit = editingKey === aKey;
+                        return (
+                          <div key={anchor.id} className="mp-subcard space-y-1.5">
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="space-y-0.5 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="mp-badge mp-badge-accent">{anchor.monthDay}</span>
+                                  <span className="font-medium">{anchor.title}</span>
+                                  {typeof anchor.windowDays === "number" && (
+                                    <span className="mp-badge">±{anchor.windowDays}天</span>
+                                  )}
+                                  {anchor.stickyTurnsLeft > 0 && (
+                                    <span className="mp-badge">对话展开保持中（余 {anchor.stickyTurnsLeft} 轮）</span>
+                                  )}
+                                </div>
+                                {!isEdit && (
+                                  <div className="leading-relaxed" style={{ color: "var(--mp-muted)" }}>
+                                    {anchor.summary}
+                                  </div>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (isEdit) {
+                                      setEditingKey(null);
+                                    } else {
+                                      setEditingKey(aKey);
+                                      setEditKeywords(anchor.monthDay);
+                                      setEditTitle(anchor.title);
+                                      setEditBody(anchor.summary);
+                                      setEditAffects(
+                                        typeof anchor.windowDays === "number" ? String(anchor.windowDays) : "",
+                                      );
+                                    }
+                                  }}
+                                  className="mp-btn py-0.5 px-1.5"
+                                  title={isEdit ? "收起编辑" : "编辑纪念日"}
+                                >
+                                  <Edit3 className="w-3 h-3" strokeWidth={1.35} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await handleDeleteAnchor(anchor.id);
+                                  }}
+                                  className="mp-btn mp-btn-danger py-0.5 px-1.5"
+                                  title="删除"
+                                >
+                                  <Trash2 className="w-3 h-3" strokeWidth={1.35} />
+                                </button>
+                              </div>
                             </div>
-                            <div className="leading-relaxed" style={{ color: "var(--mp-muted)" }}>
-                              {anchor.summary}
-                            </div>
+                            {isEdit && (
+                              <div className="space-y-1.5 pt-1">
+                                <div className="grid grid-cols-1 sm:grid-cols-4 gap-1.5">
+                                  <input
+                                    className="mp-input"
+                                    value={editKeywords}
+                                    onChange={(e) => setEditKeywords(e.target.value)}
+                                    placeholder="月日，如 06-15"
+                                  />
+                                  <input
+                                    className="mp-input sm:col-span-2"
+                                    value={editTitle}
+                                    onChange={(e) => setEditTitle(e.target.value)}
+                                    placeholder="纪念日名称"
+                                  />
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    max={30}
+                                    className="mp-input"
+                                    value={editAffects}
+                                    onChange={(e) => setEditAffects(e.target.value)}
+                                    placeholder={`窗口天(默认${config.calendarWindowDays})`}
+                                  />
+                                </div>
+                                <textarea
+                                  rows={3}
+                                  className="mp-textarea"
+                                  value={editBody}
+                                  onChange={(e) => setEditBody(e.target.value)}
+                                  placeholder="展开时显示的详细回忆经过"
+                                />
+                                <div className="flex justify-end gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingKey(null)}
+                                    className="mp-btn py-0.5 px-2 text-[11px]"
+                                  >
+                                    取消
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      const md = normalizeMonthDay(editKeywords);
+                                      const title = editTitle.trim();
+                                      if (!md || !title) {
+                                        setBanner("请填写合法的月日（如 06-15）与纪念日名称。");
+                                        return;
+                                      }
+                                      const rawWin = editAffects.trim();
+                                      const parsedWin = rawWin ? Math.round(Number(rawWin)) : undefined;
+                                      const windowDays =
+                                        parsedWin && Number.isFinite(parsedWin) && parsedWin >= 1 && parsedWin <= 30
+                                          ? parsedWin
+                                          : undefined;
+                                      await handleSaveAnchor({
+                                        ...anchor,
+                                        monthDay: md,
+                                        title,
+                                        summary: editBody.trim() || title,
+                                        windowDays,
+                                        updatedAt: new Date().toISOString(),
+                                      });
+                                      setEditingKey(null);
+                                    }}
+                                    className="mp-btn mp-btn-primary py-0.5 px-2 text-[11px]"
+                                  >
+                                    <Check className="w-3 h-3" strokeWidth={1.5} />
+                                    <span>保存</span>
+                                  </button>
+                                </div>
+                              </div>
+                            )}
                           </div>
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              await deletePalaceCalendarAnchor(anchor.id);
-                              await mirrorPalaceCoreToFloat(characterId).catch(() => {});
-                              await refreshData();
-                              setBanner(`已移除日历锚点「${anchor.title}」。`);
-                            }}
-                            className="mp-btn mp-btn-danger py-0.5 px-1.5 shrink-0"
-                            title="删除"
-                          >
-                            <Trash2 className="w-3 h-3" strokeWidth={1.35} />
-                          </button>
-                        </div>
-                      ))}
+                        );
+                      })}
                   </div>
                 )}
               </div>
