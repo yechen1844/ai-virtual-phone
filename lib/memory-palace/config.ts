@@ -24,7 +24,7 @@ registerDynamicPrefix(CONFIG_KEY);
 registerDynamicPrefix(STATE_PREFIX);
 
 export const DEFAULT_PALACE_CONFIG: PalaceConfig = {
-  configSchemaVersion: 6,
+  configSchemaVersion: 7,
   enabledCharacters: {},
   eventTriggerCount: 100,
   eventWindowMaxEntries: 200,
@@ -64,8 +64,17 @@ export function loadPalaceConfig(): PalaceConfig {
     const shouldUpgradeV4Prompts = !p.configSchemaVersion || p.configSchemaVersion < 4;
     const shouldUpgradeV5Prompts = !p.configSchemaVersion || p.configSchemaVersion < 5;
     const shouldUpgradeV6Prompts = !p.configSchemaVersion || p.configSchemaVersion < 6;
+    const shouldUpgradeV7Prompts = !p.configSchemaVersion || p.configSchemaVersion < 7;
     const upgradePromptIfOldDefault = (key: PalacePromptKey, saved: string | undefined): string => {
       if (!saved) return DEFAULT_PALACE_PROMPTS[key];
+      if (shouldUpgradeV7Prompts) {
+        if (key === "extract" && saved.includes("务必写入 stateUpdates")) {
+          return DEFAULT_PALACE_PROMPTS.extract;
+        }
+        if (key === "digestion" && saved.includes("尤其是未设置到期日的条目）事实上已恢复或结束")) {
+          return DEFAULT_PALACE_PROMPTS.digestion;
+        }
+      }
       if (shouldUpgradeV6Prompts) {
         if (key === "extract" && !saved.includes("{{coreMemory}}") && saved.includes("{{activeBoxesSummary}}")) {
           return DEFAULT_PALACE_PROMPTS.extract;
@@ -130,7 +139,7 @@ export function loadPalaceConfig(): PalaceConfig {
       return saved;
     };
     const loaded: PalaceConfig = {
-      configSchemaVersion: 6,
+      configSchemaVersion: 7,
       enabledCharacters:
         p.enabledCharacters && typeof p.enabledCharacters === "object" ? p.enabledCharacters : {},
       eventTriggerCount: shouldUpgradeV1
@@ -169,7 +178,7 @@ export function loadPalaceConfig(): PalaceConfig {
         impression: upgradePromptIfOldDefault("impression", p.prompts?.impression),
       },
     };
-    if (shouldUpgradeV1 || shouldUpgradeV4Prompts || shouldUpgradeV5Prompts || shouldUpgradeV6Prompts) {
+    if (shouldUpgradeV1 || shouldUpgradeV4Prompts || shouldUpgradeV5Prompts || shouldUpgradeV6Prompts || shouldUpgradeV7Prompts) {
       kvSet(CONFIG_KEY, JSON.stringify(loaded));
     }
     return loaded;

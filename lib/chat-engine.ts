@@ -2233,7 +2233,7 @@ export async function buildChatPromptMessages(
         if (pBundle) {
             coreMemories = pBundle.coreMemory;
             const sections: string[] = [];
-            if (pBundle.activeStatesText) sections.push(`【近期生活状况与现实约束（务必遵守）】\n${pBundle.activeStatesText}`);
+            if (pBundle.activeStatesText) sections.push(`【近期生活状况】\n${pBundle.activeStatesText}`);
             if (pBundle.emotionText) sections.push(pBundle.emotionText);
             const recentPart = [
                 pBundle.triggeredAnchorsText,

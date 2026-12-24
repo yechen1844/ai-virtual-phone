@@ -221,6 +221,28 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
     ],
   },
   {
+    id: "memory_palace",
+    label: "记忆宫殿",
+    description: "记忆宫殿系统：门牌、时效状态板（含已归档旧状态）、事件盒、记忆片段、日记、阁楼牵挂/窗台期盼、岁月印象与日历锚点",
+    variant: "teal",
+    critical: true,
+    sources: [
+      { type: "indexeddb", dbName: "ai_phone_memory_palace_db_v1", label: "记忆宫殿数据库" },
+      {
+        type: "kv",
+        label: "记忆宫殿配置与状态",
+        keys: [
+          "ai_phone_memory_palace_config_v1",
+          "ai_phone_memory_palace_feed_audit_v1",
+        ],
+        prefixes: [
+          "ai_phone_memory_palace_state_v1_",
+          "ai_phone_memory_palace_receipts_v1_",
+        ],
+      },
+    ],
+  },
+  {
     id: "social",
     label: "社交内容",
     description: "朋友圈、小红书、好友申请和社交互动状态",

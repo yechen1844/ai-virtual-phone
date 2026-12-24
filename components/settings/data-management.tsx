@@ -122,6 +122,7 @@ const MODULE_ICONS: Record<DataModuleId, LucideIcon> = {
   creative: Sparkles,
   workshop: Wrench,
   complex_memory: Layers,
+  memory_palace: Database,
   cache: Archive,
 };
 
@@ -137,6 +138,7 @@ const MODULE_ACCENTS: Record<DataModuleId, string> = {
   creative: CONTENT_APP_ACCENTS.story,
   workshop: "#0D9488",
   complex_memory: "#2F9E97",
+  memory_palace: "#0F766E",
   cache: BINDING_ACCENTS.regex,
 };
 

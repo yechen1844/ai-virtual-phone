@@ -10,6 +10,7 @@ export type DataModuleId =
   | "creative"
   | "workshop"
   | "complex_memory"
+  | "memory_palace"
   | "cache";
 
 export type IconVariant = "action" | "success" | "warning" | "danger" | "teal";

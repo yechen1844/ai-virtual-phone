@@ -91,6 +91,7 @@ import {
   runPalaceDailyAndDigestion,
   runPalaceDeepReflection,
   runPalaceFirstPersonPolish,
+  runPalaceFullStateReview,
   runPalaceMemoryLinter,
   runPalaceStageDigestionAndReflection,
   savePalaceBox,
@@ -103,6 +104,7 @@ import {
   savePalaceNodes,
   savePalacePlate,
   savePalaceState,
+  savePalaceStates,
   savePalaceTension,
   savePalaceTensions,
   scanPalaceMissingDates,
@@ -320,6 +322,8 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
 
   // Pagination states for directory tabs
   const [statePage, setStatePage] = useState(1);
+  const [stateStatusFilter, setStateStatusFilter] = useState<PalaceStateStatus | "all">("active");
+  const [selectedStateIds, setSelectedStateIds] = useState<string[]>([]);
   const [boxPage, setBoxPage] = useState(1);
   const [standalonePage, setStandalonePage] = useState(1);
   const [tensionPage, setTensionPage] = useState(1);
@@ -1193,125 +1197,292 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
 
               {/* Temporal State Ledger */}
               <div className="mp-card space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <div className="mp-kicker">TEMPORAL STATE LEDGER · 时效状态板</div>
-                    <h3 className="mp-serif text-sm">带期限或条件约束的现实变化（优先压制旧喜好误推荐）</h3>
-                  </div>
-                  <span className="mp-badge">{states.length} 条</span>
-                </div>
-
                 {(() => {
-                  const filteredStates = states.filter((s) =>
-                    matchesQuery(s.entity, s.state, s.affects, s.triggerKeywords),
-                  );
-                  if (filteredStates.length === 0) {
-                    return (
-                      <div className="text-xs py-2" style={{ color: "var(--mp-muted)" }}>
-                        暂无匹配的时效状态条目。
-                      </div>
-                    );
-                  }
+                  const activeCount = states.filter((s) => s.status === "active").length;
+                  const expiredCount = states.filter((s) => s.status === "expired").length;
+                  const suspendedCount = states.filter((s) => s.status === "suspended").length;
+                  const supersededCount = states.filter((s) => s.status === "superseded").length;
+                  const filteredStates = states.filter((s) => {
+                    if (stateStatusFilter !== "all" && s.status !== stateStatusFilter) return false;
+                    return matchesQuery(s.entity, s.state, s.affects, s.triggerKeywords);
+                  });
                   const pageSize = 8;
                   const pagedStates = filteredStates.slice((statePage - 1) * pageSize, statePage * pageSize);
+                  const selectedActiveIds = selectedStateIds.filter((id) =>
+                    states.some((s) => s.id === id && s.status === "active"),
+                  );
+                  const toggleStateSelect = (id: string) => {
+                    setSelectedStateIds((prev) =>
+                      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+                    );
+                  };
+                  const statusLabels: Record<PalaceStateStatus | "all", string> = {
+                    active: `生效中 ${activeCount}`,
+                    expired: `已到期 ${expiredCount}`,
+                    suspended: `已暂停 ${suspendedCount}`,
+                    superseded: `已被替代 ${supersededCount}`,
+                    all: `全部 ${states.length}`,
+                  };
+
                   return (
                     <>
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                        {pagedStates.map((st) => {
-                          const isEdit = editingKey === `state:${st.id}`;
-                          return (
-                            <div key={st.id} className="mp-subcard space-y-1.5 text-xs">
-                              <div className="flex items-center justify-between gap-2">
-                                <div className="flex items-center gap-1.5 min-w-0">
-                                  <span
-                                    className={`mp-badge ${st.status === "active" ? "mp-badge-conflict" : ""}`}
-                                  >
-                                    {st.status}
-                                  </span>
-                                  <span className="mp-serif font-medium truncate">{st.entity}</span>
-                                </div>
-                                <div className="flex items-center gap-1 shrink-0">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      if (isEdit) {
-                                        setEditingKey(null);
-                                      } else {
-                                        setEditingKey(`state:${st.id}`);
-                                        setEditTitle(st.entity);
-                                        setEditBody(st.state);
-                                        setEditAffects(st.affects.join("、"));
-                                        setEditKeywords(st.triggerKeywords.join("、"));
-                                        setEditValidUntil(st.validUntil ? st.validUntil.slice(0, 10) : "");
-                                        setEditStatus(st.status);
-                                      }
-                                    }}
-                                    className="mp-btn py-0.5 px-2 text-[11px]"
-                                  >
-                                    <Edit3 className="w-3 h-3" strokeWidth={1.35} />
-                                    <span>{isEdit ? "收起" : "编辑"}</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleDeleteState(st.id)}
-                                    className="mp-btn mp-btn-danger py-0.5 px-1.5"
-                                  >
-                                    <Trash2 className="w-3 h-3" strokeWidth={1.35} />
-                                  </button>
-                                </div>
-                              </div>
-
-                              {isEdit ? (
-                                <div className="space-y-1.5 pt-1">
-                                  <input className="mp-input" value={editTitle} onChange={(e) => setEditTitle(e.target.value)} />
-                                  <textarea rows={2} className="mp-textarea" value={editBody} onChange={(e) => setEditBody(e.target.value)} />
-                                  <input className="mp-input" value={editAffects} onChange={(e) => setEditAffects(e.target.value)} placeholder="影响范围（顿号分隔）" />
-                                  <input className="mp-input" value={editKeywords} onChange={(e) => setEditKeywords(e.target.value)} placeholder="触发关键词（顿号分隔）" />
-                                  <div className="grid grid-cols-2 gap-1.5">
-                                    <input type="date" className="mp-input" value={editValidUntil} onChange={(e) => setEditValidUntil(e.target.value)} />
-                                    <select className="mp-select" value={editStatus} onChange={(e) => setEditStatus(e.target.value)}>
-                                      <option value="active">active (生效)</option>
-                                      <option value="suspended">suspended (暂停)</option>
-                                      <option value="expired">expired (到期)</option>
-                                    </select>
-                                  </div>
-                                  <div className="flex justify-end gap-1.5">
-                                    <button
-                                      type="button"
-                                      onClick={async () => {
-                                        await handleSaveState({
-                                          ...st,
-                                          entity: editTitle.trim() || st.entity,
-                                          state: editBody.trim() || st.state,
-                                          affects: splitTokens(editAffects),
-                                          triggerKeywords: splitTokens(editKeywords),
-                                          validUntil: editValidUntil.trim() ? `${editValidUntil.trim()}T23:59:59.000Z` : null,
-                                          status: (editStatus as PalaceStateStatus) || st.status,
-                                          updatedAt: new Date().toISOString(),
-                                        });
-                                        setEditingKey(null);
-                                      }}
-                                      className="mp-btn mp-btn-primary py-1 px-2.5"
-                                    >
-                                      <Check className="w-3 h-3" strokeWidth={1.5} />
-                                      <span>保存</span>
-                                    </button>
-                                  </div>
-                                </div>
-                              ) : (
-                                <>
-                                  <div className="leading-relaxed">{st.state}</div>
-                                  <div className="flex flex-wrap gap-1 text-[11px]" style={{ color: "var(--mp-muted)" }}>
-                                    <span>{st.validUntil ? `至 ${st.validUntil.slice(0, 10)}` : "长期生效"}</span>
-                                    {st.affects.length > 0 && <span>· 影响：{st.affects.join("、")}</span>}
-                                  </div>
-                                </>
-                              )}
-                            </div>
-                          );
-                        })}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="mp-kicker">TEMPORAL STATE LEDGER · 时效状态板</div>
+                          <h3 className="mp-serif text-sm">近期生活状况与阶段变化（归档后不再常驻注入，仍保留供关键词与本地资料库查阅）</h3>
+                        </div>
+                        <span className="mp-badge mp-badge-conflict">
+                          活跃 {activeCount} / 总计 {states.length}
+                        </span>
                       </div>
-                      <PaginationBar page={statePage} pageSize={pageSize} total={filteredStates.length} onChange={setStatePage} />
+
+                      {/* 状态筛选 + 全量审视沉淀 / 批量归档 */}
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {(["active", "expired", "suspended", "superseded", "all"] as Array<PalaceStateStatus | "all">).map(
+                            (stKey) => (
+                              <button
+                                key={stKey}
+                                type="button"
+                                onClick={() => {
+                                  setStateStatusFilter(stKey);
+                                  setStatePage(1);
+                                }}
+                                className={`mp-btn py-0.5 px-2 text-[11px] ${
+                                  stateStatusFilter === stKey ? "mp-btn-primary" : ""
+                                }`}
+                              >
+                                {statusLabels[stKey]}
+                              </button>
+                            ),
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={busyAction === "state_review" || activeCount === 0}
+                            onClick={async () => {
+                              setBusyAction("state_review");
+                              try {
+                                const res = await runPalaceFullStateReview(characterId, characterName);
+                                await refreshData();
+                                if (res.success) {
+                                  setSelectedStateIds([]);
+                                  setBanner(
+                                    `已完成全量审视沉淀（共 ${res.totalReviewed} 条）：归档 ${res.archivedCount} 条，精简 ${res.refinedCount} 条${res.note ? `。${res.note}` : "。"}`,
+                                  );
+                                } else {
+                                  setBanner(res.error || "全量审视沉淀失败。");
+                                }
+                              } finally {
+                                setBusyAction("");
+                              }
+                            }}
+                            className="mp-btn mp-btn-primary py-1 px-2.5 text-[11px]"
+                          >
+                            <Sparkles className="w-3 h-3" strokeWidth={1.4} />
+                            <span>{busyAction === "state_review" ? "审视沉淀中..." : "全量审视沉淀全部活跃"}</span>
+                          </button>
+                          {selectedActiveIds.length > 0 && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={busyAction === "state_review"}
+                                onClick={async () => {
+                                  setBusyAction("state_review");
+                                  try {
+                                    const res = await runPalaceFullStateReview(characterId, characterName, {
+                                      targetIds: selectedActiveIds,
+                                    });
+                                    await refreshData();
+                                    if (res.success) {
+                                      setSelectedStateIds([]);
+                                      setBanner(
+                                        `已完成选中审视沉淀（共 ${res.totalReviewed} 条）：归档 ${res.archivedCount} 条，精简 ${res.refinedCount} 条${res.note ? `。${res.note}` : "。"}`,
+                                      );
+                                    } else {
+                                      setBanner(res.error || "选中审视沉淀失败。");
+                                    }
+                                  } finally {
+                                    setBusyAction("");
+                                  }
+                                }}
+                                className="mp-btn py-1 px-2.5 text-[11px]"
+                              >
+                                审视沉淀选中（{selectedActiveIds.length}）
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyAction === "state_archive"}
+                                onClick={async () => {
+                                  setBusyAction("state_archive");
+                                  try {
+                                    const nowIso = new Date().toISOString();
+                                    const toArchive = states
+                                      .filter((s) => selectedActiveIds.includes(s.id) && s.status === "active")
+                                      .map((s) => ({ ...s, status: "expired" as const, updatedAt: nowIso }));
+                                    if (toArchive.length > 0) {
+                                      await savePalaceStates(toArchive);
+                                      await mirrorPalaceCoreToFloat(characterId).catch(() => {});
+                                    }
+                                    setSelectedStateIds([]);
+                                    await refreshData();
+                                    setBanner(`已将 ${toArchive.length} 条状态归档为已到期（未删除，仍可通过关键词与本地资料库查阅）。`);
+                                  } finally {
+                                    setBusyAction("");
+                                  }
+                                }}
+                                className="mp-btn py-1 px-2.5 text-[11px]"
+                              >
+                                批量归档（{selectedActiveIds.length}）
+                              </button>
+                            </>
+                          )}
+                          {pagedStates.some((s) => s.status === "active") && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const pageActiveIds = pagedStates.filter((s) => s.status === "active").map((s) => s.id);
+                                const allPicked = pageActiveIds.every((id) => selectedStateIds.includes(id));
+                                setSelectedStateIds((prev) =>
+                                  allPicked
+                                    ? prev.filter((id) => !pageActiveIds.includes(id))
+                                    : Array.from(new Set([...prev, ...pageActiveIds])),
+                                );
+                              }}
+                              className="mp-btn py-0.5 px-2 text-[11px]"
+                            >
+                              全选本页活跃
+                            </button>
+                          )}
+                          {selectedStateIds.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setSelectedStateIds([])}
+                              className="mp-btn py-0.5 px-2 text-[11px]"
+                            >
+                              清空勾选
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {filteredStates.length === 0 ? (
+                        <div className="text-xs py-2" style={{ color: "var(--mp-muted)" }}>
+                          当前筛选下暂无匹配的时效状态条目。
+                        </div>
+                      ) : (
+                        <>
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                            {pagedStates.map((st) => {
+                              const isEdit = editingKey === `state:${st.id}`;
+                              const isChecked = selectedStateIds.includes(st.id);
+                              return (
+                                <div key={st.id} className="mp-subcard space-y-1.5 text-xs">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <div className="flex items-center gap-1.5 min-w-0">
+                                      {st.status === "active" && (
+                                        <input
+                                          type="checkbox"
+                                          checked={isChecked}
+                                          onChange={() => toggleStateSelect(st.id)}
+                                          className="shrink-0"
+                                          aria-label={`选择状态 ${st.entity}`}
+                                        />
+                                      )}
+                                      <span
+                                        className={`mp-badge shrink-0 ${st.status === "active" ? "mp-badge-conflict" : ""}`}
+                                      >
+                                        {st.status}
+                                      </span>
+                                      <span className="mp-serif font-medium truncate">{st.entity}</span>
+                                    </div>
+                                    <div className="flex items-center gap-1 shrink-0">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          if (isEdit) {
+                                            setEditingKey(null);
+                                          } else {
+                                            setEditingKey(`state:${st.id}`);
+                                            setEditTitle(st.entity);
+                                            setEditBody(st.state);
+                                            setEditAffects(st.affects.join("、"));
+                                            setEditKeywords(st.triggerKeywords.join("、"));
+                                            setEditValidUntil(st.validUntil ? st.validUntil.slice(0, 10) : "");
+                                            setEditStatus(st.status);
+                                          }
+                                        }}
+                                        className="mp-btn py-0.5 px-2 text-[11px]"
+                                      >
+                                        <Edit3 className="w-3 h-3" strokeWidth={1.35} />
+                                        <span>{isEdit ? "收起" : "编辑"}</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleDeleteState(st.id)}
+                                        className="mp-btn mp-btn-danger py-0.5 px-1.5"
+                                      >
+                                        <Trash2 className="w-3 h-3" strokeWidth={1.35} />
+                                      </button>
+                                    </div>
+                                  </div>
+
+                                  {isEdit ? (
+                                    <div className="space-y-1.5 pt-1">
+                                      <input className="mp-input" value={editTitle} onChange={(e) => setEditTitle(e.target.value)} />
+                                      <textarea rows={2} className="mp-textarea" value={editBody} onChange={(e) => setEditBody(e.target.value)} />
+                                      <input className="mp-input" value={editAffects} onChange={(e) => setEditAffects(e.target.value)} placeholder="影响范围（顿号分隔）" />
+                                      <input className="mp-input" value={editKeywords} onChange={(e) => setEditKeywords(e.target.value)} placeholder="触发关键词（顿号分隔）" />
+                                      <div className="grid grid-cols-2 gap-1.5">
+                                        <input type="date" className="mp-input" value={editValidUntil} onChange={(e) => setEditValidUntil(e.target.value)} />
+                                        <select className="mp-select" value={editStatus} onChange={(e) => setEditStatus(e.target.value)}>
+                                          <option value="active">active (生效)</option>
+                                          <option value="suspended">suspended (暂停)</option>
+                                          <option value="expired">expired (到期)</option>
+                                          <option value="superseded">superseded (已替代)</option>
+                                        </select>
+                                      </div>
+                                      <div className="flex justify-end gap-1.5">
+                                        <button
+                                          type="button"
+                                          onClick={async () => {
+                                            await handleSaveState({
+                                              ...st,
+                                              entity: editTitle.trim() || st.entity,
+                                              state: editBody.trim() || st.state,
+                                              affects: splitTokens(editAffects),
+                                              triggerKeywords: splitTokens(editKeywords),
+                                              validUntil: editValidUntil.trim() ? `${editValidUntil.trim()}T23:59:59.000Z` : null,
+                                              status: (editStatus as PalaceStateStatus) || st.status,
+                                              updatedAt: new Date().toISOString(),
+                                            });
+                                            setEditingKey(null);
+                                          }}
+                                          className="mp-btn mp-btn-primary py-1 px-2.5"
+                                        >
+                                          <Check className="w-3 h-3" strokeWidth={1.5} />
+                                          <span>保存</span>
+                                        </button>
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <>
+                                      <div className="leading-relaxed">{st.state}</div>
+                                      <div className="flex flex-wrap gap-1 text-[11px]" style={{ color: "var(--mp-muted)" }}>
+                                        <span>{st.validUntil ? `至 ${st.validUntil.slice(0, 10)}` : "长期生效"}</span>
+                                        {st.affects.length > 0 && <span>· 影响：{st.affects.join("、")}</span>}
+                                      </div>
+                                    </>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                          <PaginationBar page={statePage} pageSize={pageSize} total={filteredStates.length} onChange={setStatePage} />
+                        </>
+                      )}
                     </>
                   );
                 })()}
@@ -3090,7 +3261,7 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                         </div>
                         {rc.activeStates.length > 0 && (
                           <div className="text-[11px]" style={{ color: "var(--mp-accent)" }}>
-                            时效约束：{rc.activeStates.join("；")}
+                            近期状况：{rc.activeStates.join("；")}
                           </div>
                         )}
                         {rc.recalledItems.length > 0 && (

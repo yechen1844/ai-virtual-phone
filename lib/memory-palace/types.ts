@@ -289,7 +289,7 @@ export type PalaceCharacterState = {
 };
 
 export type PalaceRecallItem = {
-  kind: "box" | "node" | "daily" | "community" | "anchor";
+  kind: "box" | "node" | "daily" | "community" | "anchor" | "archived_state";
   id: string;
   timestamp: string;
   title?: string;

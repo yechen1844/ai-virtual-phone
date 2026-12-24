@@ -350,6 +350,9 @@ export async function buildPalaceContextBundle(
   const activeStates = states.filter(
     (s) => s.status === "active" && (!s.validUntil || s.validUntil >= nowIso),
   );
+  const archivedStates = states.filter(
+    (s) => s.status !== "active" || Boolean(s.validUntil && s.validUntil < nowIso),
+  );
 
   const { spikes, contextFallback } = buildSubSpikes(options?.userQuery || "", currentContext);
 
@@ -642,6 +645,39 @@ export async function buildPalaceContextBundle(
     usedTokens += cost;
   }
 
+  // 轻量关键词/实体精确命中已归档旧状态（仅看用户本轮发言，不走向量、不占常驻，最多 2 条）
+  const archivedHits: PalaceRecallItem[] = [];
+  const userCompact = normalizeEntityKey((options?.userOnlyQuery || "").replace(URL_RE, " "));
+  if (userCompact.length >= 2 && archivedStates.length > 0) {
+    const seenArchivedEntities = new Set<string>();
+    const sortedArchived = archivedStates
+      .slice()
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    for (const s of sortedArchived) {
+      if (archivedHits.length >= 2) break;
+      const entKey = normalizeEntityKey(s.entity);
+      const entMatch = entKey.length >= 2 && userCompact.includes(entKey);
+      const kwMatch = s.triggerKeywords.some((kw) => {
+        const k = normalizeEntityKey(kw);
+        return k.length >= 2 && userCompact.includes(k);
+      });
+      if (!entMatch && !kwMatch) continue;
+      const dedupKey = entKey || s.id;
+      if (seenArchivedEntities.has(dedupKey)) continue;
+      seenArchivedEntities.add(dedupKey);
+      archivedHits.push({
+        kind: "archived_state",
+        id: s.id,
+        timestamp: s.updatedAt || s.validFrom,
+        title: s.entity,
+        content: s.state,
+        score: entMatch ? 0.65 : 0.45,
+        matchedBy: entMatch ? "归档状态实体命中" : "归档状态关键词命中",
+        entities: [s.entity],
+      });
+    }
+  }
+
   const recalledText = kept
     .map((item) => {
       const head =
@@ -656,9 +692,14 @@ export async function buildPalaceContextBundle(
       const warn = item.suppressedNote ? `\n  ⚠️ ${item.suppressedNote}` : "";
       return `${head} ${item.content}${linkLine}${warn}`;
     })
+    .concat(
+      archivedHits.map(
+        (item) => `[已归档旧状态 · ${item.timestamp.slice(0, 10)}] 【${item.title || "旧状态"}】${item.content}`,
+      ),
+    )
     .join("\n\n");
 
-  const receiptItems = [...anchorRes.triggeredItems, ...kept];
+  const receiptItems = [...anchorRes.triggeredItems, ...kept, ...archivedHits];
 
   if (!options?.skipBoost) {
     if (kept.length > 0) {

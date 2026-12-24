@@ -294,7 +294,11 @@ export async function extractPalaceWindow(
       worldContext: charCtx.worldContext,
       platesSummary: formatPlatesBrief(plates),
       coreMemory: coreMemory ? `【核心记忆（门牌 · 纪念日 · 岁月印象）】\n${coreMemory}` : "",
-      activeStatesSummary: activeStatesText ? `【当前活跃时效状态】\n${activeStatesText}` : "",
+      activeStatesSummary: activeStatesText
+        ? opts?.migrated
+          ? `【当前活跃时效状态】（注：当前正在整理已经发生过的历史记录，过去的对话当时看不到现在才整理出的状态，不要把历史记录当成「违背状态」来反复检讨或追加计数。）\n${activeStatesText}`
+          : `【当前活跃时效状态】\n${activeStatesText}`
+        : "",
       activeBoxesSummary: activeBoxesSummary ? `【当前活跃事件盒】\n${activeBoxesSummary}` : "",
       activeTensionsSummary: activeTensionsLines ? `【当前活跃阁楼牵挂 & 窗台期盼】\n${activeTensionsLines}` : "",
       emotionSummary,
