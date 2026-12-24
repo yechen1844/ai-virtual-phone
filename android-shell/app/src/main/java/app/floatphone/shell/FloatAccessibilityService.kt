@@ -308,8 +308,6 @@ class FloatAccessibilityService : AccessibilityService() {
         val fullCandidates = candidates.filter { !it.isFloating }
         val primary = fullCandidates.maxWithOrNull(
             compareBy<WindowEntry>({ if (it.isActive) 1 else 0 }, { it.layer }),
-        ) ?: candidates.maxWithOrNull(
-            compareBy<WindowEntry>({ if (it.isActive) 1 else 0 }, { it.layer }),
         )
         val floating = candidates
             .filter { it !== primary }

@@ -57,6 +57,7 @@ import { isKnownStickerLabel, STICKER_PACKS, findStickerByName } from "./sticker
 import { findCustomStickerByName, loadCustomStickers, resolveCustomStickerUrl } from "./custom-sticker-storage";
 import { isMediaStoreRef, loadMediaBlob, storeMediaBase64 } from "./media-cache-storage";
 import { kvGet, kvSet, hydrateKvDb } from "./kv-db";
+import { GENERATION_LOCK_PREFIX } from "./runtime-diagnostics";
 import { hydrateSettingsDb } from "./settings-db";
 import { loadCharacters } from "./character-storage";
 import { pushApiLog } from "./api-log-store";
@@ -1507,18 +1508,38 @@ function pollScheduleNotes(now: number) {
     }
 }
 
+function isForegroundChatGenerating(sessionId: string): boolean {
+    try {
+        const raw = kvGet(GENERATION_LOCK_PREFIX + sessionId);
+        if (!raw) return false;
+        const parsed = JSON.parse(raw) as { startedAt?: number };
+        const startedAt = Number(parsed?.startedAt) || 0;
+        return startedAt > 0 && Date.now() - startedAt < 5 * 60 * 1000;
+    } catch {
+        return false;
+    }
+}
+
 async function fireScheduleReminder(note: ScheduleNote, sessionId: string) {
     scheduleReminderFiringSet.add(note.id);
     cancelBailoutKey(`snote:${note.id}`);
     let claimed = false;
     let succeeded = false;
     try {
-        for (let attempt = 0; attempt < 15; attempt++) {
+        for (let attempt = 0; attempt < 30; attempt++) {
+            if (isForegroundChatGenerating(sessionId) || backgroundGeneratingSessions.has(sessionId)) {
+                await delay(2000);
+                continue;
+            }
             if (tryClaimNativeProactiveSlot(sessionId, "webview_schedule_reminder", 0)) {
                 claimed = true;
                 break;
             }
             await delay(2000);
+        }
+        if (!claimed) {
+            console.warn(`[ScheduleNote] Skipped concurrent reminder after wait timeout: session=${sessionId}, title=${note.title}`);
+            return;
         }
         const session = loadChatSessions().find(s => s.id === sessionId);
         if (!session) return;
