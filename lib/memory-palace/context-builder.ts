@@ -48,12 +48,26 @@ export function extractUniversalPresetEntries(preset: PresetConfig | null | unde
     });
   }
 
+  // 与主聊天 llm-prompt-assembler 对齐：若所属分组总开关被关闭，整组跳过
+  const isGroupEnabled = (identifier: string): boolean => {
+    const groups = preset.prompt_groups;
+    if (!groups?.groups?.length) return true;
+    const groupId = groups.prompts?.[identifier];
+    if (!groupId) return true;
+    const group = groups.groups.find((g) => g.id === groupId);
+    return group ? group.enabled !== false : true;
+  };
+
   const picked: Array<{ order: number; prompt: Prompt }> = [];
   preset.prompts.forEach((p, i) => {
     if (!p || p.marker) return;
-    // 跳过记忆占位/系统插入标记，只取真正描述角色与行为准则的通用预设条目
-    const isUniversalTag = !p.tags || p.tags.length === 0;
-    if (!isUniversalTag) return;
+    // 与主聊天 llm-prompt-assembler 对齐：同时排除新版 tags 以及旧版 featureTag / followUpOnly
+    const hasScopedTag =
+      (Array.isArray(p.tags) && p.tags.length > 0) ||
+      Boolean(p.featureTag) ||
+      Boolean(p.followUpOnly);
+    if (hasScopedTag) return;
+    if (!isGroupEnabled(p.identifier)) return;
     const isEnabled = orderEnabled.has(p.identifier)
       ? Boolean(orderEnabled.get(p.identifier))
       : Boolean(p.enabled);
