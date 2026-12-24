@@ -37,7 +37,12 @@ import { assignNodeToBoxAndMaybeCompress, buildNodeLinks, type BoxActionInput } 
 import { pushPalaceFeedAudit } from "./feed-audit";
 import { mirrorPalaceCoreToFloat, mirrorPalaceNodeToFloat } from "./mirror";
 import { DEFAULT_PALACE_PROMPTS, renderPalacePrompt } from "./prompts";
-import { applyPalaceStateUpdates, formatActiveStatesText, type StateUpdateInput } from "./state-ledger";
+import {
+  applyPalaceStateUpdates,
+  formatActiveStatesText,
+  selectActiveStatesForContext,
+  type StateUpdateInput,
+} from "./state-ledger";
 import type {
   PalaceEmotionState,
   PalaceNode,
@@ -274,7 +279,12 @@ export async function extractPalaceWindow(
     )
     .join("\n");
 
-  const activeStatesText = formatActiveStatesText(states, anchorIso, true);
+  const pickedStates = selectActiveStatesForContext(states, anchorIso, mm.eventsText, 30, 20);
+  const activeStatesBody = formatActiveStatesText(pickedStates.selected, anchorIso, true);
+  const activeStatesText =
+    activeStatesBody && pickedStates.truncated
+      ? `（当前共 ${pickedStates.totalActive} 条生效，以下为与本段最相关及最近更新的 ${pickedStates.selected.length} 条）\n${activeStatesBody}`
+      : activeStatesBody;
   const emotionSummary = emotion
     ? `当前心境：${emotion.moodNote}（效价 ${emotion.valence.toFixed(2)}, 唤醒 ${emotion.arousal.toFixed(2)}）`
     : "";

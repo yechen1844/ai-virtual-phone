@@ -26,7 +26,12 @@ import {
 import { selectActiveImpressionsForCore } from "./impressions";
 import { mirrorPalaceCoreToFloat } from "./mirror";
 import { pushPalaceRecallReceipt } from "./receipts";
-import { expireOutdatedStates, findAffectingActiveStates, formatActiveStatesText } from "./state-ledger";
+import {
+  expireOutdatedStates,
+  findAffectingActiveStates,
+  formatActiveStatesText,
+  selectActiveStatesForContext,
+} from "./state-ledger";
 import type {
   PalaceCommunity,
   PalaceContextBundle,
@@ -362,7 +367,12 @@ export async function buildPalaceContextBundle(
   const coreMemory = [platesText, anchorRes.indexLine, impRes.recentText, impRes.annualText]
     .filter(Boolean)
     .join("\n\n");
-  const activeStatesText = formatActiveStatesText(activeStates, nowIso);
+  const pickedStates = selectActiveStatesForContext(activeStates, nowIso, spikes.join(" "), 30, 20);
+  const activeStatesBody = formatActiveStatesText(pickedStates.selected, nowIso);
+  const activeStatesText =
+    activeStatesBody && pickedStates.truncated
+      ? `（当前共 ${pickedStates.totalActive} 条生效，以下为与本轮最相关及最近更新的 ${pickedStates.selected.length} 条）\n${activeStatesBody}`
+      : activeStatesBody;
   const emotionText = formatEmotionAndTensions(emotion, tensions, nowMs, spikes);
 
   const recentNodes = nodes.slice(-Math.max(0, cfg.fixedRecentNodeCount));
@@ -739,7 +749,7 @@ export async function buildPalaceContextBundle(
     makeStat("anchor_index", "日历索引", anchorRes.indexLine),
     makeStat("imp_recent", "近期印象", impRes.recentText, impRes.recent.length),
     makeStat("imp_annual", "年度印象", impRes.annualText, impRes.annual.length, true),
-    makeStat("active_states", "活跃状态板", activeStatesText, activeStates.length),
+    makeStat("active_states", "活跃状态板", activeStatesText, pickedStates.selected.length),
     makeStat(
       "emotion_tensions",
       "心境/牵挂/期盼",
@@ -773,7 +783,7 @@ export async function buildPalaceContextBundle(
       platesCount: plates.reduce((s, p) => s + p.entries.length, 0),
       impressionsCount: impRes.annual.length + impRes.recent.length,
       anchorsTriggeredCount: anchorRes.triggeredItems.length,
-      activeStates: activeStates.map((s) => `${s.entity}：${s.state}`),
+      activeStates: pickedStates.selected.map((s) => `${s.entity}：${s.state}`),
       moodNote: emotion?.moodNote || "",
       activeTensionsCount: tensions.filter((t) => t.status === "active").length,
       recentNodesCount: recentNodes.length,

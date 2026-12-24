@@ -187,3 +187,58 @@ export function formatActiveStatesText(
     })
     .join("\n");
 }
+
+/**
+ * 筛选当前上下文要注入的活跃时效状态：
+ * - 总数 <= maxTotal 时原样全给；
+ * - 超过时优先取与 queryText 的实体/影响/触发词命中的条目（最多 maxMatched），
+ *   再用最近更新的活跃条目补足至 maxTotal（保留完整正文，不做单条截断）。
+ */
+export function selectActiveStatesForContext(
+  states: PalaceStateItem[],
+  referenceIso: string,
+  queryText: string,
+  maxTotal = 30,
+  maxMatched = 20,
+): { selected: PalaceStateItem[]; totalActive: number; truncated: boolean } {
+  const active = states.filter(
+    (s) => s.status === "active" && (!s.validUntil || s.validUntil >= referenceIso),
+  );
+  if (active.length <= maxTotal) {
+    return { selected: active, totalActive: active.length, truncated: false };
+  }
+
+  const sorted = active.slice().sort((a, b) => (b.updatedAt || b.validFrom).localeCompare(a.updatedAt || a.validFrom));
+  const compactQuery = normalizeEntityKey(queryText);
+  const picked: PalaceStateItem[] = [];
+  const pickedIds = new Set<string>();
+
+  if (compactQuery.length >= 2) {
+    for (const s of sorted) {
+      if (picked.length >= maxMatched) break;
+      const entityKey = normalizeEntityKey(s.entity);
+      const entHit = entityKey.length >= 2 && compactQuery.includes(entityKey);
+      const affectsHit = s.affects.some((a) => {
+        const k = normalizeEntityKey(a);
+        return k.length >= 2 && compactQuery.includes(k);
+      });
+      const kwHit = s.triggerKeywords.some((kw) => {
+        const k = normalizeEntityKey(kw);
+        return k.length >= 2 && compactQuery.includes(k);
+      });
+      if (entHit || affectsHit || kwHit) {
+        picked.push(s);
+        pickedIds.add(s.id);
+      }
+    }
+  }
+
+  for (const s of sorted) {
+    if (picked.length >= maxTotal) break;
+    if (pickedIds.has(s.id)) continue;
+    picked.push(s);
+    pickedIds.add(s.id);
+  }
+
+  return { selected: picked, totalActive: active.length, truncated: true };
+}
