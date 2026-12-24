@@ -340,6 +340,7 @@ export type PalaceFeedAuditEntry = {
   response: string;
   model?: string;
   usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+  imageCount?: number;
   ok: boolean;
   error?: string;
   timestamp: string;

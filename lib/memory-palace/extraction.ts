@@ -322,6 +322,7 @@ export async function extractPalaceWindow(
     response: llmRes.content || llmRes.error || "",
     model: apiConfig.defaultModel,
     usage: llmRes.usage,
+    imageCount: mm.attachments.length,
     ok: Boolean(llmRes.content) && !llmRes.wasTruncated,
     error: llmRes.error,
   });

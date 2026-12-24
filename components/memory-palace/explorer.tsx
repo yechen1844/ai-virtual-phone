@@ -37,6 +37,7 @@ import type { Character } from "@/lib/character-types";
 import { generateEmbedding, resolveEmbeddingModel } from "@/lib/memory-embedding";
 import { loadNativeTimeline, type NativeTimelineEntry } from "@/lib/short-term-assembler";
 import { resolveAuxiliaryApiConfig, resolveUserIdentity } from "@/lib/settings-storage";
+import { estimateTokens } from "@/lib/token-counter";
 import {
   applyPalaceLintFix,
   backfillPalaceMissingEmbeddings,
@@ -4235,6 +4236,42 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                       const sourceText = au.sourceLabel || fallbackLabelMap[au.kind] || au.kind;
                       const promptTokens = au.usage?.prompt_tokens;
                       const isHeavy = typeof promptTokens === "number" && promptTokens >= 100_000;
+                      const sections = (() => {
+                        const raw = au.prompt || "";
+                        if (!raw) return [];
+                        const re = /^【[^】\n]{1,60}】/gm;
+                        const matches: Array<{ idx: number; title: string }> = [];
+                        let m: RegExpExecArray | null;
+                        while ((m = re.exec(raw)) !== null) {
+                          matches.push({ idx: m.index, title: m[0] });
+                        }
+                        const out: Array<{ label: string; chars: number; tokens: number }> = [];
+                        if (matches.length === 0) {
+                          out.push({ label: "全部正文", chars: raw.length, tokens: estimateTokens(raw) });
+                          return out;
+                        }
+                        if (matches[0].idx > 0) {
+                          const head = raw.slice(0, matches[0].idx).trim();
+                          if (head) {
+                            out.push({ label: "开场指令", chars: head.length, tokens: estimateTokens(head) });
+                          }
+                        }
+                        for (let i = 0; i < matches.length; i++) {
+                          const start = matches[i].idx;
+                          const end = i + 1 < matches.length ? matches[i + 1].idx : raw.length;
+                          const chunk = raw.slice(start, end).trim();
+                          if (!chunk) continue;
+                          const label = matches[i].title.replace(/^【|】$/g, "");
+                          out.push({ label, chars: chunk.length, tokens: estimateTokens(chunk) });
+                        }
+                        return out.sort((a, b) => b.tokens - a.tokens);
+                      })();
+                      const textTotalChars = au.prompt.length;
+                      const textTotalTokens = sections.reduce((sum, s) => sum + s.tokens, 0) || estimateTokens(au.prompt);
+                      const topSection = sections[0];
+                      const apiDiffTokens =
+                        typeof promptTokens === "number" ? promptTokens - textTotalTokens : null;
+                      const denom = typeof promptTokens === "number" && promptTokens > textTotalTokens ? promptTokens : textTotalTokens;
                       return (
                       <details key={au.id} className="mp-subcard space-y-1.5">
                         <summary className="cursor-pointer flex flex-wrap items-center justify-between gap-2">
@@ -4245,8 +4282,16 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                             <span className={`mp-badge ${isHeavy ? "mp-badge-conflict" : ""}`}>
                               {typeof promptTokens === "number"
                                 ? `输入 ${promptTokens.toLocaleString()} tok`
-                                : `约 ${au.prompt.length.toLocaleString()} 字`}
+                                : `约 ${textTotalTokens.toLocaleString()} tok`}
                             </span>
+                            {typeof au.imageCount === "number" && au.imageCount > 0 && (
+                              <span className="mp-badge">附图 {au.imageCount} 张</span>
+                            )}
+                            {topSection && (
+                              <span className="mp-badge">
+                                最大：{topSection.label.slice(0, 14)} ~{topSection.tokens.toLocaleString()}tok
+                              </span>
+                            )}
                             {typeof au.usage?.completion_tokens === "number" && (
                               <span style={{ color: "var(--mp-muted)" }}>
                                 输出 {au.usage.completion_tokens.toLocaleString()} tok
@@ -4258,6 +4303,58 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                           {au.error && <span style={{ color: "var(--mp-conflict)" }}>{au.error}</span>}
                         </summary>
                         <div className="pt-2 space-y-2 min-w-0">
+                          <div className="p-2 rounded space-y-1.5" style={{ background: "var(--mp-surface-solid)", border: "1px solid var(--mp-border)" }}>
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                              <span className="font-medium">
+                                分项 Token 明细（文本共 {textTotalChars.toLocaleString()} 字 · ~{textTotalTokens.toLocaleString()} tok）
+                              </span>
+                              {typeof apiDiffTokens === "number" && Math.abs(apiDiffTokens) > 1000 && (
+                                <span style={{ color: apiDiffTokens > 0 ? "#f87171" : "var(--mp-muted)" }}>
+                                  {apiDiffTokens > 0
+                                    ? `API 实际多出约 ${apiDiffTokens.toLocaleString()} tok（多半来自多模态附图或分词差异）`
+                                    : `API 实际少约 ${Math.abs(apiDiffTokens).toLocaleString()} tok（分词差异）`}
+                                </span>
+                              )}
+                            </div>
+                            <div className="space-y-1 max-h-60 overflow-y-auto pr-1">
+                              {sections.map((sec, sIdx) => {
+                                const pct = denom > 0 ? Math.round((sec.tokens / denom) * 100) : 0;
+                                const heavySec = sec.tokens >= 2000;
+                                return (
+                                  <div key={`${au.id}-sec-${sIdx}`} className="space-y-0.5 text-[11px]">
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="truncate">{sec.label}</span>
+                                      <span
+                                        className="shrink-0 tabular-nums"
+                                        style={{ color: heavySec ? "#f87171" : "var(--mp-muted)" }}
+                                      >
+                                        {sec.chars.toLocaleString()} 字 · ~{sec.tokens.toLocaleString()} tok（{pct}%）
+                                      </span>
+                                    </div>
+                                    <div className="h-1 rounded overflow-hidden" style={{ background: "rgba(128,128,128,0.2)" }}>
+                                      <div
+                                        className="h-full"
+                                        style={{
+                                          width: `${Math.min(100, Math.max(pct, sec.tokens > 0 ? 1 : 0))}%`,
+                                          background: heavySec ? "#f87171" : "var(--mp-accent)",
+                                        }}
+                                      />
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                              {typeof apiDiffTokens === "number" && apiDiffTokens > 1000 && (
+                                <div className="space-y-0.5 text-[11px] pt-1" style={{ borderTop: "1px dashed var(--mp-border)" }}>
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span>非文本 / 附图差额{typeof au.imageCount === "number" && au.imageCount > 0 ? `（含 ${au.imageCount} 张附图）` : "（可能是多模态附图或分词差异）"}</span>
+                                    <span className="shrink-0 tabular-nums" style={{ color: "#f87171" }}>
+                                      +{apiDiffTokens.toLocaleString()} tok（{denom > 0 ? Math.round((apiDiffTokens / denom) * 100) : 0}%）
+                                    </span>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          </div>
                           <div>
                             <div className="mb-1" style={{ color: "var(--mp-muted)" }}>Prompt：</div>
                             <pre className="p-2 rounded overflow-x-auto max-h-48 whitespace-pre-wrap break-words text-[11px]" style={{ background: "var(--mp-surface-solid)" }}>
