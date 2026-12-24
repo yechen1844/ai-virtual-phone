@@ -196,7 +196,7 @@ export type PalaceCoreSnapshot = {
   id: string;
   characterId: string;
   date: string;
-  reason: "digestion" | "tool_write" | "manual_edit" | "linter_fix" | "rollback";
+  reason: "digestion" | "tool_write" | "manual_edit" | "linter_fix" | "plate_review" | "rollback";
   plates: PalacePlate[];
   anchors: PalaceCalendarAnchor[];
   createdAt: string;

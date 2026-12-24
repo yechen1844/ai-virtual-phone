@@ -1253,3 +1253,261 @@ export async function runPalaceFullStateReview(
     releasePalaceLock(characterId);
   }
 }
+
+type PlateReviewJson = {
+  ops?: Array<{
+    action?: "update" | "demote";
+    idx?: number;
+    text?: string;
+    reason?: string;
+  }>;
+  note?: string;
+};
+
+const PLATE_REVIEW_ROOM_LABELS: Record<PalacePlateRoom, string> = {
+  user: "关于你（user）",
+  self: "关于我（self）",
+  bond: "我们之间（bond）",
+  shared_jokes: "共同梗与约定（shared_jokes）",
+};
+
+/**
+ * 审视精简当前四块常驻门牌：
+ * - 把混入大量具体日期与事件流水账的条文提炼回长期稳定结论；
+ * - 把纯一次性事件记录或重复条文降级移入可检索归档节点（不物理删除）；
+ * - 改动前自动生成核心门牌快照，随时可一键回滚，并严格跳过已锁定条文。
+ */
+export async function runPalacePlateReview(
+  characterId: string,
+  characterName: string,
+): Promise<{
+  success: boolean;
+  error?: string;
+  totalReviewed: number;
+  updatedCount: number;
+  demotedCount: number;
+  note?: string;
+}> {
+  if (!acquirePalaceLock(characterId, "digestion")) {
+    return {
+      success: false,
+      error: "已有消化任务进行中，请稍后再试",
+      totalReviewed: 0,
+      updatedCount: 0,
+      demotedCount: 0,
+    };
+  }
+
+  try {
+    const apiConfig = resolveAuxiliaryApiConfig("complexMemoryApiConfigId");
+    if (!apiConfig) {
+      return {
+        success: false,
+        error: "未配置记忆生成 API",
+        totalReviewed: 0,
+        updatedCount: 0,
+        demotedCount: 0,
+      };
+    }
+
+    const plates = await loadPalacePlates(characterId);
+    const indexedEntries: Array<{
+      idx: number;
+      room: PalacePlateRoom;
+      id: string;
+      text: string;
+      locked: boolean;
+      pinned: boolean;
+    }> = [];
+    const sections: string[] = [];
+
+    for (const room of PLATE_ROOMS) {
+      const found = plates.find((p) => p.room === room);
+      const entries = found?.entries ?? [];
+      if (entries.length === 0) continue;
+      const lines: string[] = [];
+      for (const entry of entries) {
+        const idx = indexedEntries.length + 1;
+        indexedEntries.push({
+          idx,
+          room,
+          id: entry.id,
+          text: entry.text,
+          locked: Boolean(entry.locked),
+          pinned: Boolean(entry.pinned),
+        });
+        const flags: string[] = [];
+        if (entry.locked) flags.push("已锁定");
+        if (entry.pinned) flags.push("置顶");
+        flags.push(`${entry.text.length}字`);
+        lines.push(`#${idx} [${flags.join(" / ")}] ${entry.text}`);
+      }
+      sections.push(`### ${PLATE_REVIEW_ROOM_LABELS[room]}\n${lines.join("\n")}`);
+    }
+
+    if (indexedEntries.length === 0) {
+      return {
+        success: true,
+        totalReviewed: 0,
+        updatedCount: 0,
+        demotedCount: 0,
+        note: "当前暂无常驻门牌条目。",
+      };
+    }
+
+    const targetDate = dateString(0);
+    const anchorIso = new Date().toISOString();
+    const userName = getUserName(characterId);
+    const charCtx = buildPalaceCharacterContext(characterId);
+
+    const prompt = renderPalacePrompt(
+      `你是 {{char}}。今天是 {{date}}（{{weekday}}）。现在请你把四块常驻门牌从头审视一遍，做一次精简梳理。
+请以 {{char}} 自己的第一人称（「我」）来写；提到 {{user}} 时，按平时习惯自然称呼（直呼 {{user}} 的名字、称「你」或「TA」都可以）。
+
+【我是谁】
+{{persona}}
+{{universalPreset}}
+{{customSupplement}}
+{{userPersona}}
+
+【当前四块常驻门牌（按房间列出，每条前有编号）】
+{{platesList}}
+
+分工说明：
+- 常驻门牌每轮聊天都会直接注入，用来存放**长期稳定的认知结论**（性格习惯、稳定偏好、相处默契、固定共同梗），每条尽量简洁凝练（约 75~200 字）。
+- 具体某天发生了什么、带日期的事件流水账，本就由事件盒和记忆节点负责按需召回；重要纪念日由日历锚点记录；短期变动由时效状态板记录。
+
+请审视所有未锁定（未标 已锁定）的条文，只对需要整理的部分输出操作（已经简洁准确的条文无需输出，系统会原样保留）：
+1. **update（提炼精简）**：如果某条门牌里夹杂了大量具体日期、事件经过或不断追加的细节，抽取出背后长期成立的核心认知，改写成简洁自然的第一人称稳定结论（约 75~200 字）；如果同房间有两条意思高度重合，可合并保留其中一条，并把另一条 demote。
+2. **demote（降级归档）**：如果某条本质上只是一次性的具体事件记录、已经过时的阶段性细节，或已被合并进另一条，请将其降级移入归档（系统会转存到可检索档案库，且修改前会自动保存门牌快照，不会丢失历史）。
+
+请严格只输出 JSON：
+{
+  "ops": [
+    { "action": "update", "idx": 3, "text": "提炼后的简洁第一人称稳定认知（约75~200字）" },
+    { "action": "demote", "idx": 7, "reason": "简短说明归档原因（如：属具体事件记录，应由事件盒承载 / 与 #3 重复）" }
+  ],
+  "note": "简短说明本次精简了哪些事件堆砌或重复条文"
+}`,
+      characterName,
+      userName,
+      {
+        date: targetDate,
+        persona: charCtx.persona,
+        universalPreset: charCtx.universalPresetText ? `【绑定预设通用条目】\n${charCtx.universalPresetText}` : "",
+        customSupplement: charCtx.customSupplement ? `【额外补充规则】\n${charCtx.customSupplement}` : "",
+        userPersona: charCtx.userPersona,
+        platesList: sections.join("\n\n"),
+      },
+      anchorIso,
+    );
+
+    const res = await simpleLLMCall(
+      apiConfig,
+      [{ role: "user", content: prompt }],
+      { temperature: 0.25, label: "记忆宫殿·审视精简门牌" },
+    );
+
+    pushPalaceFeedAudit({
+      characterId,
+      characterName,
+      kind: "digestion",
+      sourceLabel: "审视精简常驻门牌",
+      date: targetDate,
+      prompt,
+      response: res.content || res.error || "",
+      model: apiConfig.defaultModel,
+      usage: res.usage,
+      ok: Boolean(res.content) && !res.wasTruncated,
+      error: res.error,
+    });
+
+    if (!res.content) {
+      return {
+        success: false,
+        error: res.error || "门牌审视精简 API 调用失败",
+        totalReviewed: indexedEntries.length,
+        updatedCount: 0,
+        demotedCount: 0,
+      };
+    }
+    if (res.wasTruncated) {
+      return {
+        success: false,
+        error: "门牌审视精简输出疑似截断，未修改任何条文",
+        totalReviewed: indexedEntries.length,
+        updatedCount: 0,
+        demotedCount: 0,
+      };
+    }
+
+    const parsed = parseJsonSafe<PlateReviewJson>(res.content);
+    if (!parsed) {
+      return {
+        success: false,
+        error: "门牌审视精简输出非合法 JSON，未修改任何条文",
+        totalReviewed: indexedEntries.length,
+        updatedCount: 0,
+        demotedCount: 0,
+      };
+    }
+
+    const plateOps: PlateIncrementalOp[] = [];
+    const seenIdx = new Set<number>();
+    for (const op of parsed.ops ?? []) {
+      const idx = Number(op?.idx);
+      if (!Number.isInteger(idx) || idx < 1 || idx > indexedEntries.length || seenIdx.has(idx)) continue;
+      const item = indexedEntries[idx - 1];
+      if (!item || item.locked) continue;
+
+      if (op.action === "demote") {
+        seenIdx.add(idx);
+        plateOps.push({
+          action: "demote",
+          room: item.room,
+          targetId: item.id,
+          reason: typeof op.reason === "string" && op.reason.trim() ? op.reason.trim() : "门牌审视精简归档",
+        });
+      } else if (op.action === "update") {
+        const nextText = typeof op.text === "string" ? op.text.trim() : "";
+        if (nextText && nextText !== item.text.trim()) {
+          seenIdx.add(idx);
+          plateOps.push({
+            action: "update",
+            room: item.room,
+            targetId: item.id,
+            text: nextText,
+          });
+        }
+      }
+    }
+
+    if (plateOps.length === 0) {
+      return {
+        success: true,
+        totalReviewed: indexedEntries.length,
+        updatedCount: 0,
+        demotedCount: 0,
+        note: parsed.note?.trim() || "当前门牌条目均已较简洁，无需调整。",
+      };
+    }
+
+    const evo = await applyIncrementalPlateEvolution({
+      characterId,
+      date: targetDate,
+      nowIso: anchorIso,
+      reason: "plate_review",
+      plateOps,
+    });
+
+    return {
+      success: true,
+      totalReviewed: indexedEntries.length,
+      updatedCount: evo.updated,
+      demotedCount: evo.demoted,
+      note: parsed.note?.trim() || undefined,
+    };
+  } finally {
+    releasePalaceLock(characterId);
+  }
+}

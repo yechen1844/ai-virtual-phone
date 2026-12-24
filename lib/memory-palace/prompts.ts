@@ -150,10 +150,10 @@ ${FIRST_PERSON_GUIDANCE}（门牌条文、纪念日标题与详情、睡前心�
 {{recentNodes}}
 
 请做三件事并只输出 JSON：
-1. **门牌增量操作（plateOps）**：对四块常驻门牌（user / self / bond / shared_jokes）按单条 id 提出增改指令（不涉及的旧条目自动原样保留，不要为了精简就擅自丢掉稳定记忆；临时性限制如摊位停业不要写进门牌）：
-   - add：新增一条第一人称稳定认知（写明 room 与 text）
-   - update：纠偏/合并某条已有条文（写明 room、targetId 与第一人称新 text）
-   - demote：把确实过时或多余的旧条文**降级移入归档**（写明 room、targetId，系统不会物理删除，而是保留到可检索档案库）
+1. **门牌增量操作（plateOps）**：四块常驻门牌（user / self / bond / shared_jokes）每轮对话都会直接注入，只用来存放**长期稳定的认知结论**（性格习惯、稳定偏好、相处默契、固定共同梗），单条尽量简洁凝练（约 75~200 字）。具体某天发生的事件经过和日期明细交给事件盒与记忆节点承载，重要纪念日放在日历锚点，短期变化放在时效状态板，不需要写成事件流水账往门牌里堆砌。不涉及的旧条目会自动原样保留：
+   - add：新增一条简洁的第一人称稳定认知（写明 room 与 text）
+   - update：提炼、纠偏或合并某条已有条文（写明 room、targetId 与修订后的第一人称简洁 text；只更新结论本身，不在原句后面不断追加具体日期和事件经过）
+   - demote：把已经过时、与别的条文重复，或本质上只是一次性事件记录的旧条文**降级移入归档**（写明 room、targetId，系统不会物理删除，而是转存到可检索档案库）
 2. **日历锚点（calendarAnchors）**：若今日对话明确出现了值得每年记住的重要月日（如相识日、表白日、生日，格式 MM-DD），在此记下或补充细节；普通日期不要乱加。
 3. **阁楼/窗台流转（tensionDecisions）**：结合当前日期与近期经历审视活跃条目，只把切实已释怀（resolved）、已实现（fulfilled）、已落空（disappointed）或已经淡化（faded）的条目输出状态标记；仍在牵挂或期盼的保持活跃，无需输出。
 4. **时效状态板审视（stateDecisions）**：结合当前日期与近期经历，若某条活跃状态已经结束、恢复，或者后续聊天里早已不再提起、{{user}} 也未提出异议却一直挂着强化，输出其 id 与 "expired"；仍在持续的保持活跃，无需输出。
@@ -161,9 +161,9 @@ ${FIRST_PERSON_GUIDANCE}（门牌条文、纪念日标题与详情、睡前心�
 输出 JSON：
 {
   "plateOps": [
-    { "action": "add", "room": "user | self | bond | shared_jokes", "text": "第一人称新增条文" },
-    { "action": "update", "room": "user", "targetId": "原条目id", "text": "第一人称修订后的条文" },
-    { "action": "demote", "room": "user", "targetId": "原条目id", "reason": "为什么过时或归档" }
+    { "action": "add", "room": "user | self | bond | shared_jokes", "text": "简洁的第一人称稳定认知（约75~200字）" },
+    { "action": "update", "room": "user", "targetId": "原条目id", "text": "修订后的简洁第一人称条文" },
+    { "action": "demote", "room": "user", "targetId": "原条目id", "reason": "为什么过时或移入归档" }
   ],
   "calendarAnchors": [
     { "monthDay": "06-15", "title": "我们的相识纪念日", "summary": "用第一人称写那天怎么认识、发生了什么珍贵细节" }

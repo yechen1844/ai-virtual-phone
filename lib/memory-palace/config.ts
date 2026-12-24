@@ -24,7 +24,7 @@ registerDynamicPrefix(CONFIG_KEY);
 registerDynamicPrefix(STATE_PREFIX);
 
 export const DEFAULT_PALACE_CONFIG: PalaceConfig = {
-  configSchemaVersion: 7,
+  configSchemaVersion: 8,
   enabledCharacters: {},
   eventTriggerCount: 100,
   eventWindowMaxEntries: 200,
@@ -65,8 +65,14 @@ export function loadPalaceConfig(): PalaceConfig {
     const shouldUpgradeV5Prompts = !p.configSchemaVersion || p.configSchemaVersion < 5;
     const shouldUpgradeV6Prompts = !p.configSchemaVersion || p.configSchemaVersion < 6;
     const shouldUpgradeV7Prompts = !p.configSchemaVersion || p.configSchemaVersion < 7;
+    const shouldUpgradeV8Prompts = !p.configSchemaVersion || p.configSchemaVersion < 8;
     const upgradePromptIfOldDefault = (key: PalacePromptKey, saved: string | undefined): string => {
       if (!saved) return DEFAULT_PALACE_PROMPTS[key];
+      if (shouldUpgradeV8Prompts) {
+        if (key === "digestion" && saved.includes("临时性限制如摊位停业不要写进门牌")) {
+          return DEFAULT_PALACE_PROMPTS.digestion;
+        }
+      }
       if (shouldUpgradeV7Prompts) {
         if (key === "extract" && saved.includes("务必写入 stateUpdates")) {
           return DEFAULT_PALACE_PROMPTS.extract;
@@ -139,7 +145,7 @@ export function loadPalaceConfig(): PalaceConfig {
       return saved;
     };
     const loaded: PalaceConfig = {
-      configSchemaVersion: 7,
+      configSchemaVersion: 8,
       enabledCharacters:
         p.enabledCharacters && typeof p.enabledCharacters === "object" ? p.enabledCharacters : {},
       eventTriggerCount: shouldUpgradeV1

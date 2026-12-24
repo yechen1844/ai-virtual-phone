@@ -93,6 +93,7 @@ import {
   runPalaceFirstPersonPolish,
   runPalaceFullStateReview,
   runPalaceMemoryLinter,
+  runPalacePlateReview,
   runPalaceStageDigestionAndReflection,
   savePalaceBox,
   savePalaceCalendarAnchor,
@@ -1489,115 +1490,163 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
               </div>
 
               {/* Four Room Plates */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {(["user", "self", "bond", "shared_jokes"] as PalacePlateRoom[]).map((room) => {
-                  const plate = plates.find((p) => p.room === room);
-                  const entries = (plate?.entries || []).filter((en) => matchesQuery(en.text));
-                  return (
-                    <div key={room} className="mp-card space-y-2">
-                      <div className="flex items-center justify-between gap-2 pb-1.5" style={{ borderBottom: "1px solid var(--mp-border)" }}>
-                        <span className="mp-serif text-sm">{ROOM_LABELS[room]}</span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setAddingRoom(addingRoom === room ? null : room);
-                            setNewRoomEntryText("");
-                          }}
-                          className="mp-btn py-0.5 px-2 text-[11px]"
-                        >
-                          {addingRoom === room ? "取消" : "+ 刻录条文"}
-                        </button>
-                      </div>
+              <div className="mp-card space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="mp-kicker">CORE PLATES · 四块常驻门牌（每轮直注）</div>
+                    <h3 className="mp-serif text-sm">长期稳定的认知结论；精简前会自动存快照，降级条文转入可检索归档库</h3>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(() => {
+                      const totalEntries = plates.reduce((s, p) => s + p.entries.length, 0);
+                      const totalChars = plates.reduce(
+                        (s, p) => s + p.entries.reduce((acc, e) => acc + e.text.length, 0),
+                        0,
+                      );
+                      return (
+                        <>
+                          <span className="mp-badge">
+                            {totalEntries} 条 · 共 {totalChars} 字
+                          </span>
+                          <button
+                            type="button"
+                            disabled={busyAction === "plate_review" || totalEntries === 0}
+                            onClick={async () => {
+                              setBusyAction("plate_review");
+                              try {
+                                const res = await runPalacePlateReview(characterId, characterName);
+                                await refreshData();
+                                if (res.success) {
+                                  setBanner(
+                                    `已完成门牌审视精简（共 ${res.totalReviewed} 条）：精简 ${res.updatedCount} 条，降级归档 ${res.demotedCount} 条（已自动备份快照）${res.note ? `。${res.note}` : "。"}`,
+                                  );
+                                } else {
+                                  setBanner(res.error || "门牌审视精简失败。");
+                                }
+                              } finally {
+                                setBusyAction("");
+                              }
+                            }}
+                            className="mp-btn mp-btn-primary py-1 px-2.5 text-[11px]"
+                          >
+                            <Sparkles className="w-3 h-3" strokeWidth={1.4} />
+                            <span>{busyAction === "plate_review" ? "精简梳理中..." : "审视精简当前门牌"}</span>
+                          </button>
+                        </>
+                      );
+                    })()}
+                  </div>
+                </div>
 
-                      {addingRoom === room && (
-                        <div className="mp-subcard space-y-1.5">
-                          <textarea
-                            rows={2}
-                            className="mp-textarea"
-                            value={newRoomEntryText}
-                            onChange={(e) => setNewRoomEntryText(e.target.value)}
-                            placeholder="输入常驻认知条文…"
-                          />
-                          <div className="flex justify-end">
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                const txt = newRoomEntryText.trim();
-                                if (!txt || !characterId) return;
-                                const nowIso = new Date().toISOString();
-                                const entry = {
-                                  id: `pplate_${room}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-                                  text: txt,
-                                  firstLearnedAt: nowIso,
-                                  sourceCount: 1,
-                                  updatedAt: nowIso,
-                                };
-                                await handleSavePlate({
-                                  id: plate?.id ?? palacePlateId(characterId, room),
-                                  characterId,
-                                  room,
-                                  entries: plate ? [...plate.entries, entry] : [entry],
-                                  updatedAt: nowIso,
-                                });
-                                setAddingRoom(null);
-                                setNewRoomEntryText("");
-                              }}
-                              className="mp-btn mp-btn-primary py-1 px-2.5 text-[11px]"
-                            >
-                              写入铭牌
-                            </button>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {(["user", "self", "bond", "shared_jokes"] as PalacePlateRoom[]).map((room) => {
+                    const plate = plates.find((p) => p.room === room);
+                    const entries = (plate?.entries || []).filter((en) => matchesQuery(en.text));
+                    return (
+                      <div key={room} className="mp-subcard space-y-2">
+                        <div className="flex items-center justify-between gap-2 pb-1.5" style={{ borderBottom: "1px solid var(--mp-border)" }}>
+                          <span className="mp-serif text-sm">{ROOM_LABELS[room]}</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAddingRoom(addingRoom === room ? null : room);
+                              setNewRoomEntryText("");
+                            }}
+                            className="mp-btn py-0.5 px-2 text-[11px]"
+                          >
+                            {addingRoom === room ? "取消" : "+ 刻录条文"}
+                          </button>
+                        </div>
+
+                        {addingRoom === room && (
+                          <div className="mp-subcard space-y-1.5">
+                            <textarea
+                              rows={2}
+                              className="mp-textarea"
+                              value={newRoomEntryText}
+                              onChange={(e) => setNewRoomEntryText(e.target.value)}
+                              placeholder="输入常驻认知条文…"
+                            />
+                            <div className="flex justify-end">
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const txt = newRoomEntryText.trim();
+                                  if (!txt || !characterId) return;
+                                  const nowIso = new Date().toISOString();
+                                  const entry = {
+                                    id: `pplate_${room}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                                    text: txt,
+                                    firstLearnedAt: nowIso,
+                                    sourceCount: 1,
+                                    updatedAt: nowIso,
+                                  };
+                                  await handleSavePlate({
+                                    id: plate?.id ?? palacePlateId(characterId, room),
+                                    characterId,
+                                    room,
+                                    entries: plate ? [...plate.entries, entry] : [entry],
+                                    updatedAt: nowIso,
+                                  });
+                                  setAddingRoom(null);
+                                  setNewRoomEntryText("");
+                                }}
+                                className="mp-btn mp-btn-primary py-1 px-2.5 text-[11px]"
+                              >
+                                写入铭牌
+                              </button>
+                            </div>
                           </div>
-                        </div>
-                      )}
+                        )}
 
-                      {entries.length === 0 ? (
-                        <div className="text-xs py-1" style={{ color: "var(--mp-muted)" }}>
-                          暂无条目
-                        </div>
-                      ) : (
-                        <div className="space-y-1.5">
-                          {entries.map((entry) => {
-                            const eKey = `plate:${room}:${entry.id}`;
-                            const isEdit = editingKey === eKey;
-                            return (
-                              <div key={entry.id} className="mp-subcard text-xs space-y-1">
-                                {isEdit ? (
-                                  <div className="space-y-1.5">
-                                    <textarea rows={2} className="mp-textarea" value={editBody} onChange={(e) => setEditBody(e.target.value)} />
-                                    <div className="flex justify-end gap-1">
-                                      <button type="button" onClick={() => setEditingKey(null)} className="mp-btn py-0.5 px-2 text-[11px]">取消</button>
-                                      <button
-                                        type="button"
-                                        onClick={async () => {
-                                          if (!plate) return;
-                                          const nowIso = new Date().toISOString();
-                                          await handleSavePlate({
-                                            ...plate,
-                                            entries: plate.entries.map((x) =>
-                                              x.id === entry.id ? { ...x, text: editBody.trim() || x.text, updatedAt: nowIso } : x,
-                                            ),
-                                            updatedAt: nowIso,
-                                          });
-                                          setEditingKey(null);
-                                        }}
-                                        className="mp-btn mp-btn-primary py-0.5 px-2 text-[11px]"
-                                      >
-                                        保存
-                                      </button>
-                                    </div>
-                                  </div>
-                                ) : (
-                                  <div className="flex items-start justify-between gap-2">
-                                    <div className="space-y-0.5 flex-1">
-                                      <div className="leading-relaxed">
-                                        {entry.locked && <span className="mp-badge mp-badge-accent mr-1">已锁</span>}
-                                        {entry.pinned && <span className="mp-badge mr-1">置顶</span>}
-                                        {entry.text}
-                                      </div>
-                                      <div className="text-[11px]" style={{ color: "var(--mp-muted)" }}>
-                                        印证 {entry.sourceCount} 次 · 始见 {entry.firstLearnedAt.slice(0, 10)}
+                        {entries.length === 0 ? (
+                          <div className="text-xs py-1" style={{ color: "var(--mp-muted)" }}>
+                            暂无条目
+                          </div>
+                        ) : (
+                          <div className="space-y-1.5">
+                            {entries.map((entry) => {
+                              const eKey = `plate:${room}:${entry.id}`;
+                              const isEdit = editingKey === eKey;
+                              return (
+                                <div key={entry.id} className="mp-subcard text-xs space-y-1">
+                                  {isEdit ? (
+                                    <div className="space-y-1.5">
+                                      <textarea rows={2} className="mp-textarea" value={editBody} onChange={(e) => setEditBody(e.target.value)} />
+                                      <div className="flex justify-end gap-1">
+                                        <button type="button" onClick={() => setEditingKey(null)} className="mp-btn py-0.5 px-2 text-[11px]">取消</button>
+                                        <button
+                                          type="button"
+                                          onClick={async () => {
+                                            if (!plate) return;
+                                            const nowIso = new Date().toISOString();
+                                            await handleSavePlate({
+                                              ...plate,
+                                              entries: plate.entries.map((x) =>
+                                                x.id === entry.id ? { ...x, text: editBody.trim() || x.text, updatedAt: nowIso } : x,
+                                              ),
+                                              updatedAt: nowIso,
+                                            });
+                                            setEditingKey(null);
+                                          }}
+                                          className="mp-btn mp-btn-primary py-0.5 px-2 text-[11px]"
+                                        >
+                                          保存
+                                        </button>
                                       </div>
                                     </div>
+                                  ) : (
+                                    <div className="flex items-start justify-between gap-2">
+                                      <div className="space-y-0.5 flex-1">
+                                        <div className="leading-relaxed">
+                                          {entry.locked && <span className="mp-badge mp-badge-accent mr-1">已锁</span>}
+                                          {entry.pinned && <span className="mp-badge mr-1">置顶</span>}
+                                          {entry.text}
+                                        </div>
+                                        <div className="text-[11px]" style={{ color: "var(--mp-muted)" }}>
+                                          印证 {entry.sourceCount} 次 · 始见 {entry.firstLearnedAt.slice(0, 10)} · {entry.text.length} 字
+                                        </div>
+                                      </div>
                                     <div className="flex items-center gap-1 shrink-0">
                                       <button
                                         type="button"
@@ -1667,9 +1716,10 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                           })}
                         </div>
                       )}
-                    </div>
-                  );
-                })}
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
 
               {/* Core Version Snapshots & Rollback */}
@@ -1696,9 +1746,11 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                             ? "主动写入前"
                             : snap.reason === "linter_fix"
                               ? "体检修复前"
-                              : snap.reason === "rollback"
-                                ? "回滚兜底"
-                                : "手动修改前";
+                              : snap.reason === "plate_review"
+                                ? "门牌精简前"
+                                : snap.reason === "rollback"
+                                  ? "回滚兜底"
+                                  : "手动修改前";
                       const isDiffOpen = diffSnapId === snap.id;
                       const diffInfo = isDiffOpen
                         ? (() => {
