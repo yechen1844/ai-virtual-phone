@@ -21,3 +21,5 @@ export * from "./receipts";
 export * from "./embedding-backfill";
 export * from "./first-person-polish";
 export * from "./tension-cluster";
+export * from "./assistant-tools";
+export * from "./assistant";

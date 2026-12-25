@@ -34,6 +34,7 @@ import "./palace.css";
 import { MemoryTimeline } from "@/components/memory/memory-timeline";
 import { loadCharacters } from "@/lib/character-storage";
 import type { Character } from "@/lib/character-types";
+import { CHAT_APP_SETTINGS_UPDATED_EVENT, loadChatAppSettings, saveChatAppSettings } from "@/lib/chat-storage";
 import { generateEmbedding, resolveEmbeddingModel } from "@/lib/memory-embedding";
 import { loadNativeTimeline, type NativeTimelineEntry } from "@/lib/short-term-assembler";
 import { resolveAuxiliaryApiConfig, resolveUserIdentity } from "@/lib/settings-storage";
@@ -81,9 +82,11 @@ import {
   loadPalaceRecallReceipts,
   loadPalaceStates,
   loadPalaceTensions,
+  MEMORY_PALACE_UPDATED_EVENT,
   mirrorPalaceCoreToFloat,
   mirrorPalaceNodeToFloat,
   normalizeMonthDay,
+  openMemoryAssistant,
   palacePlateId,
   pausePalaceMigration,
   resumePalaceMigration,
@@ -506,6 +509,26 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
   useEffect(() => {
     refreshData();
   }, [refreshData]);
+
+  // Refresh live when Memory Assistant applies an edit/archive
+  useEffect(() => {
+    const onUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ characterId?: string }>).detail;
+      if (!detail?.characterId || detail.characterId === characterId) {
+        void refreshData();
+      }
+    };
+    window.addEventListener(MEMORY_PALACE_UPDATED_EVENT, onUpdated);
+    return () => window.removeEventListener(MEMORY_PALACE_UPDATED_EVENT, onUpdated);
+  }, [characterId, refreshData]);
+
+  const [assistantBallEnabled, setAssistantBallEnabled] = useState(false);
+  useEffect(() => {
+    const sync = () => setAssistantBallEnabled(loadChatAppSettings().memoryAssistantEnabled === true);
+    sync();
+    window.addEventListener(CHAT_APP_SETTINGS_UPDATED_EVENT, sync);
+    return () => window.removeEventListener(CHAT_APP_SETTINGS_UPDATED_EVENT, sync);
+  }, []);
 
   // Poll lightweight migration progress while running; refresh full data only when a day completes or status changes
   useEffect(() => {
@@ -1189,16 +1212,33 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                             <div style={{ color: "var(--mp-muted)" }}>建议：{issue.suggestion}</div>
                           )}
                         </div>
-                        {issue.action !== "note_only" && (
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                           <button
                             type="button"
-                            onClick={() => handleApplyLintFix(issue)}
-                            disabled={busyAction === issue.id}
-                            className="mp-btn py-1 px-2.5"
+                            onClick={() =>
+                              openMemoryAssistant({
+                                characterId,
+                                tab: "discuss",
+                                lintIssue: issue,
+                                autoSend: true,
+                              })
+                            }
+                            className="mp-btn mp-btn-primary py-1 px-2.5"
                           >
-                            {busyAction === issue.id ? "修复中..." : "一键修复"}
+                            <Sparkles className="w-3 h-3" strokeWidth={1.4} />
+                            <span>交给记忆助手核对</span>
                           </button>
-                        )}
+                          {issue.action !== "note_only" && (
+                            <button
+                              type="button"
+                              onClick={() => handleApplyLintFix(issue)}
+                              disabled={busyAction === issue.id}
+                              className="mp-btn py-1 px-2.5"
+                            >
+                              {busyAction === issue.id ? "修复中..." : "一键修复"}
+                            </button>
+                          )}
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -4024,6 +4064,22 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                       <span>{label}</span>
                     </label>
                   ))}
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={assistantBallEnabled}
+                      onChange={(e) => {
+                        const next = e.target.checked;
+                        setAssistantBallEnabled(next);
+                        saveChatAppSettings({
+                          ...loadChatAppSettings(),
+                          memoryAssistantEnabled: next,
+                        });
+                        setBanner(next ? "已开启记忆助手悬浮球。" : "已关闭记忆助手悬浮球。");
+                      }}
+                    />
+                    <span>开启记忆助手悬浮球（可查本轮注入/查原文/审视矛盾）</span>
+                  </label>
                 </div>
 
                 <div>
@@ -4348,6 +4404,7 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                         reflection: "关联沉思",
                         linter: "矛盾体检",
                         impression: "岁月印象",
+                        tool_write: "记忆助手",
                       };
                       const sourceText = au.sourceLabel || fallbackLabelMap[au.kind] || au.kind;
                       const promptTokens = au.usage?.prompt_tokens;

@@ -292,6 +292,7 @@ export type ChatAppSettings = {
     timeAware?: boolean; // When true, inject timestamps into prompt so AI knows message timing (default: true)
     promptViewerEnabled?: boolean; // When true, show the floating prompt viewer entry
     quickActionEnabled?: boolean; // When true, show the floating quick action entry
+    memoryAssistantEnabled?: boolean; // When true, show the floating memory assistant ball
     browserNotificationsEnabled?: boolean; // When true, send browser Notification API alerts when page is hidden
     enterToSendEnabled?: boolean; // When true, Enter sends chat input and Shift+Enter inserts a newline
     callVibrationEnabled?: boolean; // 语音/视频来电等待接听时循环振动（默认开；iOS 网页不支持振动则无效果）
@@ -817,6 +818,7 @@ const DEFAULT_CHAT_APP_SETTINGS: ChatAppSettings = {
     timeAware: true,
     promptViewerEnabled: false,
     quickActionEnabled: false,
+    memoryAssistantEnabled: false,
     enterToSendEnabled: false,
     llmRetryEnabled: true,
     llmRetryCount: 2,

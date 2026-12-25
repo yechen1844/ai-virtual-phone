@@ -114,6 +114,7 @@ export function PhoneSettingsApp({ onClose, onNotice }: SettingsPageProps) {
     const [llmRetryCount, setLlmRetryCount] = useState(2);
     const [promptViewerEnabled, setPromptViewerEnabled] = useState(false);
     const [quickActionEnabled, setQuickActionEnabled] = useState(false);
+    const [memoryAssistantEnabled, setMemoryAssistantEnabled] = useState(false);
     const [floatingDockEnabled, setFloatingDockEnabled] = useState(false);
     const [floatingDockSheetOpen, setFloatingDockSheetOpen] = useState(false);
     const [keepAlive, setKeepAlive] = useState(false);
@@ -255,6 +256,12 @@ export function PhoneSettingsApp({ onClose, onNotice }: SettingsPageProps) {
         onNotice(next ? "已开启快捷操作" : "已关闭快捷操作");
     }, [onNotice]);
 
+    const handleMemoryAssistantChange = useCallback((next: boolean) => {
+        setMemoryAssistantEnabled(next);
+        saveChatAppSettings({ ...loadChatAppSettings(), memoryAssistantEnabled: next });
+        onNotice(next ? "已开启记忆助手悬浮球" : "已关闭记忆助手悬浮球");
+    }, [onNotice]);
+
     const handleFloatingDockChange = useCallback((next: boolean) => {
         setFloatingDockEnabled(next);
         saveChatAppSettings({ ...loadChatAppSettings(), floatingDockEnabled: next });
@@ -371,6 +378,7 @@ export function PhoneSettingsApp({ onClose, onNotice }: SettingsPageProps) {
         setLlmRetryCount(getLlmRetryCount());
         setPromptViewerEnabled(settings.promptViewerEnabled === true);
         setQuickActionEnabled(settings.quickActionEnabled === true);
+        setMemoryAssistantEnabled(settings.memoryAssistantEnabled === true);
         setFloatingDockEnabled(settings.floatingDockEnabled === true);
         setKeepAlive(loadKeepAlive());
     }, []);
@@ -562,6 +570,18 @@ export function PhoneSettingsApp({ onClose, onNotice }: SettingsPageProps) {
                                     </span>
                                     <span className="menu-right settings-tools-menu-toggle">
                                         <Toggle checked={quickActionEnabled} onChange={handleQuickActionChange} className="settings-toggle-control" />
+                                    </span>
+                                </div>
+                                <div className="menu-item settings-tools-menu-item">
+                                    <span className="card-icon card-icon-glass">
+                                        <SlidersHorizontal size={20} strokeWidth={1.8} />
+                                    </span>
+                                    <span className="settings-tools-menu-copy">
+                                        <span className="menu-label appearance-menu-item-label">记忆助手悬浮球</span>
+                                        <span className="menu-desc settings-tools-menu-desc">随时查看本轮注入、查原文核对与审视矛盾</span>
+                                    </span>
+                                    <span className="menu-right settings-tools-menu-toggle">
+                                        <Toggle checked={memoryAssistantEnabled} onChange={handleMemoryAssistantChange} className="settings-toggle-control" />
                                     </span>
                                 </div>
                             </div>

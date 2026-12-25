@@ -196,8 +196,9 @@ function formatEmotionAndTensions(
   tensions: PalaceTensionItem[],
   nowMs: number,
   spikes: string[],
-): string {
+): { text: string; injectedTensionIds: string[] } {
   const parts: string[] = [];
+  const injectedTensionIds: string[] = [];
   if (emotion) {
     // 心境惯性随时间（半衰期 36h）缓慢回到平稳基线，不突然归零
     const hours = Math.max(0, (nowMs - new Date(emotion.updatedAt).getTime()) / 3_600_000);
@@ -215,6 +216,7 @@ function formatEmotionAndTensions(
     spikes,
   );
   if (activeAttic.length > 0) {
+    injectedTensionIds.push(...activeAttic.map((t) => t.id));
     parts.push(`【阁楼 · 心里还在牵挂的事】\n${activeAttic.map((t) => `- ${t.content}`).join("\n")}`);
   }
   const activeWin = selectInjectedTensions(
@@ -222,9 +224,10 @@ function formatEmotionAndTensions(
     spikes,
   );
   if (activeWin.length > 0) {
+    injectedTensionIds.push(...activeWin.map((t) => t.id));
     parts.push(`【窗台 · 小约定与期盼】\n${activeWin.map((t) => `- ${t.content}`).join("\n")}`);
   }
-  return parts.join("\n\n");
+  return { text: parts.join("\n\n"), injectedTensionIds };
 }
 
 /** 计算一条候选记忆在所有 Sub-Spike 里的最高语义分 + 实体硬匹配加分。 */
@@ -373,7 +376,8 @@ export async function buildPalaceContextBundle(
     activeStatesBody && pickedStates.truncated
       ? `（当前共 ${pickedStates.totalActive} 条生效，以下为与本轮最相关及最近更新的 ${pickedStates.selected.length} 条）\n${activeStatesBody}`
       : activeStatesBody;
-  const emotionText = formatEmotionAndTensions(emotion, tensions, nowMs, spikes);
+  const emotionPack = formatEmotionAndTensions(emotion, tensions, nowMs, spikes);
+  const emotionText = emotionPack.text;
 
   const recentNodes = nodes
     .filter((n) => !n.tags.includes("核心归档"))
@@ -733,14 +737,6 @@ export async function buildPalaceContextBundle(
     };
   };
 
-  const activeAtticCount = Math.min(
-    6,
-    tensions.filter((t) => t.kind === "attic" && t.status === "active").length,
-  );
-  const activeWinCount = Math.min(
-    6,
-    tensions.filter((t) => t.kind === "windowsill" && t.status === "active").length,
-  );
   const sectionStats: PalaceRecallSectionStat[] = [
     makeStat(
       "plates",
@@ -756,7 +752,7 @@ export async function buildPalaceContextBundle(
       "emotion_tensions",
       "心境/牵挂/期盼",
       emotionText,
-      activeAtticCount + activeWinCount,
+      emotionPack.injectedTensionIds.length,
     ),
     makeStat(
       "anchors_expanded",
@@ -770,6 +766,13 @@ export async function buildPalaceContextBundle(
     makeStat("archived_states", "已归档旧状态", archivedHitsText, archivedHits.length),
   ].filter((x): x is PalaceRecallSectionStat => x !== null);
 
+  const plateEntryIds: Array<{ room: PalacePlateRoom; id: string }> = [];
+  for (const p of plates) {
+    for (const e of p.entries) {
+      plateEntryIds.push({ room: p.room, id: e.id });
+    }
+  }
+
   if (!options?.skipBoost) {
     if (kept.length > 0) {
       const hitNodeIds = new Set(kept.filter((x) => x.kind === "node").map((x) => x.id));
@@ -782,7 +785,7 @@ export async function buildPalaceContextBundle(
       characterId,
       userQuery: queryText.slice(0, 160),
       shortTermCount: options?.shortTermCount,
-      platesCount: plates.reduce((s, p) => s + p.entries.length, 0),
+      platesCount: plateEntryIds.length,
       impressionsCount: impRes.annual.length + impRes.recent.length,
       anchorsTriggeredCount: anchorRes.triggeredItems.length,
       activeStates: pickedStates.selected.map((s) => `${s.entity}：${s.state}`),
@@ -793,6 +796,15 @@ export async function buildPalaceContextBundle(
       tokenEstimate: usedTokens,
       budgetExemptTokens,
       sectionStats,
+      injectedIds: {
+        plateEntryIds,
+        stateIds: pickedStates.selected.map((s) => s.id),
+        tensionIds: emotionPack.injectedTensionIds,
+        recentNodeIds: recentNodes.map((n) => n.id),
+        anchorIds: anchorRes.triggeredItems.map((a) => a.id),
+        impressionIds: [...impRes.annual, ...impRes.recent].map((i) => i.id),
+        ...(yesterday ? { yesterdayDailyId: yesterday.id } : {}),
+      },
     });
   }
 

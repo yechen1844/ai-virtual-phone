@@ -395,6 +395,16 @@ export type PalaceRecallSectionStat = {
   exempt?: boolean;
 };
 
+export type PalaceRecallInjectedIds = {
+  plateEntryIds: Array<{ room: PalacePlateRoom; id: string }>;
+  stateIds: string[];
+  tensionIds: string[];
+  recentNodeIds: string[];
+  anchorIds: string[];
+  impressionIds: string[];
+  yesterdayDailyId?: string;
+};
+
 /** Phase 3 · 本轮召回回执（记录给爱人到底注入了什么） */
 export type PalaceRecallReceipt = {
   id: string;
@@ -413,4 +423,71 @@ export type PalaceRecallReceipt = {
   tokenEstimate: number;
   budgetExemptTokens?: number;
   sectionStats?: PalaceRecallSectionStat[];
+  injectedIds?: PalaceRecallInjectedIds;
+};
+
+/** 记忆助手 · 悬浮窗讨论口吻与受控提案类型 */
+export type PalaceAssistantVoice = "assistant" | "partner";
+
+export type PalaceAssistantItemKind =
+  | "plate"
+  | "state"
+  | "box"
+  | "node"
+  | "tension"
+  | "daily"
+  | "anchor"
+  | "impression";
+
+export type PalaceAssistantProposalOp =
+  | "update_plate"
+  | "add_plate"
+  | "demote_plate"
+  | "update_state"
+  | "expire_state"
+  | "add_state"
+  | "update_box"
+  | "update_node"
+  | "add_node"
+  | "update_tension"
+  | "archive_tension"
+  | "update_daily"
+  | "update_anchor";
+
+export type PalaceAssistantProposal = {
+  id: string;
+  op: PalaceAssistantProposalOp;
+  targetId?: string;
+  room?: PalacePlateRoom;
+  entity?: string;
+  title?: string;
+  monthDay?: string;
+  tensionKind?: PalaceTensionKind;
+  tensionStatus?: PalaceTensionStatus;
+  originalText?: string;
+  newText: string;
+  reason?: string;
+  status: "pending" | "applied" | "dismissed";
+};
+
+export type PalaceAssistantRef = {
+  kind: PalaceAssistantItemKind;
+  id: string;
+  room?: PalacePlateRoom;
+};
+
+export type PalaceAssistantChatExcerpt = {
+  date: string;
+  snippet: string;
+};
+
+export type PalaceAssistantMessage = {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  timestamp: string;
+  voice?: PalaceAssistantVoice;
+  referencedItems?: PalaceAssistantRef[];
+  chatExcerpts?: PalaceAssistantChatExcerpt[];
+  proposals?: PalaceAssistantProposal[];
 };
