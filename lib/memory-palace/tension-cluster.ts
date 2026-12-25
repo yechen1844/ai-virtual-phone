@@ -9,7 +9,7 @@ import { cosineSimilarity, generateEmbedding, keywordOverlapRatio, resolveEmbedd
 import { resolveAuxiliaryApiConfig } from "../settings-storage";
 import { loadPalaceConfig } from "./config";
 import { savePalaceTensions } from "./db";
-import type { PalaceEventBox, PalaceNode, PalaceTensionItem } from "./types";
+import type { PalaceDaily, PalaceEventBox, PalaceNode, PalaceTensionItem } from "./types";
 import { dateFromTimestamp, normalizeEntityKey } from "./utils";
 
 export type PalaceTensionCluster = {
@@ -221,26 +221,31 @@ export function packClustersIntoBatches(
 }
 
 /**
- * 为当前批次的活跃牵挂/期盼检索记下时间（createdAt）之后的相关后续记忆与事件盒，
- * 附带少量最新片段作为当下语境兜底。
+ * 为当前批次的活跃牵挂/期盼检索记下时间（createdAt）之后的相关后续记忆、事件盒与日记，
+ * 并附带最近 7 篇每日日记作为当下生活近况语境（自动排除核心归档节点）。
  */
 export function buildRelatedContextForTensionBatch(
   batch: PalaceTensionItem[],
   nodes: PalaceNode[],
   boxes: PalaceEventBox[],
+  dailies: PalaceDaily[] = [],
 ): string {
   if (batch.length === 0) return "";
-  if (nodes.length === 0 && boxes.length === 0) return "（暂无相关记忆片段与事件盒）";
+  const realNodes = nodes.filter((n) => !n.tags.includes("核心归档"));
+  if (realNodes.length === 0 && boxes.length === 0 && dailies.length === 0) {
+    return "（暂无相关记忆片段、事件盒与日记）";
+  }
 
   const scoredNodes = new Map<string, { node: PalaceNode; score: number }>();
   const scoredBoxes = new Map<string, { box: PalaceEventBox; score: number }>();
+  const scoredDailies = new Map<string, { daily: PalaceDaily; score: number }>();
 
   for (const t of batch) {
     const tCreatedMs = Date.parse(t.createdAt) || 0;
     const tDate = dateFromTimestamp(t.createdAt);
     const tEntityKeys = new Set(t.relatedEntities.map(normalizeEntityKey).filter((k) => k.length >= 2));
 
-    for (const node of nodes) {
+    for (const node of realNodes) {
       const nodeMs = Date.parse(node.timestamp) || 0;
       if (nodeMs > 0 && tCreatedMs > 0 && nodeMs < tCreatedMs && node.date < tDate) continue;
 
@@ -275,9 +280,34 @@ export function buildRelatedContextForTensionBatch(
         }
       }
     }
+
+    for (const daily of dailies) {
+      if (daily.date < tDate) continue;
+      const dailyNorm = normalizeEntityKey(`${daily.indexText} ${daily.content.slice(0, 320)}`);
+      let entHit = 0;
+      for (const k of tEntityKeys) {
+        if (dailyNorm.includes(k)) entHit += 1;
+      }
+      const kw = keywordOverlapRatio(t.content, `${daily.indexText} ${daily.content.slice(0, 260)}`);
+      const score = entHit * 0.35 + kw;
+      if (score >= 0.32) {
+        const prev = scoredDailies.get(daily.id);
+        if (!prev || score > prev.score) {
+          scoredDailies.set(daily.id, { daily, score });
+        }
+      }
+    }
   }
 
   const lines: string[] = [];
+
+  const recentDailies = dailies.slice(-7);
+  if (recentDailies.length > 0) {
+    lines.push("【我们最近的生活近况（近期日记）】");
+    for (const d of recentDailies) {
+      lines.push(`- [日记 ${d.date}] ${d.content.slice(0, 360)}`);
+    }
+  }
 
   const topBoxes = [...scoredBoxes.values()]
     .sort((a, b) => b.score - a.score)
@@ -286,32 +316,45 @@ export function buildRelatedContextForTensionBatch(
     lines.push("【相关事件盒】");
     for (const { box } of topBoxes) {
       lines.push(
-        `- [事件盒·${box.title} | 最近活跃 ${dateFromTimestamp(box.lastActiveAt)} | ${box.status === "active" ? "活跃" : "休眠"}] ${box.summary.slice(0, 140)}`,
+        `- [事件盒·${box.title} | 最近活跃 ${dateFromTimestamp(box.lastActiveAt)} | ${box.status === "active" ? "活跃" : "休眠"}] ${box.summary.slice(0, 160)}`,
       );
     }
   }
 
   const topNodes = [...scoredNodes.values()]
     .sort((a, b) => b.score - a.score || b.node.date.localeCompare(a.node.date))
-    .slice(0, 18)
+    .slice(0, 16)
     .sort((a, b) => a.node.date.localeCompare(b.node.date));
 
-  const pickedNodeIds = new Set(topNodes.map((x) => x.node.id));
-  const recentTail = nodes
-    .slice(-6)
-    .filter((n) => !pickedNodeIds.has(n.id));
+  const recentDailyIds = new Set(recentDailies.map((d) => d.id));
+  const topDailies = [...scoredDailies.values()]
+    .filter((x) => !recentDailyIds.has(x.daily.id))
+    .sort((a, b) => b.score - a.score || b.daily.date.localeCompare(a.daily.date))
+    .slice(0, 6)
+    .sort((a, b) => a.daily.date.localeCompare(b.daily.date));
 
   if (topNodes.length > 0) {
     lines.push("【记下之后的关联片段】");
     for (const { node } of topNodes) {
-      lines.push(`- [${node.date}] ${node.content.slice(0, 140)}`);
+      lines.push(`- [${node.date}] ${node.content.slice(0, 160)}`);
     }
   }
 
+  if (topDailies.length > 0) {
+    lines.push("【记下之后的关联日记】");
+    for (const { daily } of topDailies) {
+      lines.push(`- [日记 ${daily.date}] ${daily.content.slice(0, 220)}`);
+    }
+  }
+
+  const pickedNodeIds = new Set(topNodes.map((x) => x.node.id));
+  const recentTail = realNodes
+    .slice(-6)
+    .filter((n) => !pickedNodeIds.has(n.id));
   if (recentTail.length > 0) {
     lines.push("【近期片段参考】");
     for (const node of recentTail) {
-      lines.push(`- [${node.date}] ${node.content.slice(0, 120)}`);
+      lines.push(`- [${node.date}] ${node.content.slice(0, 140)}`);
     }
   }
 

@@ -157,7 +157,7 @@ async function reviewPalaceTensionBatch(params: {
   if (batch.length === 0) return { ok: true, archivedCount: 0, mergedCount: 0 };
 
   const mergeInstruction = allowDuplicateMerge
-    ? `\n2. 若本批中有多条表达同一件事的重复活跃条目（尤其是同一个 cluster 内的条目），请在 duplicateMerges 中保留一条作为 keepId（若需把多条里的细节融合成一句更完整的 {{char}} 第一人称表述，可填 mergedText，否则留空沿用原句），其余重复项填入 archiveIds 归并收起（系统会自动保留最早记录日期与合并后的关联实体）。`
+    ? `\n2. 若本批中有多条表达同一件事的重复活跃条目（尤其是同一个 cluster 内的条目），请在 duplicateMerges 中保留一条作为 keepId（如需融合细节可填一句简短的 {{char}} 第一人称 mergedText，不写长篇流水账，否则留空沿用原句），其余重复项填入 archiveIds 归并收起（系统会自动保留最早记录日期与合并后的关联实体）。`
     : "";
   const mergeSchema = allowDuplicateMerge
     ? `,\n  "duplicateMerges": [\n    { "keepId": "保留的条目id", "archiveIds": ["重复条目id"], "mergedText": "可选，合并后的第一人称表述" }\n  ]`
@@ -180,7 +180,7 @@ async function reviewPalaceTensionBatch(params: {
 {{tensionsJson}}
 
 审视准则：
-1. 结合当前日期、记录日期与相关后续经历审视活跃条目，只把切实已释怀（resolved）、已实现（fulfilled）、已落空（disappointed）或已经淡化（faded）的条目输出状态标记；仍在牵挂或期盼的保持活跃，无需输出。${mergeInstruction}
+1. 结合当前日期、记录日期、近期生活近况与相关后续经历审视活跃条目：把切实已释怀（resolved）、已实现（fulfilled）、已落空（disappointed），以及已经淡化或本质上只是早年一次性小事、早已翻篇的条目输出状态标记（如 faded）归档；真正放在心底的长期牵挂与共同期盼（哪怕一时难以实现）继续保持活跃，无需输出。${mergeInstruction}
 
 请严格只输出 JSON（不要额外解释）：
 {
@@ -542,11 +542,12 @@ async function executeCognitiveDigestionPass(params: {
       });
     }
 
-    // 若活跃牵挂/期盼超过单批 30 条，先按相似簇归拢，再附带相关后续经历逐批审视完
+    // 若活跃牵挂/期盼超过单批 30 条，先按相似簇归拢，再附带近期日记与相关后续经历逐批审视完
     if (activeTensions.length > TENSION_REVIEW_BATCH_SIZE) {
-      const [allNodesForCtx, allBoxesForCtx] = await Promise.all([
+      const [allNodesForCtx, allBoxesForCtx, allDailiesForCtx] = await Promise.all([
         loadPalaceNodes(characterId),
         loadPalaceBoxes(characterId),
+        loadPalaceDailies(characterId),
       ]);
       const extraCandidates = activeTensions.slice(TENSION_REVIEW_BATCH_SIZE);
       const { items: embeddedExtras } = await ensureTensionEmbeddings(extraCandidates);
@@ -563,6 +564,7 @@ async function executeCognitiveDigestionPass(params: {
           extraBatch,
           allNodesForCtx,
           allBoxesForCtx,
+          allDailiesForCtx,
         );
         const batchOut = await reviewPalaceTensionBatch({
           characterId,
@@ -996,10 +998,11 @@ export async function runPalaceBatchTensionReview(
       };
     }
 
-    const [tensions, allNodes, allBoxes] = await Promise.all([
+    const [tensions, allNodes, allBoxes, allDailies] = await Promise.all([
       loadPalaceTensions(characterId),
       loadPalaceNodes(characterId),
       loadPalaceBoxes(characterId),
+      loadPalaceDailies(characterId),
     ]);
 
     const targetIdSet = opts?.targetIds?.length ? new Set(opts.targetIds) : null;
@@ -1055,7 +1058,12 @@ export async function runPalaceBatchTensionReview(
       for (const p of packed) {
         if (p.clusterLabel) clusterLabels.set(p.item.id, p.clusterLabel);
       }
-      const relatedContextText = buildRelatedContextForTensionBatch(batch, allNodes, allBoxes);
+      const relatedContextText = buildRelatedContextForTensionBatch(
+        batch,
+        allNodes,
+        allBoxes,
+        allDailies,
+      );
       const out = await reviewPalaceTensionBatch({
         characterId,
         characterName,
