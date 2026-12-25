@@ -110,6 +110,7 @@ type PromptSectionStat = {
 };
 
 const PALACE_SECTION_HEADERS: Array<{ key: string; header: string; label: string; exempt?: boolean; keepBracketBlocks?: boolean; splitLineOnly?: boolean }> = [
+    { key: "plate_self_notes", header: "【我亲手记下的事】", label: "门牌 · 我亲手记下的事" },
     { key: "plate_user", header: "【关于 TA 的稳定认知】", label: "门牌 · 关于 TA" },
     { key: "plate_self", header: "【关于我自己的认知】", label: "门牌 · 关于我" },
     { key: "plate_bond", header: "【我们之间的相处与默契】", label: "门牌 · 我们之间" },

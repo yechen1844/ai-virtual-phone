@@ -11,6 +11,7 @@ import {
     getEnabledInternalCapabilities,
     getInternalCapabilityToolDefinition,
 } from "./internal-capability-storage";
+import { getCharacterMemoryMode } from "./memory-palace/config";
 import { loadCustomAppToolsForContext, type RegisteredCustomAppExtension } from "./custom-app-sdk-registry";
 import type { CustomAppToolDefinition } from "./custom-app-types";
 import {
@@ -370,8 +371,9 @@ export type EnabledTool = {
     mcpTools?: McpDiscoveredTool[];
 };
 
-export function getEnabledTools(appId?: string): EnabledTool[] {
+export function getEnabledTools(appId?: string, characterId?: string): EnabledTool[] {
     const tools: EnabledTool[] = [];
+    const memoryMode = characterId ? getCharacterMemoryMode(characterId) : undefined;
 
     const restTools = loadRestTools();
     const restPackages = loadRestToolPackages();
@@ -458,7 +460,7 @@ export function getEnabledTools(appId?: string): EnabledTool[] {
     }
 
     for (const capability of getEnabledInternalCapabilities(appId)) {
-        const tool = getInternalCapabilityToolDefinition(capability);
+        const tool = getInternalCapabilityToolDefinition(capability, memoryMode);
         if (!tool) continue;
         tools.push({
             name: tool.name,
@@ -508,8 +510,13 @@ export function getEnabledTools(appId?: string): EnabledTool[] {
     return tools;
 }
 
-export function findEnabledToolForSchema(name: string, appId?: string, macroContext?: ToolNameMacroContext): EnabledTool | undefined {
-    const direct = getEnabledTools(appId).find(t => toolNameMatches(t.name, name, macroContext));
+export function findEnabledToolForSchema(
+    name: string,
+    appId?: string,
+    macroContext?: ToolNameMacroContext,
+    characterId?: string,
+): EnabledTool | undefined {
+    const direct = getEnabledTools(appId, characterId).find(t => toolNameMatches(t.name, name, macroContext));
     if (direct) return direct;
 
     const compositePackages = loadCompositeToolPackages().filter(pkg => pkg.enabled);

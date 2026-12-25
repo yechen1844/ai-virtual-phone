@@ -11,7 +11,11 @@ import { cosineSimilarity, generateEmbedding, keywordOverlapRatio, resolveEmbedd
 import { resolveAuxiliaryApiConfig } from "../settings-storage";
 import { estimateTokens } from "../token-counter";
 import { loadPalaceConfig } from "./config";
-import { resolveTriggeredCalendarAnchors } from "./core-evolution";
+import {
+  ALL_PLATE_ROOMS,
+  PLATE_CODE_PREFIX,
+  resolveTriggeredCalendarAnchors,
+} from "./core-evolution";
 import {
   loadPalaceBoxes,
   loadPalaceCommunities,
@@ -47,6 +51,7 @@ import type {
 import { clampNum, dateString, formatLocalDateTime, normalizeEntityKey } from "./utils";
 
 const PLATE_TITLES: Record<PalacePlateRoom, string> = {
+  self_notes: "我亲手记下的事",
   user: "关于 TA 的稳定认知",
   self: "关于我自己的认知",
   bond: "我们之间的相处与默契",
@@ -124,10 +129,13 @@ function buildSubSpikes(
 
 function formatPlatesText(plates: PalacePlate[]): string {
   const sections: string[] = [];
-  for (const room of ["user", "self", "bond", "shared_jokes"] as PalacePlateRoom[]) {
+  for (const room of ALL_PLATE_ROOMS) {
     const p = plates.find((x) => x.room === room);
     if (!p || p.entries.length === 0) continue;
-    sections.push(`【${PLATE_TITLES[room]}】\n${p.entries.map((e) => `- ${e.text}`).join("\n")}`);
+    const prefix = PLATE_CODE_PREFIX[room];
+    sections.push(
+      `【${PLATE_TITLES[room]}】\n${p.entries.map((e, i) => `- [${prefix}${i + 1}] ${e.text}`).join("\n")}`,
+    );
   }
   return sections.join("\n\n");
 }

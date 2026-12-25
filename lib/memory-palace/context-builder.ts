@@ -131,6 +131,7 @@ export function buildPalaceCharacterContext(characterId: string, appId = "chat")
 }
 
 const CORE_PLATE_LABELS: Record<PalacePlateRoom, string> = {
+  self_notes: "我亲手记下的事",
   user: "关于对方",
   self: "关于我",
   bond: "我们之间",
@@ -199,7 +200,7 @@ export async function buildPalaceCoreMemoryContext(characterId: string): Promise
   const sections: string[] = [];
 
   const plateBlocks: string[] = [];
-  for (const room of ["user", "self", "bond", "shared_jokes"] as PalacePlateRoom[]) {
+  for (const room of ["self_notes", "user", "self", "bond", "shared_jokes"] as PalacePlateRoom[]) {
     const found = plates.find((p) => p.room === room);
     if (!found || found.entries.length === 0) continue;
     plateBlocks.push(

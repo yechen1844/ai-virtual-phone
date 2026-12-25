@@ -222,6 +222,9 @@ export type ChatMessage = {
         memoryImportance?: number;// 记忆写入重要性
         // 写入目标（必须随待确认请求一起保存，否则用户点确认后会丢失，一律落回 float 长期记忆）
         memoryScope?: "event" | "core" | "long_term";
+        memoryAction?: "add" | "update" | "archive";
+        memoryCode?: string;
+        memoryRoom?: "self_notes" | "user" | "self" | "bond" | "shared_jokes";
         memoryRequestStatus?: "pending" | "approved" | "ignored";
         fileType?: "audio" | "image" | "video" | "file";
         fileName?: string;

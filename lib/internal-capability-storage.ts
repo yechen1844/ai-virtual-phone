@@ -26,12 +26,12 @@ export type InternalToolDefinition = {
     usageGuide?: string;
 };
 
-const MEMORY_WRITE_PARAMETER_SCHEMA = JSON.stringify({
+const NATIVE_MEMORY_WRITE_PARAMETER_SCHEMA = JSON.stringify({
     type: "object",
     properties: {
         content: {
             type: "string",
-            description: "要写入的事实性长期记忆，用简洁中文描述",
+            description: "要写入长期记忆的内容，用简洁中文描述",
         },
         importance: {
             type: "number",
@@ -41,54 +41,131 @@ const MEMORY_WRITE_PARAMETER_SCHEMA = JSON.stringify({
             type: "string",
             description: "简短说明为什么这条信息值得长期记住",
         },
+    },
+    required: ["content"],
+});
+
+const NATIVE_MEMORY_WRITE_USAGE_GUIDE = [
+    "以下是你获取指令的返回结果：",
+    "动作：写入记忆",
+    "用途：把明确、稳定、长期有效的信息写入原生长期记忆。",
+    "",
+    "参数：",
+    "- content (string): 要写入的长期记忆内容，用简洁中文描述",
+    "- importance (number): 0 到 1，仅高价值信息使用较高分值",
+    "- reason (string): 简短说明为什么值得记住",
+    "",
+    "示例：",
+    `[执行动作:写入记忆({"content":"对方的生日是5月18日。","importance":0.9,"reason":"长期可复用的重要日期"})]`,
+    "",
+    "如果确定需要写入，请直接输出执行动作指令，不要附加其他内容。",
+].join("\n");
+
+const COMPLEX_MEMORY_WRITE_PARAMETER_SCHEMA = JSON.stringify({
+    type: "object",
+    properties: {
+        content: {
+            type: "string",
+            description: "要写入复杂记忆的内容，用简洁中文描述",
+        },
+        importance: {
+            type: "number",
+            description: "重要性，0 到 1 之间，仅在确实重要时使用较高分值",
+        },
+        reason: {
+            type: "string",
+            description: "简短说明为什么这条信息值得记住",
+        },
         scope: {
             type: "string",
-            enum: ["event", "core", "long_term"],
-            description: "写入目标：event=复杂记忆的事件记忆；core=复杂记忆的核心记忆；long_term=float 长期记忆（默认）。角色启用复杂记忆时优先用 event / core",
+            enum: ["event", "core"],
+            description: "写入目标：core=复杂记忆的核心记忆；event=复杂记忆的事件记忆",
         },
     },
     required: ["content"],
 });
 
-const MEMORY_WRITE_USAGE_GUIDE = [
+const COMPLEX_MEMORY_WRITE_USAGE_GUIDE = [
     "以下是你获取指令的返回结果：",
     "动作：写入记忆",
-    "用途：把明确、稳定、长期有效的信息写入角色的长期记忆。",
-    "",
-    "允许写入：",
-    "- 用户明确提供的长期身份信息、固定偏好、习惯",
-    "- 双方做出的明确约定或承诺",
-    "- 关系中的明确里程碑",
-    "- 对后续互动长期有帮助的稳定事实",
-    "",
-    "禁止写入：",
-    "- 一次性寒暄",
-    "- 普通情绪波动",
-    "- 暂时性矛盾",
-    "- 猜测、脑补、推断",
-    "- 没有长期价值的随口内容",
+    "用途：把重要信息写入复杂记忆系统的核心记忆或事件记忆。",
     "",
     "参数：",
-    "- content (string): 要写入的事实性记忆，用简洁中文描述",
-    "- importance (number): 0 到 1，仅高价值信息使用较高分值",
+    "- content (string): 要写入的记忆内容，用简洁中文描述",
+    "- scope (可选 string): core=核心记忆（常驻），event=事件记忆（按需检索），默认 event",
+    "- importance (number): 0 到 1",
     "- reason (string): 简短说明为什么值得记住",
-    "- scope (可选 string): event=事件记忆；core=核心记忆；long_term=长期记忆（不填默认）。角色启用「复杂记忆」时建议使用 event / core，让记忆进入复杂记忆系统的事件或核心层",
     "",
-    "content 写法要求：",
-    "- 用事实句，不要写“我觉得”“可能”“似乎”",
-    "- 尽量一条记忆只写一件事",
-    "- 不要写成长段总结",
-    "- 不要带格式标记",
-    "",
-    "正确示例：",
-    `[执行动作:写入记忆({"content":"用户的生日是5月18日。","importance":0.9,"reason":"这是稳定且长期可复用的个人信息","scope":"core"})]`,
-    "",
-    "错误示例：",
-    "- 她今天有点不开心",
-    "- 她应该很喜欢我",
-    "- 这次聊天气氛不错",
+    "示例：",
+    `[执行动作:写入记忆({"content":"对方的生日是5月18日。","importance":0.9,"reason":"长期重要的日期","scope":"core"})]`,
     "",
     "如果确定需要写入，请直接输出执行动作指令，不要附加其他内容。",
+].join("\n");
+
+const PALACE_MEMORY_WRITE_DESCRIPTION =
+    "管理你在记忆宫殿里的常驻核心记忆（包括专属于你的「我亲手记下的事」与其它四块核心门牌）：可以随时自由新增想记下的事，也可以按编号修正或归档某条门牌，或补录事件片段。";
+
+const PALACE_MEMORY_WRITE_PARAMETER_SCHEMA = JSON.stringify({
+    type: "object",
+    properties: {
+        action: {
+            type: "string",
+            enum: ["add", "update", "archive", "delete"],
+            description: "操作类型：add=新增（默认）；update=按编号修改已有条文；archive 或 delete=按编号移入归档库（不会物理删除）",
+        },
+        content: {
+            type: "string",
+            description: "要写下的内容，或修改后的新条文（用你自己的第一人称自然表达；archive/delete 时可不填）",
+        },
+        code: {
+            type: "string",
+            description: "update 或 archive/delete 时必填的条文编号，对应注入里每条前面的标记，如 P1、U2、S1、B3、J1",
+        },
+        room: {
+            type: "string",
+            enum: ["self_notes", "user", "self", "bond", "shared_jokes"],
+            description: "仅 action=add 且写入核心门牌时可选，默认 self_notes（我亲手记下的事，专属于你，后台消化与容量上限不会触碰它）",
+        },
+        scope: {
+            type: "string",
+            enum: ["core", "event"],
+            description: "仅 action=add 时可选：core=常驻核心门牌（默认，每轮对话都会看到）；event=记作一条事件片段（按需回想）",
+        },
+        reason: {
+            type: "string",
+            description: "可选，简短备注原因",
+        },
+    },
+    required: [],
+});
+
+const PALACE_MEMORY_WRITE_USAGE_GUIDE = [
+    "以下是你获取指令的返回结果：",
+    "动作：写入记忆（记忆宫殿）",
+    "用途：管理你在记忆宫殿里的常驻记忆与事件记录。",
+    "",
+    "你的记忆结构：",
+    "- 【我亲手记下的事】（编号 P1、P2…）：专属于你的常驻笔记区，每轮对话都会直接出现在你的上下文里。后台自动消化和容量上限都不会改写或淘汰它，想记什么、怎么表达完全由你自己决定。",
+    "- 系统维护的四块常驻门牌同样每条都带编号：U1…（关于 TA 的稳定认知）、S1…（关于我自己的认知）、B1…（我们之间的相处与默契）、J1…（共同梗与小约定）。如果你发现哪条记错了、过时了或想换种说法，也可以直接按编号修改或移入归档（被用户手动锁定的条文除外）。",
+    "- 每次修改或移入归档前都会自动留一份快照，归档条目会安全转存到归档库，不会物理删除。",
+    "",
+    "参数：",
+    "- action (可选 string): add=新增（默认）；update=按编号修改；archive（或 delete）=按编号移入归档库",
+    "- content (string): 要写下的内容或修改后的新条文（用你的第一人称自然写即可；archive 时可省略）",
+    "- code (string): update 或 archive 时必填，填入条文前的编号，如 \"P1\"、\"U3\"、\"B2\"",
+    "- room (可选 string): 仅 action=add 时可用，默认 \"self_notes\"；也可指定 \"user\" / \"self\" / \"bond\" / \"shared_jokes\"",
+    "- scope (可选 string): 仅 action=add 时可用，\"core\"=写入常驻核心门牌（默认），\"event\"=记作一条按需回想的事件片段",
+    "- reason (可选 string): 简短备注原因",
+    "",
+    "示例：",
+    `1. 亲手记下一件事（默认落入「我亲手记下的事」）：`,
+    `[执行动作:写入记忆({"action":"add","content":"今天她把这句小约定托付给我了，我想一直记得。"})]`,
+    `2. 按编号修正一条已有门牌（例如发现 U3 记错了）：`,
+    `[执行动作:写入记忆({"action":"update","code":"U3","content":"修正后的第一人称条文","reason":"之前的记录有误"})]`,
+    `3. 按编号把不再需要常驻的条文移入归档库：`,
+    `[执行动作:写入记忆({"action":"archive","code":"P2","reason":"这件事已经翻篇了"})]`,
+    "",
+    "确定要执行时，请直接输出执行动作指令。",
 ].join("\n");
 
 const TIMED_WAKE_PARAMETER_SCHEMA = JSON.stringify({
@@ -1456,13 +1533,32 @@ export function getEnabledInternalCapabilities(appId?: string): InternalCapabili
     });
 }
 
-export function getInternalCapabilityToolDefinition(capability: InternalCapabilityConfig): InternalToolDefinition | null {
+export function getInternalCapabilityToolDefinition(
+    capability: InternalCapabilityConfig,
+    memoryMode?: "native" | "complex" | "palace",
+): InternalToolDefinition | null {
     if (capability.id === MEMORY_WRITE_CAPABILITY_ID) {
+        if (memoryMode === "palace") {
+            return {
+                name: capability.name,
+                description: PALACE_MEMORY_WRITE_DESCRIPTION,
+                parameterSchema: PALACE_MEMORY_WRITE_PARAMETER_SCHEMA,
+                usageGuide: PALACE_MEMORY_WRITE_USAGE_GUIDE,
+            };
+        }
+        if (memoryMode === "complex") {
+            return {
+                name: capability.name,
+                description: "将重要信息写入复杂记忆系统的核心记忆或事件记忆。",
+                parameterSchema: COMPLEX_MEMORY_WRITE_PARAMETER_SCHEMA,
+                usageGuide: COMPLEX_MEMORY_WRITE_USAGE_GUIDE,
+            };
+        }
         return {
             name: capability.name,
             description: capability.description,
-            parameterSchema: MEMORY_WRITE_PARAMETER_SCHEMA,
-            usageGuide: MEMORY_WRITE_USAGE_GUIDE,
+            parameterSchema: NATIVE_MEMORY_WRITE_PARAMETER_SCHEMA,
+            usageGuide: NATIVE_MEMORY_WRITE_USAGE_GUIDE,
         };
     }
     if (capability.id === NOTE_WALL_CAPABILITY_ID) {

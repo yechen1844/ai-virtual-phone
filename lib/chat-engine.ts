@@ -2134,7 +2134,7 @@ export async function buildChatPromptMessages(
     const isOfflineMode = options?.appTags?.includes("offline") === true;
     const effectiveAppTags = mergeAppTags(options?.appTags, promptProfile?.appTags, resolvedAppId);
     const toolsAllowed = options?.toolsAllowed !== false && !isOfflineMode;
-    const enabledTools = toolsAllowed ? getEnabledTools(resolvedAppId) : [];
+    const enabledTools = toolsAllowed ? getEnabledTools(resolvedAppId, character.id) : [];
     const toolsEnabled = enabledTools.length > 0
         && (options?.forceEnableTools === true || presetIncludesToolsMacro(preset, resolvedAppId, effectiveAppTags));
     const usesNativeActions = Boolean(toolsEnabled && nativeToolProtocolForConfig(config));
@@ -2570,7 +2570,7 @@ async function generateNativeChatCompletion(
     },
 ): Promise<ChatCompletionResult> {
     const { session, llmMessages, character, config, preset, regexes, userIdentity, history, options, callbacks } = params;
-    const enabledTools = getEnabledTools(options?.appId ?? "chat");
+    const enabledTools = getEnabledTools(options?.appId ?? "chat", character.id);
     const requestAppTags = mergeAppTags(options?.appTags, options?.promptProfile?.appTags, options?.appId ?? "chat");
     const persistedSession = loadChatSessions().find(item => item.id === session.id);
     let expandedSourceIds = normalizeNativeExpandedToolSourceIds(
@@ -2867,8 +2867,8 @@ export async function generateChatCompletion(
     );
     const requestAppTags = mergeAppTags(options?.appTags, options?.promptProfile?.appTags, options?.appId ?? "chat");
 
-    console.log(`[ComplexMemory:DIAG] 路径判断 toolsEnabled=${String(toolsEnabled)} nativeProtocol=${String(nativeToolProtocolForConfig(config))} enabledTools=${String(getEnabledTools(options?.appId ?? "chat").length)}`);
-    if (toolsEnabled && nativeToolProtocolForConfig(config) && getEnabledTools(options?.appId ?? "chat").length > 0) {
+    console.log(`[ComplexMemory:DIAG] 路径判断 toolsEnabled=${String(toolsEnabled)} nativeProtocol=${String(nativeToolProtocolForConfig(config))} enabledTools=${String(getEnabledTools(options?.appId ?? "chat", character.id).length)}`);
+    if (toolsEnabled && nativeToolProtocolForConfig(config) && getEnabledTools(options?.appId ?? "chat", character.id).length > 0) {
         console.log("[ComplexMemory:DIAG] 走原生工具协议路径 generateNativeChatCompletion（已接入计数）");
         return generateNativeChatCompletion({
             session,
@@ -3003,7 +3003,7 @@ export async function generateChatCompletion(
                 const tool = findEnabledToolForSchema(fetch.name, options?.appId ?? "chat", {
                     characterName: character.name,
                     userName: userIdentity?.name ?? "用户",
-                });
+                }, character.id);
                 const schemaContent = tool
                     ? formatToolSchema(tool, {
                         characterName: character.name,
@@ -3273,7 +3273,7 @@ export async function previewPromptRequestSnapshot(
 
     const { llmMessages, character, config, preset, userIdentity, toolsEnabled } = await buildChatPromptMessages(session, effectiveHistory, { ...options, skipMemoryRerank: true, skipMemoryBoost: true, skipVisionImageResolve: true });
     const requestMessages = toLlmRequestMessages(llmMessages);
-    const enabledTools = toolsEnabled ? getEnabledTools(options?.appId ?? "chat") : [];
+    const enabledTools = toolsEnabled ? getEnabledTools(options?.appId ?? "chat", character.id) : [];
     const meta = { characterName: character.name, userName: userIdentity?.name };
 
     if (nativeToolProtocolForConfig(config) && enabledTools.length > 0) {

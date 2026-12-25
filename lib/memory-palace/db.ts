@@ -128,7 +128,7 @@ async function deleteOne(storeName: string, id: string): Promise<void> {
 
 // ── Nodes ──
 const ARCHIVE_REASON_SUFFIX_RE = /（归档原因：([^）]+)）\s*$/;
-const ARCHIVE_INDEX_PREFIX_RE = /^核心归档\s+(?:user|self|bond|shared_jokes)\s+/;
+const ARCHIVE_INDEX_PREFIX_RE = /^核心归档\s+(?:self_notes|user|self|bond|shared_jokes)\s+/;
 
 export async function loadPalaceNodes(characterId: string): Promise<PalaceNode[]> {
   const list = await getAllByChar<PalaceNode>(STORE_NODES, characterId);
@@ -146,7 +146,9 @@ export async function loadPalaceNodes(characterId: string): Promise<PalaceNode[]
       ? n.indexText.replace(ARCHIVE_INDEX_PREFIX_RE, "").trim().slice(0, 120)
       : n.indexText;
     const cleanedKeywords = hasNoisyKw
-      ? n.keywords.filter((k) => k !== "归档" && k !== "user" && k !== "self" && k !== "bond" && k !== "shared_jokes")
+      ? n.keywords.filter(
+          (k) => k !== "归档" && k !== "self_notes" && k !== "user" && k !== "self" && k !== "bond" && k !== "shared_jokes",
+        )
       : n.keywords;
     const next: PalaceNode = {
       ...n,

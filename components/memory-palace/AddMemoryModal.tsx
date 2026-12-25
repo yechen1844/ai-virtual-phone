@@ -485,6 +485,7 @@ export function AddMemoryModal({
                   value={plateRoom}
                   onChange={(e) => setPlateRoom(e.target.value as PalacePlateRoom)}
                 >
+                  <option value="self_notes">我亲手记下的事（爱人自留地，不受后台消化影响）</option>
                   <option value="user">关于你（偏好、作息、禁忌与敏感点）</option>
                   <option value="self">关于我（自我习惯、小毛病与承诺）</option>
                   <option value="bond">我们之间（相处节奏与关系默契）</option>

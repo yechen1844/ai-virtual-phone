@@ -156,7 +156,7 @@ ${coreMemory ? `\n【当前核心记忆（门牌 · 纪念日 · 岁月印象）
     {
       "op": "update_plate | add_plate | demote_plate | update_state | expire_state | add_state | update_box | update_node | add_node | update_tension | archive_tension | update_daily | update_anchor",
       "targetId": "已有条目精确id（新增时留空）",
-      "room": "user | self | bond | shared_jokes（仅门牌操作填）",
+      "room": "self_notes | user | self | bond | shared_jokes（仅门牌操作填）",
       "entity": "仅状态操作填",
       "title": "仅事件盒或纪念日操作填",
       "monthDay": "MM-DD（仅纪念日填）",

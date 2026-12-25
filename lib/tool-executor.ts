@@ -42,6 +42,7 @@ import { createShortcutCommand, deliverShortcutCommand, waitForShortcutCommand }
 import { loadMemoryEntriesByType, saveMemoryEntry } from "./memory-storage";
 import type { MemoryEntry } from "./memory-types";
 import type { ComplexCoreEntry, ComplexEvent } from "./complex-memory/types";
+import type { PalacePlateRoom } from "./memory-palace/types";
 import { loadCharacters } from "./character-storage";
 import { getZonedDateIso, normalizeTimeZone } from "./character-time";
 import {
@@ -104,8 +105,14 @@ export type MemoryWriteRequest = {
     content: string;
     importance: number;
     reason?: string;
-    /** 写入目标：event=复杂记忆的事件记忆；core=复杂记忆的核心记忆；long_term=float 长期记忆（默认） */
+    /** 写入目标：event=事件记忆；core=核心记忆；long_term=float 长期记忆 */
     scope?: "event" | "core" | "long_term";
+    /** 记忆宫殿专用：add=新增（默认）；update=按编号修改；archive=按编号移入归档 */
+    action?: "add" | "update" | "archive";
+    /** 记忆宫殿专用：门牌短编号（如 P1 / U2 / S1 / B3 / J1） */
+    code?: string;
+    /** 记忆宫殿专用：新增时的目标门牌分区（默认 self_notes） */
+    room?: PalacePlateRoom;
 };
 
 export type ToolExecutionContext = {
@@ -3249,7 +3256,142 @@ async function executeMemoryWriteTool(
         };
     }
 
-    const content = String(args.content ?? "").trim();
+    const { isMemoryPalaceEnabled } = await import("./memory-palace/config");
+    const palaceEnabled = isMemoryPalaceEnabled(context.characterId);
+
+    const rawAction = String(args.action ?? "add").trim().toLowerCase();
+    const action: "add" | "update" | "archive" =
+        rawAction === "update"
+            ? "update"
+            : rawAction === "archive" || rawAction === "delete"
+                ? "archive"
+                : "add";
+    const code = String(args.code ?? "").trim() || undefined;
+    const rawRoom = String(args.room ?? "").trim();
+    const validRooms: PalacePlateRoom[] = ["self_notes", "user", "self", "bond", "shared_jokes"];
+    const room: PalacePlateRoom | undefined = validRooms.includes(rawRoom as PalacePlateRoom)
+        ? (rawRoom as PalacePlateRoom)
+        : undefined;
+
+    const rawContent = String(args.content ?? "").trim();
+    const importance = clampImportance(args.importance);
+    const reason = String(args.reason ?? "").trim() || undefined;
+
+    if (palaceEnabled) {
+        if (action === "archive") {
+            if (!code) {
+                return {
+                    name: "写入记忆",
+                    success: false,
+                    error: "归档条文时缺少 code 参数（如 P1 / U2 / B3）",
+                    continueConversation: false,
+                    persistToHistory: false,
+                    userNotice: "缺少要归档的条文编号",
+                };
+            }
+        } else if (action === "update") {
+            if (!code) {
+                return {
+                    name: "写入记忆",
+                    success: false,
+                    error: "修改条文时缺少 code 参数（如 P1 / U2 / B3）",
+                    continueConversation: false,
+                    persistToHistory: false,
+                    userNotice: "缺少要修改的条文编号",
+                };
+            }
+            if (!rawContent) {
+                return {
+                    name: "写入记忆",
+                    success: false,
+                    error: "缺少修改后的 content 参数",
+                    continueConversation: false,
+                    persistToHistory: false,
+                    userNotice: "修改后的记忆内容为空",
+                };
+            }
+            if (rawContent.length > 500) {
+                return {
+                    name: "写入记忆",
+                    success: false,
+                    error: "记忆内容过长（上限 500 字），请精简后再写入",
+                    continueConversation: false,
+                    persistToHistory: false,
+                    userNotice: "记忆内容过长，未写入",
+                };
+            }
+        } else {
+            if (!rawContent) {
+                return {
+                    name: "写入记忆",
+                    success: false,
+                    error: "缺少 content 参数",
+                    continueConversation: false,
+                    persistToHistory: false,
+                    userNotice: "记忆内容为空，未写入",
+                };
+            }
+            if (rawContent.length > 500) {
+                return {
+                    name: "写入记忆",
+                    success: false,
+                    error: "记忆内容过长（上限 500 字），请精简后再写入",
+                    continueConversation: false,
+                    persistToHistory: false,
+                    userNotice: "记忆内容过长，未写入",
+                };
+            }
+        }
+
+        const palaceScope: "core" | "event" =
+            action === "add" && args.scope === "event" ? "event" : "core";
+        const displayContent =
+            action === "archive"
+                ? (rawContent || (reason ? `将门牌 [${code}] 移入归档（${reason}）` : `将门牌 [${code}] 移入归档`))
+                : rawContent;
+
+        const request: MemoryWriteRequest = {
+            capabilityId: MEMORY_WRITE_CAPABILITY_ID,
+            sessionId: context.sessionId,
+            characterId: context.characterId,
+            content: displayContent,
+            importance,
+            scope: palaceScope,
+            action,
+            ...(code ? { code } : {}),
+            ...(room ? { room } : {}),
+            ...(reason ? { reason } : {}),
+        };
+
+        if (capability.mode === "confirm") {
+            return {
+                name: "写入记忆",
+                success: true,
+                data: "这条记忆变动需要用户确认后才会生效。",
+                continueConversation: false,
+                persistToHistory: false,
+                pendingApproval: true,
+                pendingRequest: request,
+                userNotice:
+                    action === "archive"
+                        ? `对方想归档记忆 [${code}]，等待你确认`
+                        : action === "update"
+                            ? `对方想修改记忆 [${code}]，等待你确认`
+                            : "对方想记住一件事，等待你确认",
+            };
+        }
+
+        const saved = await persistMemoryWriteRequest(request, { approvedByUser: false });
+        if (!saved.success) return saved;
+        return {
+            ...saved,
+            userNotice: saved.userNotice || "已更新记忆宫殿",
+            continueConversation: false,
+            persistToHistory: false,
+        };
+    }
+
+    const content = rawContent;
     if (!content) {
         return {
             name: "写入记忆",
@@ -3271,20 +3413,24 @@ async function executeMemoryWriteTool(
         };
     }
 
-    const importance = clampImportance(args.importance);
-    const reason = String(args.reason ?? "").trim() || undefined;
-    const scope = args.scope === "event" || args.scope === "core" ? args.scope : undefined;
+    const { isComplexMemoryEnabled } = await import("./complex-memory/config");
+    const complexEnabled = isComplexMemoryEnabled(context.characterId);
+    const scope: "event" | "core" | undefined = complexEnabled
+        ? (args.scope === "core" ? "core" : "event")
+        : (args.scope === "event" || args.scope === "core" ? args.scope : undefined);
 
-    const duplicate = await isDuplicateLongTermMemory(context.characterId, content);
-    if (duplicate) {
-        return {
-            name: "写入记忆",
-            success: true,
-            data: "这条长期记忆已存在，未重复写入。",
-            continueConversation: false,
-            persistToHistory: false,
-            userNotice: "这条记忆已存在，未重复写入",
-        };
+    if (!complexEnabled) {
+        const duplicate = await isDuplicateLongTermMemory(context.characterId, content);
+        if (duplicate) {
+            return {
+                name: "写入记忆",
+                success: true,
+                data: "这条长期记忆已存在，未重复写入。",
+                continueConversation: false,
+                persistToHistory: false,
+                userNotice: "这条记忆已存在，未重复写入",
+            };
+        }
     }
 
     const request: MemoryWriteRequest = {
@@ -3415,20 +3561,25 @@ async function persistMemoryWriteRequest(
 ): Promise<ToolResult> {
     const now = new Date().toISOString();
 
-    // 记忆宫殿 / 复杂记忆路由：优先命中当前激活的引擎，防止写入落入旧原生库
-    let complexScopeFallback = false;
-    if (request.scope === "event" || request.scope === "core") {
-        const { isMemoryPalaceEnabled } = await import("./memory-palace/config");
-        if (isMemoryPalaceEnabled(request.characterId)) {
-            return writeToMemoryPalace(request, now, options);
-        }
-        const { isComplexMemoryEnabled } = await import("./complex-memory/config");
-        if (isComplexMemoryEnabled(request.characterId)) {
-            return writeToComplexMemory(request, now, options);
-        }
-        // 角色未启用复杂记忆/记忆宫殿时不能静默落到长期记忆，否则用户会以为写错了层
-        complexScopeFallback = true;
+    // 严格按角色当前激活的记忆模式隔离路由：
+    // 1. 记忆宫殿开启 -> 一律只写记忆宫殿
+    // 2. 复杂记忆开启 -> 一律只写复杂记忆
+    // 3. 原生记忆 -> 写 float 长期记忆
+    const { isMemoryPalaceEnabled } = await import("./memory-palace/config");
+    if (isMemoryPalaceEnabled(request.characterId)) {
+        return writeToMemoryPalace(request, now, options);
     }
+
+    const { isComplexMemoryEnabled } = await import("./complex-memory/config");
+    if (isComplexMemoryEnabled(request.characterId)) {
+        return writeToComplexMemory(
+            { ...request, scope: request.scope === "core" ? "core" : "event" },
+            now,
+            options,
+        );
+    }
+
+    const complexScopeFallback = request.scope === "event" || request.scope === "core";
 
     // 默认：float 长期记忆
     const duplicate = await isDuplicateLongTermMemory(request.characterId, request.content);
@@ -3474,7 +3625,7 @@ async function persistMemoryWriteRequest(
     };
 }
 
-/** 把 char 主动写入路由到记忆宫殿（增量门牌/日历锚点/事件节点），并同步一条 float 镜像。 */
+/** 把 char 主动写入/修改/归档路由到记忆宫殿（自留地/核心门牌/日历锚点/事件节点），并同步 float 镜像。 */
 async function writeToMemoryPalace(
     request: MemoryWriteRequest,
     now: string,
@@ -3483,64 +3634,109 @@ async function writeToMemoryPalace(
     const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const { dateFromTimestamp } = await import("./memory-palace/utils");
     const today = dateFromTimestamp(now);
+    const action = request.action || "add";
 
-    if (request.scope === "core") {
-        const { applyIncrementalPlateEvolution, upsertPalaceCalendarAnchor } = await import("./memory-palace/core-evolution");
-        const { mirrorPalaceCoreToFloat } = await import("./memory-palace/mirror");
+    const PALACE_ROOM_NAMES: Record<PalacePlateRoom, string> = {
+        self_notes: "我亲手记下的事",
+        user: "关于 TA 的稳定认知",
+        self: "关于我自己的认知",
+        bond: "我们之间的相处与默契",
+        shared_jokes: "共同梗与小约定",
+    };
+
+    if (action === "update" || action === "archive" || request.scope !== "event") {
+        const { applyPartnerMemoryPlateAction, upsertPalaceCalendarAnchor } = await import("./memory-palace/core-evolution");
         const { pushPalaceFeedAudit } = await import("./memory-palace/feed-audit");
 
-        const content = request.content.trim();
-        const room = /纪念|约定|暗语|梗|表白|生日|相识/.test(content)
-            ? "shared_jokes"
-            : /喜欢|讨厌|习惯|家里|忌口|过敏|身份|工作|专业/.test(content)
-                ? "user"
-                : "bond";
+        const res = await applyPartnerMemoryPlateAction({
+            characterId: request.characterId,
+            action,
+            code: request.code,
+            room: request.room,
+            content: request.content,
+            reason: request.reason,
+            nowIso: now,
+        });
 
-        // 若内容里带明确月日，顺便提取写入独立日历锚点
-        const dateHit = /(?<!\d)(\d{1,2})[-/.月](\d{1,2})日?(?!\d)/.exec(content);
-        if (dateHit) {
-            await upsertPalaceCalendarAnchor(
-                request.characterId,
-                {
-                    monthDay: `${dateHit[1]}-${dateHit[2]}`,
-                    title: /生日/.test(content)
-                        ? "重要生日"
-                        : /表白/.test(content)
-                            ? "表白纪念日"
-                            : /相识|认识/.test(content)
-                                ? "相识纪念日"
-                                : "重要纪念日",
-                    summary: content,
-                },
-                now,
-            );
+        if (!res.ok) {
+            return {
+                name: "写入记忆",
+                success: false,
+                error: res.error || "核心门牌操作失败",
+                continueConversation: false,
+                persistToHistory: false,
+                userNotice: res.error || "核心门牌操作失败",
+            };
         }
 
-        await applyIncrementalPlateEvolution({
-            characterId: request.characterId,
-            date: today,
-            nowIso: now,
-            reason: "tool_write",
-            plateOps: [{ action: "add", room, text: content }],
-        });
-        await mirrorPalaceCoreToFloat(request.characterId).catch(() => {});
+        // 新增且内容含明确月日时，顺便提取写入独立日历锚点
+        if (action === "add" && !res.duplicate) {
+            const content = request.content.trim();
+            const dateHit = /(?<!\d)(\d{1,2})[-/.月](\d{1,2})日?(?!\d)/.exec(content);
+            if (dateHit) {
+                await upsertPalaceCalendarAnchor(
+                    request.characterId,
+                    {
+                        monthDay: `${dateHit[1]}-${dateHit[2]}`,
+                        title: /生日/.test(content)
+                            ? "重要生日"
+                            : /表白/.test(content)
+                                ? "表白纪念日"
+                                : /相识|认识/.test(content)
+                                    ? "相识纪念日"
+                                    : "重要纪念日",
+                        summary: content,
+                    },
+                    now,
+                );
+            }
+        }
+
+        const roomLabel = res.room ? PALACE_ROOM_NAMES[res.room] : "核心门牌";
+        const codeTag = res.code ? `[${res.code}]` : "";
         pushPalaceFeedAudit({
             characterId: request.characterId,
             characterName: request.characterId,
             kind: "tool_write",
             date: today,
-            prompt: `[写入记忆 tool · core -> ${room}]`,
-            response: content,
+            prompt: `[写入记忆 tool · ${action} -> ${res.room || "self_notes"} ${codeTag}]`,
+            response: action === "archive"
+                ? `移入归档：${res.entryText || ""}${request.reason ? `（原因：${request.reason}）` : ""}`
+                : (res.entryText || request.content),
             ok: true,
         });
 
+        if (action === "archive") {
+            return {
+                name: "写入记忆",
+                success: true,
+                data: `已将记忆宫殿·${roomLabel} ${codeTag} 移入归档库（未物理删除）：${res.entryText || ""}`,
+                continueConversation: false,
+                persistToHistory: false,
+                userNotice: `已将 ${codeTag} 移入归档库`,
+            };
+        }
+        if (action === "update") {
+            return {
+                name: "写入记忆",
+                success: true,
+                data: `已修改记忆宫殿·${roomLabel} ${codeTag}：${res.entryText || ""}`,
+                continueConversation: false,
+                persistToHistory: false,
+                userNotice: `已更新记忆宫殿 ${codeTag}`,
+            };
+        }
         return {
             name: "写入记忆",
             success: true,
-            data: `已写入记忆宫殿·核心记忆（${room}）：${content}`,
+            data: res.duplicate
+                ? `记忆宫殿·${roomLabel} 已有同类条文 ${codeTag}，已刷新印证：${res.entryText || ""}`
+                : `已写入记忆宫殿·${roomLabel} ${codeTag}：${res.entryText || ""}`,
             continueConversation: false,
             persistToHistory: false,
-            userNotice: "已写入记忆宫殿核心",
+            userNotice: res.duplicate
+                ? `已印证记忆宫殿 ${codeTag}`
+                : `已写入「${roomLabel}」${codeTag}`,
         };
     }
 

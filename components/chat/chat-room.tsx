@@ -622,17 +622,41 @@ function MemoryWriteRequestCard({
     const content = msg.mediaData?.memoryContent || msg.content;
     const reason = msg.mediaData?.memoryReason;
     const importance = msg.mediaData?.memoryImportance;
-    // 写入目标：让用户看清这条会落到哪一层，避免「看起来只进了长期记忆」
     const scope = msg.mediaData?.memoryScope;
-    const scopeLabel = scope === "event" ? "事件记忆（复杂记忆）" : scope === "core" ? "核心记忆（复杂记忆）" : "长期记忆";
+    const action = msg.mediaData?.memoryAction;
+    const code = msg.mediaData?.memoryCode;
+    const room = msg.mediaData?.memoryRoom;
+    const roomName =
+        room === "self_notes" ? "我亲手记下的事"
+        : room === "user" ? "关于 TA 的稳定认知"
+        : room === "self" ? "关于我自己的认知"
+        : room === "bond" ? "我们之间的相处与默契"
+        : room === "shared_jokes" ? "共同梗与小约定"
+        : null;
+    const scopeLabel = action === "archive"
+        ? `移入归档库${code ? ` [${code}]` : ""}`
+        : action === "update"
+            ? `修改门牌${code ? ` [${code}]` : ""}`
+            : roomName
+                ? `记忆宫殿·${roomName}`
+                : action === "add" && scope === "core"
+                    ? "记忆宫殿·我亲手记下的事"
+                    : scope === "event" ? "事件记忆"
+                    : scope === "core" ? "核心记忆"
+                    : "长期记忆";
+    const cardTitle = action === "archive"
+        ? `对方想归档一条记忆${code ? ` [${code}]` : ""}`
+        : action === "update"
+            ? `对方想修改一条记忆${code ? ` [${code}]` : ""}`
+            : "对方想记住这件事";
     const statusText = status === "approved"
-        ? `已写入${scopeLabel}`
-        : status === "ignored" ? "已忽略本次写入" : "等待你确认";
+        ? `已执行：${scopeLabel}`
+        : status === "ignored" ? "已忽略本次操作" : "等待你确认";
 
     return (
         <div className="w-[280px] rounded-2xl border border-[var(--c-border)] bg-[var(--c-card)]/95 backdrop-blur px-4 py-3 flex flex-col gap-3 ui-bubble-shadow">
             <div className="flex items-center justify-between gap-3">
-                <span className="menu-label">对方想记住这件事</span>
+                <span className="menu-label">{cardTitle}</span>
                 <span className="menu-desc !mt-0 shrink-0">{statusText}</span>
             </div>
             <div className="rounded-xl bg-[var(--c-input)]/70 px-3 py-2">
@@ -3299,8 +3323,11 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                 memoryContent: pending.pendingRequest.content,
                 memoryReason: pending.pendingRequest.reason,
                 memoryImportance: pending.pendingRequest.importance,
-                // scope 必须随待确认请求一起保存：确认时要用它决定写事件记忆/核心记忆还是长期记忆
+                // scope / action / code / room 必须随待确认请求一起保存，确认时还原完整意图
                 memoryScope: pending.pendingRequest.scope,
+                memoryAction: pending.pendingRequest.action,
+                memoryCode: pending.pendingRequest.code,
+                memoryRoom: pending.pendingRequest.room,
                 memoryRequestStatus: "pending",
             });
         }
@@ -3336,6 +3363,9 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
             importance: msg.mediaData?.memoryImportance ?? 0.8,
             ...(msg.mediaData?.memoryReason ? { reason: msg.mediaData.memoryReason } : {}),
             ...(msg.mediaData?.memoryScope ? { scope: msg.mediaData.memoryScope } : {}),
+            ...(msg.mediaData?.memoryAction ? { action: msg.mediaData.memoryAction } : {}),
+            ...(msg.mediaData?.memoryCode ? { code: msg.mediaData.memoryCode } : {}),
+            ...(msg.mediaData?.memoryRoom ? { room: msg.mediaData.memoryRoom } : {}),
         };
 
         const result = await approveMemoryWriteRequest(request);

@@ -372,9 +372,8 @@ async function executeCognitiveDigestionPass(params: {
   let latestMoodNote = emotion?.moodNote || "";
 
   if (recentNodes.length > 0 || activeTensions.length > 0 || activeStates.length > 0) {
-    const platesObj: Record<
-      PalacePlateRoom,
-      Array<{ id: string; text: string; locked?: boolean; pinned?: boolean }>
+    const platesObj: Partial<
+      Record<PalacePlateRoom, Array<{ id: string; text: string; locked?: boolean; pinned?: boolean }>>
     > = {
       user: [],
       self: [],
@@ -1950,6 +1949,7 @@ type PlateReviewJson = {
 };
 
 const PLATE_REVIEW_ROOM_LABELS: Record<PalacePlateRoom, string> = {
+  self_notes: "我亲手记下的事（self_notes）",
   user: "关于你（user）",
   self: "关于我（self）",
   bond: "我们之间（bond）",

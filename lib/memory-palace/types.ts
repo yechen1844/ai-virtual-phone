@@ -19,8 +19,8 @@ export type PalaceEmotionState = {
   updatedAt: string; // ISO
 };
 
-/** 常驻门牌分区（情景→语义固化层） */
-export type PalacePlateRoom = "user" | "self" | "bond" | "shared_jokes";
+/** 常驻门牌分区（情景→语义固化层；self_notes 为爱人专属自留地，不受后台消化与容量上限影响） */
+export type PalacePlateRoom = "user" | "self" | "bond" | "shared_jokes" | "self_notes";
 
 export type PalacePlateEntry = {
   id: string;

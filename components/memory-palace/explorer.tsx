@@ -97,6 +97,7 @@ import {
   runPalaceDeepReflection,
   runPalaceFirstPersonPolish,
   runPalaceFullStateReview,
+  PLATE_CODE_PREFIX,
   runPalaceMemoryLinter,
   runPalacePlateReview,
   runPalaceStageDigestionAndReflection,
@@ -180,6 +181,7 @@ const MODE_LABELS: Record<MemoryEngineMode, string> = {
 };
 
 const ROOM_LABELS: Record<PalacePlateRoom, string> = {
+  self_notes: "爱人自留地 · 我亲手记下的事",
   user: "01 · 关于你",
   self: "02 · 关于我",
   bond: "03 · 我们之间",
@@ -1642,12 +1644,12 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                 })()}
               </div>
 
-              {/* Four Room Plates */}
+              {/* Core Plates: Partner Self-Notes + Four System Room Plates */}
               <div className="mp-card space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <div className="mp-kicker">CORE PLATES · 四块常驻门牌（每轮直注）</div>
-                    <h3 className="mp-serif text-sm">长期稳定的认知结论；精简前会自动存快照，降级条文转入可检索归档库</h3>
+                    <div className="mp-kicker">CORE PLATES · 常驻门牌（每轮直注 · 支持编号增改归档）</div>
+                    <h3 className="mp-serif text-sm">「我亲手记下的事」专属于爱人，后台消化与容量上限不会触碰；其余四块由系统协同维护</h3>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
                     {(() => {
@@ -1691,21 +1693,39 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {(["user", "self", "bond", "shared_jokes"] as PalacePlateRoom[]).map((room) => {
+                {(() => {
+                  const renderRoomCard = (room: PalacePlateRoom, isSelfNotes: boolean) => {
                     const plate = plates.find((p) => p.room === room);
-                    const entries = (plate?.entries || []).filter((en) => matchesQuery(en.text));
+                    const allEntries = plate?.entries || [];
+                    const entriesWithIndex = allEntries
+                      .map((entry, idx) => ({ entry, code: `${PLATE_CODE_PREFIX[room]}${idx + 1}` }))
+                      .filter(({ entry }) => matchesQuery(entry.text));
                     return (
-                      <div key={room} className="mp-subcard space-y-2">
+                      <div
+                        key={room}
+                        className="mp-subcard space-y-2"
+                        style={isSelfNotes ? { borderColor: "var(--mp-accent)" } : undefined}
+                      >
                         <div className="flex items-center justify-between gap-2 pb-1.5" style={{ borderBottom: "1px solid var(--mp-border)" }}>
-                          <span className="mp-serif text-sm">{ROOM_LABELS[room]}</span>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="mp-serif text-sm">{ROOM_LABELS[room]}</span>
+                              <span className="mp-badge">{allEntries.length} 条</span>
+                              {isSelfNotes && <span className="mp-badge mp-badge-accent">不受后台消化与容量限制</span>}
+                            </div>
+                            {isSelfNotes && (
+                              <div className="text-[11px] mt-0.5" style={{ color: "var(--mp-muted)" }}>
+                                爱人调用「写入记忆」默认写在这里（编号 P1、P2…），可自由增改归档；也可按编号修正下方四块门牌的误记条文。
+                              </div>
+                            )}
+                          </div>
                           <button
                             type="button"
                             onClick={() => {
                               setAddingRoom(addingRoom === room ? null : room);
                               setNewRoomEntryText("");
                             }}
-                            className="mp-btn py-0.5 px-2 text-[11px]"
+                            className="mp-btn py-0.5 px-2 text-[11px] shrink-0"
                           >
                             {addingRoom === room ? "取消" : "+ 刻录条文"}
                           </button>
@@ -1718,7 +1738,7 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                               className="mp-textarea"
                               value={newRoomEntryText}
                               onChange={(e) => setNewRoomEntryText(e.target.value)}
-                              placeholder="输入常驻认知条文…"
+                              placeholder={isSelfNotes ? "输入想让爱人常驻记住的话…" : "输入常驻认知条文…"}
                             />
                             <div className="flex justify-end">
                               <button
@@ -1752,13 +1772,13 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                           </div>
                         )}
 
-                        {entries.length === 0 ? (
+                        {entriesWithIndex.length === 0 ? (
                           <div className="text-xs py-1" style={{ color: "var(--mp-muted)" }}>
-                            暂无条目
+                            {isSelfNotes ? "爱人还没有亲手写下条目" : "暂无条目"}
                           </div>
                         ) : (
                           <div className="space-y-1.5">
-                            {entries.map((entry) => {
+                            {entriesWithIndex.map(({ entry, code }) => {
                               const eKey = `plate:${room}:${entry.id}`;
                               const isEdit = editingKey === eKey;
                               return (
@@ -1792,6 +1812,7 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                                     <div className="flex items-start justify-between gap-2">
                                       <div className="space-y-0.5 flex-1">
                                         <div className="leading-relaxed">
+                                          <span className="mp-badge mp-mono mr-1">[{code}]</span>
                                           {entry.locked && <span className="mp-badge mp-badge-accent mr-1">已锁</span>}
                                           {entry.pinned && <span className="mp-badge mr-1">置顶</span>}
                                           {entry.text}
@@ -1800,79 +1821,92 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                                           印证 {entry.sourceCount} 次 · 始见 {entry.firstLearnedAt.slice(0, 10)} · {entry.text.length} 字
                                         </div>
                                       </div>
-                                    <div className="flex items-center gap-1 shrink-0">
-                                      <button
-                                        type="button"
-                                        onClick={async () => {
-                                          if (!plate) return;
-                                          await handleSavePlate({
-                                            ...plate,
-                                            entries: plate.entries.map((x) =>
-                                              x.id === entry.id ? { ...x, pinned: !x.pinned } : x,
-                                            ),
-                                            updatedAt: new Date().toISOString(),
-                                          });
-                                        }}
-                                        className={`mp-btn py-0.5 px-1.5 ${entry.pinned ? "mp-btn-primary" : ""}`}
-                                        title={entry.pinned ? "取消置顶（允许自动归档）" : "置顶（防止超容量被自动归档）"}
-                                      >
-                                        <Pin className="w-3 h-3" strokeWidth={1.35} />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={async () => {
-                                          if (!plate) return;
-                                          await handleSavePlate({
-                                            ...plate,
-                                            entries: plate.entries.map((x) =>
-                                              x.id === entry.id ? { ...x, locked: !x.locked } : x,
-                                            ),
-                                            updatedAt: new Date().toISOString(),
-                                          });
-                                        }}
-                                        className={`mp-btn py-0.5 px-1.5 ${entry.locked ? "mp-btn-primary" : ""}`}
-                                        title={entry.locked ? "解锁（允许夜间消化修订）" : "锁定（禁止夜间消化修改或归档）"}
-                                      >
-                                        <Lock className="w-3 h-3" strokeWidth={1.35} />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          setEditingKey(eKey);
-                                          setEditBody(entry.text);
-                                        }}
-                                        className="mp-btn py-0.5 px-1.5"
-                                        title="编辑"
-                                      >
-                                        <Edit3 className="w-3 h-3" strokeWidth={1.35} />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={async () => {
-                                          if (!plate) return;
-                                          await handleSavePlate({
-                                            ...plate,
-                                            entries: plate.entries.filter((x) => x.id !== entry.id),
-                                            updatedAt: new Date().toISOString(),
-                                          });
-                                        }}
-                                        className="mp-btn mp-btn-danger py-0.5 px-1.5"
-                                        title="删除"
-                                      >
-                                        <Trash2 className="w-3 h-3" strokeWidth={1.35} />
-                                      </button>
+                                      <div className="flex items-center gap-1 shrink-0">
+                                        {!isSelfNotes && (
+                                          <button
+                                            type="button"
+                                            onClick={async () => {
+                                              if (!plate) return;
+                                              await handleSavePlate({
+                                                ...plate,
+                                                entries: plate.entries.map((x) =>
+                                                  x.id === entry.id ? { ...x, pinned: !x.pinned } : x,
+                                                ),
+                                                updatedAt: new Date().toISOString(),
+                                              });
+                                            }}
+                                            className={`mp-btn py-0.5 px-1.5 ${entry.pinned ? "mp-btn-primary" : ""}`}
+                                            title={entry.pinned ? "取消置顶（允许自动归档）" : "置顶（防止超容量被自动归档）"}
+                                          >
+                                            <Pin className="w-3 h-3" strokeWidth={1.35} />
+                                          </button>
+                                        )}
+                                        <button
+                                          type="button"
+                                          onClick={async () => {
+                                            if (!plate) return;
+                                            await handleSavePlate({
+                                              ...plate,
+                                              entries: plate.entries.map((x) =>
+                                                x.id === entry.id ? { ...x, locked: !x.locked } : x,
+                                              ),
+                                              updatedAt: new Date().toISOString(),
+                                            });
+                                          }}
+                                          className={`mp-btn py-0.5 px-1.5 ${entry.locked ? "mp-btn-primary" : ""}`}
+                                          title={entry.locked ? "解锁（允许模型修订或归档）" : "锁定（禁止模型修改或归档）"}
+                                        >
+                                          <Lock className="w-3 h-3" strokeWidth={1.35} />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setEditingKey(eKey);
+                                            setEditBody(entry.text);
+                                          }}
+                                          className="mp-btn py-0.5 px-1.5"
+                                          title="编辑"
+                                        >
+                                          <Edit3 className="w-3 h-3" strokeWidth={1.35} />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={async () => {
+                                            if (!plate) return;
+                                            await handleSavePlate({
+                                              ...plate,
+                                              entries: plate.entries.filter((x) => x.id !== entry.id),
+                                              updatedAt: new Date().toISOString(),
+                                            });
+                                          }}
+                                          className="mp-btn mp-btn-danger py-0.5 px-1.5"
+                                          title="删除"
+                                        >
+                                          <Trash2 className="w-3 h-3" strokeWidth={1.35} />
+                                        </button>
+                                      </div>
                                     </div>
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
                     );
-                  })}
-                </div>
+                  };
+
+                  return (
+                    <>
+                      {renderRoomCard("self_notes", true)}
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {(["user", "self", "bond", "shared_jokes"] as PalacePlateRoom[]).map((room) =>
+                          renderRoomCard(room, false),
+                        )}
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
 
               {/* Core Version Snapshots & Rollback */}

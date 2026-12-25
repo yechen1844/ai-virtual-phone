@@ -15,6 +15,7 @@ import {
   savePalaceCalendarAnchors,
   savePalaceCoreSnapshot,
   savePalaceNode,
+  savePalacePlate,
   savePalacePlates,
 } from "./db";
 import { mirrorPalaceCoreToFloat, mirrorPalaceNodeToFloat } from "./mirror";
@@ -29,9 +30,49 @@ import type {
 } from "./types";
 import { dateFromTimestamp, dateString, normalizeEntityKey } from "./utils";
 
+/** 后台自动消化 / 精简审视 / 容量上限管理的四块系统门牌（不含爱人自留地 self_notes） */
 export const PLATE_ROOMS: PalacePlateRoom[] = ["user", "self", "bond", "shared_jokes"];
 
-export const PLATE_CAPS: Record<PalacePlateRoom, number> = {
+/** 全部门牌房间（含爱人自留地 self_notes），用于注入、快照回滚与 UI 展示 */
+export const ALL_PLATE_ROOMS: PalacePlateRoom[] = ["self_notes", "user", "self", "bond", "shared_jokes"];
+
+/** 注入给爱人与 UI 展示共用的稳定短编号前缀 */
+export const PLATE_CODE_PREFIX: Record<PalacePlateRoom, string> = {
+  self_notes: "P",
+  user: "U",
+  self: "S",
+  bond: "B",
+  shared_jokes: "J",
+};
+
+const CODE_PREFIX_TO_ROOM: Record<string, PalacePlateRoom> = {
+  P: "self_notes",
+  U: "user",
+  S: "self",
+  B: "bond",
+  J: "shared_jokes",
+};
+
+/** 解析如 P1 / [P1] / u3 / B2 / S1 / J4 为房间与 0-based 索引。 */
+export function parsePlateCode(raw: string): {
+  room: PalacePlateRoom;
+  index: number;
+  normalizedCode: string;
+} | null {
+  const cleaned = (raw || "").trim().replace(/^[\[\(（【]+|[\]\)）】]+$/g, "").trim().toUpperCase();
+  const m = /^([PUSBJ])(\d+)$/.exec(cleaned);
+  if (!m) return null;
+  const room = CODE_PREFIX_TO_ROOM[m[1]];
+  const num = Number(m[2]);
+  if (!room || !Number.isInteger(num) || num < 1) return null;
+  return {
+    room,
+    index: num - 1,
+    normalizedCode: `${m[1]}${num}`,
+  };
+}
+
+export const PLATE_CAPS: Partial<Record<PalacePlateRoom, number>> = {
   user: 12,
   self: 10,
   bond: 10,
@@ -116,7 +157,7 @@ export async function rollbackPalaceCoreSnapshot(
   await createPalaceCoreSnapshot(characterId, today, "rollback");
 
   const nowIso = new Date().toISOString();
-  const nextPlates: PalacePlate[] = PLATE_ROOMS.map((room) => {
+  const nextPlates: PalacePlate[] = ALL_PLATE_ROOMS.map((room) => {
     const found = target.plates.find((p) => p.room === room);
     return {
       id: palacePlateId(characterId, room),
@@ -221,6 +262,7 @@ export async function applyIncrementalPlateEvolution(params: {
   let added = 0;
   let updated = 0;
   let demoted = 0;
+  const newlyAddedIds = new Set<string>();
   const toArchive: Array<{ room: PalacePlateRoom; entry: PalacePlateEntry; reason: string }> = [];
 
   if (hasOps && plateOps) {
@@ -253,13 +295,15 @@ export async function applyIncrementalPlateEvolution(params: {
           dup.sourceCount += 1;
           dup.updatedAt = nowIso;
         } else {
+          const newId = `pplate_${room}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
           list.push({
-            id: `pplate_${room}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            id: newId,
             text,
             firstLearnedAt: nowIso,
             sourceCount: 1,
             updatedAt: nowIso,
           });
+          newlyAddedIds.add(newId);
           added += 1;
         }
       }
@@ -290,13 +334,15 @@ export async function applyIncrementalPlateEvolution(params: {
             updatedAt: nowIso,
           });
         } else {
+          const newId = `pplate_${room}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
           merged.push({
-            id: `pplate_${room}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            id: newId,
             text: rawText,
             firstLearnedAt: nowIso,
             sourceCount: 1,
             updatedAt: nowIso,
           });
+          newlyAddedIds.add(newId);
           added += 1;
         }
       }
@@ -314,15 +360,16 @@ export async function applyIncrementalPlateEvolution(params: {
     }
   }
 
-  // 容量溢出时优先把非置顶/非锁定且印证最少的旧条目降级归档
+  // 容量溢出时优先把非置顶/非锁定/非本轮刚新增且印证最少的旧条目降级归档
   for (const room of PLATE_ROOMS) {
     const list = roomMap.get(room) ?? [];
     const cap = PLATE_CAPS[room];
+    if (typeof cap !== "number") continue;
     while (list.length > cap) {
       let evictIdx = -1;
       for (let i = 0; i < list.length; i++) {
         const e = list[i];
-        if (e.locked || e.pinned) continue;
+        if (e.locked || e.pinned || newlyAddedIds.has(e.id)) continue;
         if (
           evictIdx < 0 ||
           e.sourceCount < list[evictIdx].sourceCount ||
@@ -331,7 +378,7 @@ export async function applyIncrementalPlateEvolution(params: {
           evictIdx = i;
         }
       }
-      if (evictIdx < 0) break; // 全员锁定/置顶时保护性放行
+      if (evictIdx < 0) break; // 全员锁定/置顶或皆为本轮新写入时保护性放行
       const [evicted] = list.splice(evictIdx, 1);
       toArchive.push({ room, entry: evicted, reason: "超出核心门牌容量自动归档" });
       demoted += 1;
@@ -339,7 +386,7 @@ export async function applyIncrementalPlateEvolution(params: {
     roomMap.set(room, list);
   }
 
-  const nextPlates: PalacePlate[] = PLATE_ROOMS.map((room) => ({
+  const nextSystemPlates: PalacePlate[] = PLATE_ROOMS.map((room) => ({
     id: palacePlateId(characterId, room),
     characterId,
     room,
@@ -347,14 +394,216 @@ export async function applyIncrementalPlateEvolution(params: {
     updatedAt: nowIso,
   }));
 
-  await savePalacePlates(nextPlates);
+  await savePalacePlates(nextSystemPlates);
   await Promise.all(
     toArchive.map((item) =>
       archiveDemotedPlateEntry(characterId, item.room, item.entry, item.reason, nowIso).catch(() => null),
     ),
   );
 
+  const existingSelfNotes = existingPlates.find((p) => p.room === "self_notes");
+  const nextPlates = existingSelfNotes ? [existingSelfNotes, ...nextSystemPlates] : nextSystemPlates;
+
   return { nextPlates, added, updated, demoted };
+}
+
+function notifyPalacePlatesChanged(characterId: string): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent("float:memory-palace-updated", { detail: { characterId } }));
+}
+
+/**
+ * 爱人通过「写入记忆」工具直接管理核心门牌：
+ * - add：默认写入爱人自留地 self_notes（不受后台消化与容量上限影响），也可指定写入其它门牌
+ * - update：按短编号（如 P1 / U2 / S1 / B3 / J1）原地改写未锁定条文
+ * - archive：按短编号将未锁定条文移入归档节点库（绝不物理删除）
+ * 每次改动前均留一份 tool_write 快照，支持随时一键回滚。
+ */
+export async function applyPartnerMemoryPlateAction(params: {
+  characterId: string;
+  action: "add" | "update" | "archive";
+  code?: string;
+  room?: PalacePlateRoom;
+  content?: string;
+  reason?: string;
+  nowIso?: string;
+}): Promise<{
+  ok: boolean;
+  error?: string;
+  room?: PalacePlateRoom;
+  code?: string;
+  entryText?: string;
+  previousText?: string;
+  duplicate?: boolean;
+}> {
+  const { characterId, action, reason } = params;
+  const nowIso = params.nowIso || new Date().toISOString();
+  const today = dateFromTimestamp(nowIso);
+  const existingPlates = await loadPalacePlates(characterId);
+
+  if (action === "add") {
+    const text = (params.content || "").trim();
+    if (!text) return { ok: false, error: "写入内容不能为空" };
+    const targetRoom: PalacePlateRoom =
+      params.room && ALL_PLATE_ROOMS.includes(params.room) ? params.room : "self_notes";
+    const found = existingPlates.find((p) => p.room === targetRoom);
+    const list: PalacePlateEntry[] = found ? found.entries.map((e) => ({ ...e })) : [];
+
+    const dupIdx = list.findIndex(
+      (e) => e.text === text || normalizeEntityKey(e.text) === normalizeEntityKey(text),
+    );
+    if (dupIdx >= 0) {
+      list[dupIdx] = {
+        ...list[dupIdx],
+        sourceCount: list[dupIdx].sourceCount + 1,
+        updatedAt: nowIso,
+      };
+      await savePalacePlate({
+        id: palacePlateId(characterId, targetRoom),
+        characterId,
+        room: targetRoom,
+        entries: list,
+        updatedAt: nowIso,
+      });
+      await mirrorPalaceCoreToFloat(characterId).catch(() => {});
+      notifyPalacePlatesChanged(characterId);
+      return {
+        ok: true,
+        room: targetRoom,
+        code: `${PLATE_CODE_PREFIX[targetRoom]}${dupIdx + 1}`,
+        entryText: list[dupIdx].text,
+        duplicate: true,
+      };
+    }
+
+    await createPalaceCoreSnapshot(characterId, today, "tool_write");
+
+    const newEntry: PalacePlateEntry = {
+      id: `pplate_${targetRoom}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      text,
+      firstLearnedAt: nowIso,
+      sourceCount: 1,
+      updatedAt: nowIso,
+    };
+    list.push(newEntry);
+
+    // self_notes 永不触发容量上限淘汰；系统门牌若超上限则只淘汰其它旧条目，保护本条新写入
+    const cap = PLATE_CAPS[targetRoom];
+    const archivedEntries: PalacePlateEntry[] = [];
+    if (typeof cap === "number") {
+      while (list.length > cap) {
+        let evictIdx = -1;
+        for (let i = 0; i < list.length; i++) {
+          const e = list[i];
+          if (e.locked || e.pinned || e.id === newEntry.id) continue;
+          if (
+            evictIdx < 0 ||
+            e.sourceCount < list[evictIdx].sourceCount ||
+            (e.sourceCount === list[evictIdx].sourceCount && e.updatedAt < list[evictIdx].updatedAt)
+          ) {
+            evictIdx = i;
+          }
+        }
+        if (evictIdx < 0) break;
+        const [evicted] = list.splice(evictIdx, 1);
+        archivedEntries.push(evicted);
+      }
+    }
+
+    await savePalacePlate({
+      id: palacePlateId(characterId, targetRoom),
+      characterId,
+      room: targetRoom,
+      entries: list,
+      updatedAt: nowIso,
+    });
+    if (archivedEntries.length > 0) {
+      await Promise.all(
+        archivedEntries.map((entry) =>
+          archiveDemotedPlateEntry(characterId, targetRoom, entry, "超出核心门牌容量自动归档", nowIso).catch(
+            () => null,
+          ),
+        ),
+      );
+    }
+    await mirrorPalaceCoreToFloat(characterId).catch(() => {});
+    notifyPalacePlatesChanged(characterId);
+    const finalIdx = list.findIndex((e) => e.id === newEntry.id);
+    return {
+      ok: true,
+      room: targetRoom,
+      code: `${PLATE_CODE_PREFIX[targetRoom]}${(finalIdx >= 0 ? finalIdx : list.length - 1) + 1}`,
+      entryText: text,
+    };
+  }
+
+  const parsed = parsePlateCode(params.code || "");
+  if (!parsed) {
+    return { ok: false, error: "未提供有效的门牌编号（请使用如 P1 / U2 / S1 / B3 / J1）" };
+  }
+  const found = existingPlates.find((p) => p.room === parsed.room);
+  const list: PalacePlateEntry[] = found ? found.entries.map((e) => ({ ...e })) : [];
+  const target = list[parsed.index];
+  if (!target) {
+    return { ok: false, error: `未找到编号 ${parsed.normalizedCode} 对应的条文` };
+  }
+  if (target.locked) {
+    return { ok: false, error: `条文 ${parsed.normalizedCode} 已被用户锁定，无法改动` };
+  }
+
+  if (action === "update") {
+    const text = (params.content || "").trim();
+    if (!text) return { ok: false, error: "修改后的条文内容不能为空" };
+    const previousText = target.text;
+    await createPalaceCoreSnapshot(characterId, today, "tool_write");
+    list[parsed.index] = {
+      ...target,
+      text,
+      updatedAt: nowIso,
+    };
+    await savePalacePlate({
+      id: palacePlateId(characterId, parsed.room),
+      characterId,
+      room: parsed.room,
+      entries: list,
+      updatedAt: nowIso,
+    });
+    await mirrorPalaceCoreToFloat(characterId).catch(() => {});
+    notifyPalacePlatesChanged(characterId);
+    return {
+      ok: true,
+      room: parsed.room,
+      code: parsed.normalizedCode,
+      entryText: text,
+      previousText,
+    };
+  }
+
+  // archive（软移入归档库，绝不物理删除）
+  await createPalaceCoreSnapshot(characterId, today, "tool_write");
+  const [removed] = list.splice(parsed.index, 1);
+  await savePalacePlate({
+    id: palacePlateId(characterId, parsed.room),
+    characterId,
+    room: parsed.room,
+    entries: list,
+    updatedAt: nowIso,
+  });
+  await archiveDemotedPlateEntry(
+    characterId,
+    parsed.room,
+    removed,
+    reason?.trim() || "爱人主动移入归档",
+    nowIso,
+  ).catch(() => null);
+  await mirrorPalaceCoreToFloat(characterId).catch(() => {});
+  notifyPalacePlatesChanged(characterId);
+  return {
+    ok: true,
+    room: parsed.room,
+    code: parsed.normalizedCode,
+    entryText: removed.text,
+  };
 }
 
 /** 把 "6月15", "6.15", "2027-06-15", "06-15" 规范化成 "MM-DD"。 */

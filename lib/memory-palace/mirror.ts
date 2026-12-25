@@ -28,6 +28,7 @@ const IMPRESSION_GRAN_LABELS: Record<PalaceImpressionGranularity, string> = {
 };
 
 const PLATE_LABELS: Record<string, string> = {
+  self_notes: "我亲手记下的事",
   user: "关于TA",
   self: "关于我",
   bond: "我们之间",

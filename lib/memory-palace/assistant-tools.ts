@@ -13,10 +13,10 @@ import { resolveAuxiliaryApiConfig } from "../settings-storage";
 import { formatTimelineEntryForSummarization } from "../short-term-assembler";
 import { loadPalaceConfig } from "./config";
 import {
+  ALL_PLATE_ROOMS,
   archiveDemotedPlateEntry,
   createPalaceCoreSnapshot,
   normalizeMonthDay,
-  PLATE_ROOMS,
   upsertPalaceCalendarAnchor,
 } from "./core-evolution";
 import {
@@ -72,6 +72,7 @@ export type ResolvedAssistantItem = {
 };
 
 const ROOM_LABELS: Record<PalacePlateRoom, string> = {
+  self_notes: "我亲手记下的事",
   user: "关于你",
   self: "关于我",
   bond: "我们之间",
@@ -588,7 +589,7 @@ export async function applyAssistantProposal(
   if (proposal.op === "add_plate") {
     if (!text) return { ok: false, message: "条文内容不能为空" };
     const room: PalacePlateRoom =
-      proposal.room && PLATE_ROOMS.includes(proposal.room) ? proposal.room : "bond";
+      proposal.room && ALL_PLATE_ROOMS.includes(proposal.room) ? proposal.room : "bond";
     const plates = await loadPalacePlates(characterId);
     const plate = plates.find((p) => p.room === room);
     await createPalaceCoreSnapshot(characterId, today, "manual_edit").catch(() => {});

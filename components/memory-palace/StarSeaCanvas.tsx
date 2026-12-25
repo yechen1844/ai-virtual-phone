@@ -154,6 +154,7 @@ interface SpriteAtlas {
 }
 
 const ROOM_TITLES: Record<PalacePlateRoom, string> = {
+  self_notes: "铭牌 · 我亲手记下的事",
   user: "铭牌 · 关于你",
   self: "铭牌 · 关于我",
   bond: "铭牌 · 我们之间",
