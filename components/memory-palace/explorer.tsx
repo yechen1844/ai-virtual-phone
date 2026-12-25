@@ -173,6 +173,7 @@ type DirectoryTab =
 
 const THEME_STORAGE_KEY = "ai_phone_mp_ui_theme_v1";
 const VIEW_STORAGE_KEY = "ai_phone_mp_ui_view_v1";
+const LAST_CHAR_STORAGE_KEY = "ai_phone_mp_last_character_v1";
 
 const MODE_LABELS: Record<MemoryEngineMode, string> = {
   native: "原生记忆",
@@ -386,12 +387,14 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
   );
   const characterName = currentCharacter?.name || "角色";
 
-  // Load characters once on mount
+  // Load characters once on mount, restoring the last viewed character
   useEffect(() => {
     const chars = loadCharacters();
     setCharacters(chars);
     if (chars.length > 0 && !characterId) {
-      setCharacterId(chars[0].id);
+      const savedId = typeof window !== "undefined" ? localStorage.getItem(LAST_CHAR_STORAGE_KEY) : null;
+      const nextId = savedId && chars.some((c) => c.id === savedId) ? savedId : chars[0].id;
+      setCharacterId(nextId);
     }
   }, [characterId]);
 
@@ -907,7 +910,9 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
             className="mp-select w-auto min-w-[110px] max-w-full"
             value={characterId}
             onChange={(e) => {
-              setCharacterId(e.target.value);
+              const nextId = e.target.value;
+              setCharacterId(nextId);
+              if (typeof window !== "undefined") localStorage.setItem(LAST_CHAR_STORAGE_KEY, nextId);
               setLintIssues([]);
               setEditingKey(null);
               setStatePage(1);
