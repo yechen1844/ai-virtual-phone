@@ -106,6 +106,7 @@ export type PalaceNode = {
   contentEmbedding?: number[];
   indexEmbedding?: number[];
   links: PalaceLink[];
+  archiveReason?: string;
   sourceMaterials?: string;
   migrated?: boolean;
   accessCount: number;

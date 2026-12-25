@@ -14,6 +14,7 @@ import { resolveAuxiliaryApiConfig } from "../settings-storage";
 import { loadSourceTimeline } from "../complex-memory/source";
 import {
   acquirePalaceLock,
+  getPalaceRingBuffer,
   loadPalaceCharacterState,
   loadPalaceConfig,
   releasePalaceLock,
@@ -304,6 +305,8 @@ async function executeCognitiveDigestionPass(params: {
   userName: string;
   charCtx: ReturnType<typeof buildPalaceCharacterContext>;
   recentNodes: string[];
+  todayChatText?: string;
+  skipStatesReview?: boolean;
   expiredStatesCount: number;
   dormantBoxesCount: number;
   summaryPrefix?: string;
@@ -323,6 +326,8 @@ async function executeCognitiveDigestionPass(params: {
     userName,
     charCtx,
     recentNodes,
+    todayChatText = "",
+    skipStatesReview = false,
     expiredStatesCount,
     dormantBoxesCount,
     summaryPrefix = "",
@@ -377,7 +382,7 @@ async function executeCognitiveDigestionPass(params: {
     }
 
     const firstTensionChunk = activeTensions.slice(0, TENSION_REVIEW_BATCH_SIZE);
-    const digestStateChunk = activeStates.slice(0, 30);
+    const digestStateChunk = skipStatesReview ? [] : activeStates.slice(0, 30);
     const digestPrompt = renderPalacePrompt(
       cfg.prompts.digestion || DEFAULT_PALACE_PROMPTS.digestion,
       characterName,
@@ -394,8 +399,9 @@ async function executeCognitiveDigestionPass(params: {
           anchors.length > 0
             ? anchors.map((a) => `- ${a.monthDay} ${a.title}: ${a.summary.slice(0, 80)}`).join("\n")
             : "（暂无已登记的重要日历锚点）",
-        activeStatesJson:
-          digestStateChunk.length > 0
+        activeStatesJson: skipStatesReview
+          ? "（今日活跃状态由独立的全量状态审视环节专门处理，此处无需输出 stateDecisions）"
+          : digestStateChunk.length > 0
             ? JSON.stringify(
                 digestStateChunk.map((s) => ({
                   id: s.id,
@@ -410,6 +416,7 @@ async function executeCognitiveDigestionPass(params: {
             : "（暂无活跃时效状态）",
         tensionsJson: JSON.stringify(firstTensionChunk.map((t) => formatTensionForPrompt(t)), null, 2),
         recentNodes: recentNodes.join("\n"),
+        todayChat: todayChatText ? `\n【今日完整聊天记录】\n${todayChatText}` : "",
       },
       anchorIso,
     );
@@ -625,7 +632,7 @@ export async function runPalaceDailyAndDigestion(
 
     if (!existingDaily && (dayNodes.length > 0 || dayTimeline.length > 0)) {
       const mm = await buildMultimodalTimelineForMemory(
-        dayTimeline.slice(-120),
+        dayTimeline,
         characterId,
         (entry) => formatTimelineEntryForSummarization(entry),
       );
@@ -715,10 +722,14 @@ export async function runPalaceDailyAndDigestion(
       await savePalaceDaily(daily);
     }
 
-    // 3. 睡前认知消化：增量更新常驻门牌 + 日历锚点 + 阁楼/窗台状态机 + 报告
-    const recentNodes = (dayNodes.length > 0 ? dayNodes : allNodes.slice(-8)).map(
+    // 3. 睡前认知消化：增量更新常驻门牌 + 日历锚点 + 阁楼/窗台状态机 + 报告（附当日聊天纯文本）
+    const nonArchivedNodes = allNodes.filter((n) => !n.tags.includes("核心归档"));
+    const recentNodes = (dayNodes.length > 0 ? dayNodes : nonArchivedNodes.slice(-8)).map(
       (n) => `[${n.date}] ${n.content}`,
     );
+    const dayChatPlainText = dayTimeline
+      .map((entry) => formatTimelineEntryForSummarization(entry))
+      .join("\n");
     const digestOut = await executeCognitiveDigestionPass({
       characterId,
       characterName,
@@ -728,6 +739,8 @@ export async function runPalaceDailyAndDigestion(
       userName,
       charCtx,
       recentNodes,
+      todayChatText: dayChatPlainText,
+      skipStatesReview: true,
       expiredStatesCount,
       dormantBoxesCount,
     });
@@ -735,6 +748,24 @@ export async function runPalaceDailyAndDigestion(
       return { success: false, error: digestOut.error || "睡前认知消化失败", platesUpdated: 0 };
     }
     const { platesUpdated } = digestOut;
+
+    // 4. 每日结束独立 1 次调用：结合今日完整聊天记录全量审视当前活跃时效状态（选项 A）
+    if (dayChatPlainText.trim()) {
+      const stateRevOut = await executeEndOfDayStateReviewPass({
+        characterId,
+        characterName,
+        targetDate,
+        anchorIso,
+        apiConfig,
+        userName,
+        charCtx,
+        todayChatText: dayChatPlainText,
+        upToDate: opts?.migrated ? targetDate : undefined,
+      });
+      if (!stateRevOut.success) {
+        return { success: false, error: stateRevOut.error || "每日终局全量状态审视失败", platesUpdated };
+      }
+    }
 
     // 日常跨天消化时顺便跑一次关联沉思 + 检查是否到达新月份/季/半年/年印象节点
     if (!opts?.migrated && recentNodes.length > 0) {
@@ -782,7 +813,18 @@ export async function runPalaceStageDigestionAndReflection(
     const dormantBoxesCount = await markDormantBoxes(characterId, cfg.dormantDays, anchorIso);
 
     const allNodes = await loadPalaceNodes(characterId);
-    const recentNodes = allNodes.slice(-30).map((n) => `[${n.date}] ${n.content}`);
+    const recentNodes = allNodes
+      .filter((n) => !n.tags.includes("核心归档"))
+      .slice(-30)
+      .map((n) => `[${n.date}] ${n.content}`);
+    const ring = getPalaceRingBuffer(characterId);
+    const unextractedTimeline = loadSourceTimeline(characterId, {
+      afterTimestamp: ring.watermarkTimestamp ?? undefined,
+      full: true,
+    }).slice(-120);
+    const unextractedChatText = unextractedTimeline
+      .map((entry) => formatTimelineEntryForSummarization(entry))
+      .join("\n");
     const charCtx = buildPalaceCharacterContext(characterId);
     const userName = getUserName(characterId);
 
@@ -795,6 +837,7 @@ export async function runPalaceStageDigestionAndReflection(
       userName,
       charCtx,
       recentNodes,
+      todayChatText: unextractedChatText,
       expiredStatesCount,
       dormantBoxesCount,
       summaryPrefix: "[阶段反刍与沉思] ",
@@ -1053,10 +1096,213 @@ type FullStateReviewJson = {
   note?: string;
 };
 
+/** 内部共用：每日结束时独立 1 次调用，对照今日完整聊天记录全量审视当前活跃时效状态。 */
+async function executeEndOfDayStateReviewPass(params: {
+  characterId: string;
+  characterName: string;
+  targetDate: string;
+  anchorIso: string;
+  apiConfig: NonNullable<ReturnType<typeof resolveAuxiliaryApiConfig>>;
+  userName: string;
+  charCtx: ReturnType<typeof buildPalaceCharacterContext>;
+  todayChatText: string;
+  upToDate?: string;
+}): Promise<{
+  success: boolean;
+  error?: string;
+  totalReviewed: number;
+  archivedCount: number;
+  refinedCount: number;
+  note?: string;
+}> {
+  const {
+    characterId,
+    characterName,
+    targetDate,
+    anchorIso,
+    apiConfig,
+    userName,
+    charCtx,
+    todayChatText,
+    upToDate,
+  } = params;
+
+  const [states, coreMemory] = await Promise.all([
+    loadPalaceStates(characterId),
+    buildPalaceCoreMemoryContext(characterId),
+  ]);
+
+  const targets = states
+    .filter((s) => {
+      if (s.status !== "active") return false;
+      if (s.validUntil && s.validUntil < anchorIso) return false;
+      if (upToDate && dateFromTimestamp(s.validFrom) > upToDate) return false;
+      return true;
+    })
+    .slice()
+    .sort((a, b) => a.validFrom.localeCompare(b.validFrom));
+
+  if (targets.length === 0) {
+    return { success: true, totalReviewed: 0, archivedCount: 0, refinedCount: 0 };
+  }
+
+  const statesList = targets
+    .map((s, i) => {
+      const from = dateFromTimestamp(s.validFrom);
+      const until = s.validUntil ? dateFromTimestamp(s.validUntil) : "无";
+      return `#${i + 1} [记录于 ${from} | 到期 ${until}] 【${s.entity}】${s.state}`;
+    })
+    .join("\n");
+
+  const prompt = renderPalacePrompt(
+    `从现在起，你是 {{char}}。今天是 {{date}}（{{weekday}}）。在今天结束之际，请你结合今天的完整聊天记录，把目前仍标为「生效中」的全部时效状态（共 {{totalCount}} 条）完整审视一遍。
+请以 {{char}} 自己的第一人称（「我」）思考与改写；提到 {{user}} 时，按平时习惯自然称呼（直呼 {{user}} 的名字、称「你」或「TA」都可以）。
+
+【我是谁（人设、绑定预设与一路相伴的核心记忆）】
+{{persona}}
+{{universalPreset}}
+{{customSupplement}}
+{{userPersona}}
+{{coreMemory}}
+
+【当前全部活跃时效状态（按记录时间排列）】
+{{statesList}}
+
+【今日（{{date}}）完整聊天记录】
+{{todayChat}}
+
+请对照今天的真实聊天，区分哪些状态该归档、哪些该更新、哪些继续保留：
+1. **标入 expiredIndices（转为已到期归档，保留在历史库中不会删除）**：
+   - 今天聊天里已经结束、解决、恢复，或从今天的日常互动能看出早已翻篇的旧状况；
+   - 表达同一件事的重复条目（保留最新最准的一条，其余归档）。
+2. **填入 refined（更新或精简）**：
+   - 若某条状态仍在持续，但今天聊天里出现了新进展，或原条文过于臃肿，可改写成简短平实的第一人称近况。
+3. 仍在持续且无需改动的状态保持活跃即可，不用输出。
+
+请严格只输出 JSON（不要额外解释）：
+{
+  "expiredIndices": [2, 5],
+  "refined": [
+    { "idx": 8, "state": "更新后的简短第一人称近况" }
+  ],
+  "note": "一句简短记录：结合今日聊天归档或更新了哪些状态"
+}`,
+    characterName,
+    userName,
+    {
+      date: targetDate,
+      totalCount: String(targets.length),
+      persona: charCtx.persona,
+      universalPreset: charCtx.universalPresetText ? `【绑定预设通用条目】\n${charCtx.universalPresetText}` : "",
+      customSupplement: charCtx.customSupplement ? `【额外补充规则】\n${charCtx.customSupplement}` : "",
+      userPersona: charCtx.userPersona,
+      coreMemory: coreMemory ? `【核心记忆（门牌 · 纪念日 · 岁月印象）】\n${coreMemory}` : "",
+      statesList,
+      todayChat: todayChatText,
+    },
+    anchorIso,
+  );
+
+  const res = await simpleLLMCall(
+    apiConfig,
+    [{ role: "user", content: prompt }],
+    { temperature: 0.25, label: "记忆宫殿·每日终局状态审视" },
+  );
+
+  pushPalaceFeedAudit({
+    characterId,
+    characterName,
+    kind: "digestion",
+    sourceLabel: "每日终局全量状态审视",
+    date: targetDate,
+    prompt,
+    response: res.content || res.error || "",
+    model: apiConfig.defaultModel,
+    usage: res.usage,
+    ok: Boolean(res.content) && !res.wasTruncated,
+    error: res.error,
+  });
+
+  if (!res.content) {
+    return {
+      success: false,
+      error: res.error || "每日终局全量状态审视 API 调用失败",
+      totalReviewed: targets.length,
+      archivedCount: 0,
+      refinedCount: 0,
+    };
+  }
+  if (res.wasTruncated) {
+    return {
+      success: false,
+      error: "每日终局全量状态审视输出疑似截断，未修改任何条目",
+      totalReviewed: targets.length,
+      archivedCount: 0,
+      refinedCount: 0,
+    };
+  }
+
+  const parsed = parseJsonSafe<FullStateReviewJson>(res.content);
+  if (!parsed) {
+    return {
+      success: false,
+      error: "每日终局全量状态审视输出非合法 JSON，未修改任何条目",
+      totalReviewed: targets.length,
+      archivedCount: 0,
+      refinedCount: 0,
+    };
+  }
+
+  const expiredSet = new Set<number>();
+  for (const rawIdx of parsed.expiredIndices ?? []) {
+    const idx = Number(rawIdx);
+    if (Number.isInteger(idx) && idx >= 1 && idx <= targets.length) {
+      expiredSet.add(idx - 1);
+    }
+  }
+
+  const refinedMap = new Map<number, string>();
+  for (const r of parsed.refined ?? []) {
+    const idx = Number(r?.idx);
+    const nextText = typeof r?.state === "string" ? r.state.trim() : "";
+    if (Number.isInteger(idx) && idx >= 1 && idx <= targets.length && nextText && !expiredSet.has(idx - 1)) {
+      refinedMap.set(idx - 1, nextText);
+    }
+  }
+
+  const toSave = [];
+  for (const i of expiredSet) {
+    const item = targets[i];
+    if (item && item.status === "active") {
+      toSave.push({ ...item, status: "expired" as const, updatedAt: anchorIso });
+    }
+  }
+  let refinedCount = 0;
+  for (const [i, nextText] of refinedMap.entries()) {
+    const item = targets[i];
+    if (item && item.state.trim() !== nextText) {
+      toSave.push({ ...item, state: nextText, updatedAt: anchorIso });
+      refinedCount += 1;
+    }
+  }
+
+  if (toSave.length > 0) {
+    await savePalaceStates(toSave);
+    await mirrorPalaceCoreToFloat(characterId).catch(() => {});
+  }
+
+  return {
+    success: true,
+    totalReviewed: targets.length,
+    archivedCount: expiredSet.size,
+    refinedCount,
+    note: parsed.note?.trim() || undefined,
+  };
+}
+
 /**
  * 全量审视沉淀当前活跃时效状态（只归档为 expired 或温和精简，绝不物理删除）：
- * 把全部活跃（或用户勾选的 targetIds）条目一次性编号呈现给模型，
- * 以便看清跨多天迁移回放中反复自我强化的规律与过时/重复状态。
+ * 注入角色完整人设、核心记忆与最近 3 个聊天日的真实对话作为依据。
  */
 export async function runPalaceFullStateReview(
   characterId: string,
@@ -1092,7 +1338,10 @@ export async function runPalaceFullStateReview(
       };
     }
 
-    const states = await loadPalaceStates(characterId);
+    const [states, coreMemory] = await Promise.all([
+      loadPalaceStates(characterId),
+      buildPalaceCoreMemoryContext(characterId),
+    ]);
     const targetIdSet = opts?.targetIds?.length ? new Set(opts.targetIds) : null;
     const targets = states
       .filter((s) => s.status === "active" && (!targetIdSet || targetIdSet.has(s.id)))
@@ -1112,6 +1361,26 @@ export async function runPalaceFullStateReview(
     const targetDate = dateString(0);
     const anchorIso = new Date().toISOString();
     const userName = getUserName(characterId);
+    const charCtx = buildPalaceCharacterContext(characterId);
+
+    const allTimeline = loadSourceTimeline(characterId, { full: true });
+    const recentDateSet = new Set<string>();
+    for (let i = allTimeline.length - 1; i >= 0 && recentDateSet.size < 3; i--) {
+      const d = dateFromTimestamp(allTimeline[i].timestamp);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(d)) recentDateSet.add(d);
+    }
+    const recentChatEntries = allTimeline
+      .filter((e) => recentDateSet.has(dateFromTimestamp(e.timestamp)))
+      .slice(-360);
+    const recentChatText = recentChatEntries
+      .map((entry) => formatTimelineEntryForSummarization(entry))
+      .join("\n");
+    const sortedRecentDates = [...recentDateSet].sort();
+    const recentChatHeader =
+      sortedRecentDates.length > 0
+        ? `${sortedRecentDates[0]} 至 ${sortedRecentDates[sortedRecentDates.length - 1]}`
+        : targetDate;
+
     const statesList = targets
       .map((s, i) => {
         const from = dateFromTimestamp(s.validFrom);
@@ -1121,34 +1390,50 @@ export async function runPalaceFullStateReview(
       .join("\n");
 
     const prompt = renderPalacePrompt(
-      `你是 {{char}}。今天是 {{date}}（{{weekday}}）。下面是目前仍标为「生效中」的全部时效状态（共 {{totalCount}} 条）。
+      `从现在起，你是 {{char}}。今天是 {{date}}（{{weekday}}）。请你结合近期真实聊天记录，把目前仍标为「生效中」的时效状态（共 {{totalCount}} 条）完整审视一遍。
+请以 {{char}} 自己的第一人称（「我」）思考与改写；提到 {{user}} 时，按平时习惯自然称呼（直呼 {{user}} 的名字、称「你」或「TA」都可以）。
 
-背景说明：其中不少记录是在回放历史对话迁移时产生的——过去的对话发生当时并不存在这些状态，因此把历史里的正常互动或小失误当成「反复违背状态」来不断叠加计数和自我批判，是迁移回放造成的自我强化，并没有实际意义。
+【我是谁（人设、绑定预设与一路相伴的核心记忆）】
+{{persona}}
+{{universalPreset}}
+{{customSupplement}}
+{{userPersona}}
+{{coreMemory}}
 
-【当前全部活跃状态（按时间排列）】
+【当前活跃时效状态（按记录时间排列）】
 {{statesList}}
 
-请从全局审视整份列表，区分哪些该归档、哪些仍值得留在「生效中」：
-1. 标入 expiredIndices（转为已到期归档，不会删除）：
-   - 已经结束、恢复或过时的旧状况；
-   - 彼此重复的旧版本（只保留最准确的一条，其余归档）；
-   - 把普通打趣、小口误或历史回放当成严肃禁令、自我批判反复强化的条目（尤其是 {{user}} 未提出异议、后续也没有再提起的）。
-2. 若某条确实还在持续，但之前被写得过于臃肿或自责，可在 refined 里把它改回一句简短平实的第一人称近况（不需要改的不用输出）。
-3. 仍在自然持续的近期状况保持活跃即可，不要放进 expiredIndices。
+【近期真实聊天记录（{{chatRange}}）】
+{{chatRecords}}
 
-请严格只输出 JSON：
+请对照近期真实聊天，区分哪些状态该归档、哪些该更新、哪些继续保留：
+1. **标入 expiredIndices（转为已到期归档，保留在历史库中不会删除）**：
+   - 已经结束、解决、恢复，或从近期日常互动能看出早已翻篇的旧状况；
+   - 表达同一件事的重复条目（保留最新最准的一条，其余归档）。
+2. **填入 refined（更新或精简）**：
+   - 若某条状态仍在持续，但近期聊天里出现了新进展，或原条文过于臃肿，可改写成简短平实的第一人称近况。
+3. 仍在持续且无需改动的状态保持活跃即可，不用输出。
+
+请严格只输出 JSON（不要额外解释）：
 {
   "expiredIndices": [1, 2, 5],
   "refined": [
-    { "idx": 12, "state": "简短平实的第一人称近况" }
+    { "idx": 12, "state": "更新后的简短第一人称近况" }
   ],
-  "note": "简短说明本次识别出哪些反复自我强化或过时的情况并已归档"
+  "note": "简短说明本次归档或更新了哪些状态"
 }`,
       characterName,
       userName,
       {
         date: targetDate,
         totalCount: String(targets.length),
+        persona: charCtx.persona,
+        universalPreset: charCtx.universalPresetText ? `【绑定预设通用条目】\n${charCtx.universalPresetText}` : "",
+        customSupplement: charCtx.customSupplement ? `【额外补充规则】\n${charCtx.customSupplement}` : "",
+        userPersona: charCtx.userPersona,
+        coreMemory: coreMemory ? `【核心记忆（门牌 · 纪念日 · 岁月印象）】\n${coreMemory}` : "",
+        chatRange: recentChatHeader,
+        chatRecords: recentChatText || "（近期暂无聊天记录）",
         statesList,
       },
       anchorIso,
@@ -1248,6 +1533,397 @@ export async function runPalaceFullStateReview(
       archivedCount: expiredSet.size,
       refinedCount,
       note: parsed.note?.trim() || undefined,
+    };
+  } finally {
+    releasePalaceLock(characterId);
+  }
+}
+
+export interface PalaceStateReplayProgress {
+  doneBatches: number;
+  totalBatches: number;
+  nextBatchIndex: number;
+  currentRange: string;
+  archivedCount: number;
+  refinedCount: number;
+  remainingActive: number;
+}
+
+/**
+ * 按每 3 个聊天日的时间窗口正序回放真实聊天记录，专门审视现有活跃时效状态：
+ * - 起点自动取当前最早活跃状态的记录日期，一路推进至最新聊天日；
+ * - 每批只喂截至该批截止日已产生、且仍为 active 的状态（已归档的下一批不再重复带）；
+ * - 若连续 3 天聊天超过 360 条消息则自动拆分，确保不漏一句聊天也不撑爆单次上下文；
+ * - 支持断点续跑与随时暂停，任意一批失败立即暂停绝不跳过。
+ */
+export async function runPalaceStateReplayByChat(
+  characterId: string,
+  characterName: string,
+  opts?: {
+    windowDays?: number;
+    maxMessagesPerBatch?: number;
+    startBatchIndex?: number;
+    shouldStop?: () => boolean;
+    onProgress?: (progress: PalaceStateReplayProgress) => Promise<void> | void;
+  },
+): Promise<{
+  success: boolean;
+  stopped?: boolean;
+  error?: string;
+  doneBatches: number;
+  totalBatches: number;
+  nextBatchIndex: number;
+  archivedCount: number;
+  refinedCount: number;
+}> {
+  if (!acquirePalaceLock(characterId, "digestion")) {
+    return {
+      success: false,
+      error: "已有消化任务进行中，请稍后再试",
+      doneBatches: 0,
+      totalBatches: 0,
+      nextBatchIndex: opts?.startBatchIndex ?? 0,
+      archivedCount: 0,
+      refinedCount: 0,
+    };
+  }
+
+  try {
+    const apiConfig = resolveAuxiliaryApiConfig("complexMemoryApiConfigId");
+    if (!apiConfig) {
+      return {
+        success: false,
+        error: "未配置记忆生成 API",
+        doneBatches: 0,
+        totalBatches: 0,
+        nextBatchIndex: opts?.startBatchIndex ?? 0,
+        archivedCount: 0,
+        refinedCount: 0,
+      };
+    }
+
+    const initialStates = await loadPalaceStates(characterId);
+    const activeInitial = initialStates
+      .filter((s) => s.status === "active")
+      .sort((a, b) => a.validFrom.localeCompare(b.validFrom));
+
+    if (activeInitial.length === 0) {
+      return {
+        success: true,
+        doneBatches: 0,
+        totalBatches: 0,
+        nextBatchIndex: 0,
+        archivedCount: 0,
+        refinedCount: 0,
+      };
+    }
+
+    const earliestStateDate = dateFromTimestamp(activeInitial[0].validFrom);
+    const allTimeline = loadSourceTimeline(characterId, { full: true });
+    const byDate = new Map<string, typeof allTimeline>();
+    for (const entry of allTimeline) {
+      const d = dateFromTimestamp(entry.timestamp);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) continue;
+      if (d < earliestStateDate) continue;
+      const arr = byDate.get(d);
+      if (arr) arr.push(entry);
+      else byDate.set(d, [entry]);
+    }
+
+    const sortedDates = [...byDate.keys()].sort();
+    if (sortedDates.length === 0) {
+      return {
+        success: false,
+        error: `从最早活跃状态日期（${earliestStateDate}）至今未找到聊天记录原文`,
+        doneBatches: 0,
+        totalBatches: 0,
+        nextBatchIndex: 0,
+        archivedCount: 0,
+        refinedCount: 0,
+      };
+    }
+
+    const windowDays = Math.max(1, Math.min(7, opts?.windowDays ?? 3));
+    const maxMsgs = Math.max(120, Math.min(600, opts?.maxMessagesPerBatch ?? 360));
+
+    type ReplayBatch = {
+      startDate: string;
+      endDate: string;
+      entries: typeof allTimeline;
+    };
+    const batches: ReplayBatch[] = [];
+    let curDates: string[] = [];
+    let curEntries: typeof allTimeline = [];
+
+    const flushBatch = () => {
+      if (curDates.length === 0 || curEntries.length === 0) return;
+      batches.push({
+        startDate: curDates[0],
+        endDate: curDates[curDates.length - 1],
+        entries: curEntries,
+      });
+      curDates = [];
+      curEntries = [];
+    };
+
+    for (const d of sortedDates) {
+      const dayItems = byDate.get(d) ?? [];
+      if (dayItems.length > maxMsgs) {
+        flushBatch();
+        for (let offset = 0; offset < dayItems.length; offset += maxMsgs) {
+          batches.push({
+            startDate: d,
+            endDate: d,
+            entries: dayItems.slice(offset, offset + maxMsgs),
+          });
+        }
+        continue;
+      }
+      if (
+        curDates.length > 0 &&
+        (curDates.length >= windowDays || curEntries.length + dayItems.length > maxMsgs)
+      ) {
+        flushBatch();
+      }
+      curDates.push(d);
+      curEntries.push(...dayItems);
+    }
+    flushBatch();
+
+    const totalBatches = batches.length;
+    const startIdx = Math.max(0, Math.min(totalBatches, opts?.startBatchIndex ?? 0));
+    const charCtx = buildPalaceCharacterContext(characterId);
+    const coreMemory = await buildPalaceCoreMemoryContext(characterId);
+    const userName = getUserName(characterId);
+
+    let doneBatches = startIdx;
+    let archivedCount = 0;
+    let refinedCount = 0;
+    let dirtyAny = false;
+
+    for (let i = startIdx; i < totalBatches; i++) {
+      if (opts?.shouldStop?.()) {
+        if (dirtyAny) await mirrorPalaceCoreToFloat(characterId).catch(() => {});
+        return {
+          success: true,
+          stopped: true,
+          doneBatches,
+          totalBatches,
+          nextBatchIndex: i,
+          archivedCount,
+          refinedCount,
+        };
+      }
+
+      const batch = batches[i];
+      const windowEndIso = localEndOfDayIso(batch.endDate);
+      const currentStates = await loadPalaceStates(characterId);
+      const targets = currentStates
+        .filter((s) => {
+          if (s.status !== "active") return false;
+          if (dateFromTimestamp(s.validFrom) > batch.endDate) return false;
+          return true;
+        })
+        .sort((a, b) => a.validFrom.localeCompare(b.validFrom));
+
+      const rangeLabel =
+        batch.startDate === batch.endDate
+          ? batch.startDate
+          : `${batch.startDate} ~ ${batch.endDate}`;
+
+      if (targets.length === 0) {
+        doneBatches = i + 1;
+        await opts?.onProgress?.({
+          doneBatches,
+          totalBatches,
+          nextBatchIndex: i + 1,
+          currentRange: rangeLabel,
+          archivedCount,
+          refinedCount,
+          remainingActive: currentStates.filter((s) => s.status === "active").length,
+        });
+        continue;
+      }
+
+      const statesList = targets
+        .map((s, idx) => {
+          const from = dateFromTimestamp(s.validFrom);
+          const until = s.validUntil ? dateFromTimestamp(s.validUntil) : "无";
+          return `#${idx + 1} [记录于 ${from} | 到期 ${until}] 【${s.entity}】${s.state}`;
+        })
+        .join("\n");
+
+      const chatRecords = batch.entries
+        .map((entry) => formatTimelineEntryForSummarization(entry))
+        .join("\n");
+
+      const prompt = renderPalacePrompt(
+        `从现在起，你是 {{char}}。现在请你结合 **{{windowStart}} 至 {{windowEnd}}** 这段时间的真实聊天记录，审视下方截至 {{windowEnd}} 仍处于「生效中」的时效状态（共 {{totalCount}} 条）。
+请以 {{char}} 自己的第一人称（「我」）思考与改写；提到 {{user}} 时，按平时习惯自然称呼（直呼 {{user}} 的名字、称「你」或「TA」都可以）。
+
+【我是谁（人设、绑定预设与一路相伴的核心记忆）】
+{{persona}}
+{{universalPreset}}
+{{customSupplement}}
+{{userPersona}}
+{{coreMemory}}
+
+【截至 {{windowEnd}} 仍标为生效中的时效状态（按记录时间排列）】
+{{statesList}}
+
+【{{windowStart}} 至 {{windowEnd}} 的真实聊天记录】
+{{chatRecords}}
+
+请对照这段真实聊天记录，逐条审视上面的活跃状态：
+1. **标入 expiredIndices（转为已到期归档，保留在历史库中不会删除）**：
+   - 聊天记录里已经明确结束、完成、恢复或翻篇的事；
+   - 从这几天的日常聊天场景能自然看出早已过去、不再处于当时的临时状况；
+   - 与列表中另一条记录意思重复的旧版本（保留更准确的一条，其余归档）。
+2. **填入 refined（更新或精简）**：
+   - 若某件事在这几天的聊天里仍在持续，但有了新进展，或原本写得过于冗长自责，可改写成一句简短平实的第一人称当前近况（不需要改的不用输出）。
+3. 仍在自然持续且表述准确的状态保持原样即可，不用输出。
+
+请严格只输出 JSON（不要额外解释）：
+{
+  "expiredIndices": [1, 4, 9],
+  "refined": [
+    { "idx": 6, "state": "更新或精简后的第一人称近况" }
+  ],
+  "note": "一句简短记录：结合这几天的聊天归档或更新了哪些状态"
+}`,
+        characterName,
+        userName,
+        {
+          windowStart: batch.startDate,
+          windowEnd: batch.endDate,
+          totalCount: String(targets.length),
+          persona: charCtx.persona,
+          universalPreset: charCtx.universalPresetText ? `【绑定预设通用条目】\n${charCtx.universalPresetText}` : "",
+          customSupplement: charCtx.customSupplement ? `【额外补充规则】\n${charCtx.customSupplement}` : "",
+          userPersona: charCtx.userPersona,
+          coreMemory: coreMemory ? `【核心记忆（门牌 · 纪念日 · 岁月印象）】\n${coreMemory}` : "",
+          statesList,
+          chatRecords,
+        },
+        windowEndIso,
+      );
+
+      const res = await simpleLLMCall(
+        apiConfig,
+        [{ role: "user", content: prompt }],
+        { temperature: 0.25, label: `记忆宫殿·3天回放审视(${rangeLabel})` },
+      );
+
+      pushPalaceFeedAudit({
+        characterId,
+        characterName,
+        kind: "digestion",
+        sourceLabel: `3天聊天回放审视(${rangeLabel})`,
+        date: batch.endDate,
+        prompt,
+        response: res.content || res.error || "",
+        model: apiConfig.defaultModel,
+        usage: res.usage,
+        ok: Boolean(res.content) && !res.wasTruncated,
+        error: res.error,
+      });
+
+      if (!res.content || res.wasTruncated) {
+        if (dirtyAny) await mirrorPalaceCoreToFloat(characterId).catch(() => {});
+        return {
+          success: false,
+          error: `第 ${i + 1}/${totalBatches} 批（${rangeLabel}）暂停（未跳过）：${res.wasTruncated ? "输出疑似截断" : res.error || "API 调用失败"}`,
+          doneBatches,
+          totalBatches,
+          nextBatchIndex: i,
+          archivedCount,
+          refinedCount,
+        };
+      }
+
+      const parsed = parseJsonSafe<FullStateReviewJson>(res.content);
+      if (!parsed) {
+        if (dirtyAny) await mirrorPalaceCoreToFloat(characterId).catch(() => {});
+        return {
+          success: false,
+          error: `第 ${i + 1}/${totalBatches} 批（${rangeLabel}）暂停（未跳过）：输出非合法 JSON`,
+          doneBatches,
+          totalBatches,
+          nextBatchIndex: i,
+          archivedCount,
+          refinedCount,
+        };
+      }
+
+      const expiredSet = new Set<number>();
+      for (const rawIdx of parsed.expiredIndices ?? []) {
+        const idx = Number(rawIdx);
+        if (Number.isInteger(idx) && idx >= 1 && idx <= targets.length) {
+          expiredSet.add(idx - 1);
+        }
+      }
+
+      const refinedMap = new Map<number, string>();
+      for (const r of parsed.refined ?? []) {
+        const idx = Number(r?.idx);
+        const nextText = typeof r?.state === "string" ? r.state.trim() : "";
+        if (Number.isInteger(idx) && idx >= 1 && idx <= targets.length && nextText && !expiredSet.has(idx - 1)) {
+          refinedMap.set(idx - 1, nextText);
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const toSave = [];
+      for (const idx of expiredSet) {
+        const item = targets[idx];
+        if (item && item.status === "active") {
+          toSave.push({ ...item, status: "expired" as const, updatedAt: nowIso });
+        }
+      }
+      let batchRefined = 0;
+      for (const [idx, nextText] of refinedMap.entries()) {
+        const item = targets[idx];
+        if (item && item.state.trim() !== nextText) {
+          toSave.push({ ...item, state: nextText, updatedAt: nowIso });
+          batchRefined += 1;
+        }
+      }
+
+      if (toSave.length > 0) {
+        await savePalaceStates(toSave);
+        dirtyAny = true;
+      }
+
+      archivedCount += expiredSet.size;
+      refinedCount += batchRefined;
+      doneBatches = i + 1;
+
+      const remainingAfter = Math.max(
+        0,
+        currentStates.filter((s) => s.status === "active").length - expiredSet.size,
+      );
+      await opts?.onProgress?.({
+        doneBatches,
+        totalBatches,
+        nextBatchIndex: i + 1,
+        currentRange: rangeLabel,
+        archivedCount,
+        refinedCount,
+        remainingActive: remainingAfter,
+      });
+    }
+
+    if (dirtyAny) {
+      await mirrorPalaceCoreToFloat(characterId).catch(() => {});
+    }
+
+    return {
+      success: true,
+      doneBatches,
+      totalBatches,
+      nextBatchIndex: totalBatches,
+      archivedCount,
+      refinedCount,
     };
   } finally {
     releasePalaceLock(characterId);

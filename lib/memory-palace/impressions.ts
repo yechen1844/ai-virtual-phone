@@ -175,7 +175,7 @@ function buildMonthMaterials(
   for (const d of periodDailies) {
     sourceIds.push(d.id);
     const mood = d.moodSummary ? `（心境：${d.moodSummary}）` : "";
-    parts.push(`[日记 ${d.date}]${mood} ${d.content.slice(0, 260)}`);
+    parts.push(`[日记 ${d.date}]${mood} ${d.content}`);
   }
 
   for (const n of periodNodes.slice(0, 14)) {

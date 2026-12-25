@@ -127,9 +127,41 @@ async function deleteOne(storeName: string, id: string): Promise<void> {
 }
 
 // ── Nodes ──
+const ARCHIVE_REASON_SUFFIX_RE = /（归档原因：([^）]+)）\s*$/;
+const ARCHIVE_INDEX_PREFIX_RE = /^核心归档\s+(?:user|self|bond|shared_jokes)\s+/;
+
 export async function loadPalaceNodes(characterId: string): Promise<PalaceNode[]> {
   const list = await getAllByChar<PalaceNode>(STORE_NODES, characterId);
-  return list.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+  const dirty: PalaceNode[] = [];
+  const normalized = list.map((n) => {
+    if (!n.tags?.includes("核心归档")) return n;
+    const match = ARCHIVE_REASON_SUFFIX_RE.exec(n.content || "");
+    const hasPrefixIdx = ARCHIVE_INDEX_PREFIX_RE.test(n.indexText || "");
+    const hasNoisyKw = Array.isArray(n.keywords) && n.keywords.includes("归档");
+    if (!match && !hasPrefixIdx && !hasNoisyKw) return n;
+
+    const cleanedContent = match ? n.content.replace(ARCHIVE_REASON_SUFFIX_RE, "").trim() : n.content;
+    const cleanedReason = n.archiveReason || match?.[1]?.trim() || undefined;
+    const cleanedIndex = hasPrefixIdx
+      ? n.indexText.replace(ARCHIVE_INDEX_PREFIX_RE, "").trim().slice(0, 120)
+      : n.indexText;
+    const cleanedKeywords = hasNoisyKw
+      ? n.keywords.filter((k) => k !== "归档" && k !== "user" && k !== "self" && k !== "bond" && k !== "shared_jokes")
+      : n.keywords;
+    const next: PalaceNode = {
+      ...n,
+      content: cleanedContent,
+      indexText: cleanedIndex,
+      keywords: cleanedKeywords,
+      ...(cleanedReason ? { archiveReason: cleanedReason } : {}),
+    };
+    dirty.push(next);
+    return next;
+  });
+  if (dirty.length > 0) {
+    void putMany(STORE_NODES, dirty).catch(() => {});
+  }
+  return normalized.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
 }
 export const savePalaceNode = (node: PalaceNode) => putMany(STORE_NODES, [node]);
 export const savePalaceNodes = (nodes: PalaceNode[]) => putMany(STORE_NODES, nodes);

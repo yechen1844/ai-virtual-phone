@@ -297,7 +297,7 @@ export async function extractPalaceWindow(
       earliest,
       latest,
       persona: charCtx.persona,
-      personality: charCtx.personality,
+      personality: charCtx.personality && !charCtx.persona.includes(charCtx.personality) ? charCtx.personality : "",
       universalPreset: charCtx.universalPresetText ? `【绑定预设通用条目】\n${charCtx.universalPresetText}` : "",
       customSupplement: charCtx.customSupplement ? `【额外补充规则】\n${charCtx.customSupplement}` : "",
       userPersona: charCtx.userPersona,

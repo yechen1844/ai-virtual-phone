@@ -148,8 +148,9 @@ export async function archiveDemotedPlateEntry(
   reason: string,
   nowIso: string,
 ): Promise<PalaceNode> {
-  const content = `${entry.text}${reason ? `（归档原因：${reason}）` : ""}`;
-  const indexText = `核心归档 ${room} ${entry.text}`;
+  const learnedIso = entry.firstLearnedAt || nowIso;
+  const content = entry.text.trim();
+  const indexText = content.slice(0, 120);
   const embConfig = loadPalaceConfig().vectorRecallEnabled
     ? resolveAuxiliaryApiConfig("embeddingApiConfigId")
     : null;
@@ -169,22 +170,23 @@ export async function archiveDemotedPlateEntry(
   const node: PalaceNode = {
     id: `pnode_arch_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     characterId,
-    timestamp: nowIso,
-    date: dateFromTimestamp(nowIso),
+    timestamp: learnedIso,
+    date: dateFromTimestamp(learnedIso),
     boxId: null,
     content,
     indexText,
     entities: [],
     tags: ["核心归档", room],
-    keywords: [room, "归档"],
+    keywords: [],
     emotion: { valence: 0, arousal: 0.2 },
     importanceScore: 0.72,
     contentEmbedding,
     indexEmbedding,
     links: [],
+    archiveReason: reason?.trim() || undefined,
     accessCount: Math.max(1, entry.sourceCount),
     lastAccessedAt: nowIso,
-    createdAt: entry.firstLearnedAt || nowIso,
+    createdAt: learnedIso,
   };
   await savePalaceNode(node);
   await mirrorPalaceNodeToFloat(node).catch(() => {});

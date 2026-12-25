@@ -97,6 +97,7 @@ import {
   runPalaceMemoryLinter,
   runPalacePlateReview,
   runPalaceStageDigestionAndReflection,
+  runPalaceStateReplayByChat,
   savePalaceBox,
   savePalaceCalendarAnchor,
   savePalaceConfig,
@@ -121,6 +122,7 @@ import {
   type PalaceMissingEmbeddingStats,
   type PalacePolishCategory,
   type PalacePolishProgress,
+  type PalaceStateReplayProgress,
   type PalaceTensionBatchProgress,
 } from "@/lib/memory-palace";
 import { DEFAULT_PALACE_PROMPTS } from "@/lib/memory-palace/prompts";
@@ -327,6 +329,9 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
   const [statePage, setStatePage] = useState(1);
   const [stateStatusFilter, setStateStatusFilter] = useState<PalaceStateStatus | "all">("active");
   const [selectedStateIds, setSelectedStateIds] = useState<string[]>([]);
+  const [stateReplayProgress, setStateReplayProgress] = useState<PalaceStateReplayProgress | null>(null);
+  const [stateReplayNextIdx, setStateReplayNextIdx] = useState<number>(0);
+  const stateReplayStopRef = useRef(false);
   const [boxPage, setBoxPage] = useState(1);
   const [standalonePage, setStandalonePage] = useState(1);
   const [tensionPage, setTensionPage] = useState(1);
@@ -881,6 +886,8 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
               setLintIssues([]);
               setEditingKey(null);
               setStatePage(1);
+              setStateReplayProgress(null);
+              setStateReplayNextIdx(0);
               setBoxPage(1);
               setTensionPage(1);
               setSelectedTensionIds([]);
@@ -1262,9 +1269,86 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                         </div>
 
                         <div className="flex flex-wrap items-center gap-1.5">
+                          {busyAction === "state_replay" ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                stateReplayStopRef.current = true;
+                              }}
+                              className="mp-btn mp-btn-danger py-1 px-2.5 text-[11px]"
+                            >
+                              <Pause className="w-3 h-3" strokeWidth={1.4} />
+                              <span>暂停 3 天回放</span>
+                            </button>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                disabled={Boolean(busyAction) || activeCount === 0}
+                                onClick={async () => {
+                                  stateReplayStopRef.current = false;
+                                  setBusyAction("state_replay");
+                                  const startFrom = stateReplayNextIdx;
+                                  try {
+                                    const res = await runPalaceStateReplayByChat(characterId, characterName, {
+                                      windowDays: 3,
+                                      startBatchIndex: startFrom,
+                                      shouldStop: () => stateReplayStopRef.current,
+                                      onProgress: async (prog) => {
+                                        setStateReplayProgress(prog);
+                                        setStateReplayNextIdx(prog.nextBatchIndex);
+                                        await refreshData();
+                                      },
+                                    });
+                                    await refreshData();
+                                    if (res.stopped) {
+                                      setStateReplayNextIdx(res.nextBatchIndex);
+                                      setBanner(
+                                        `已暂停 3 天聊天回放（已完成 ${res.doneBatches}/${res.totalBatches} 批）：本次归档 ${res.archivedCount} 条，精简 ${res.refinedCount} 条，可随时继续。`,
+                                      );
+                                    } else if (res.success) {
+                                      setStateReplayNextIdx(0);
+                                      setStateReplayProgress(null);
+                                      setSelectedStateIds([]);
+                                      setBanner(
+                                        `已完成全部 ${res.totalBatches} 批 3 天聊天回放审视：共归档 ${res.archivedCount} 条，精简 ${res.refinedCount} 条。`,
+                                      );
+                                    } else {
+                                      setStateReplayNextIdx(res.nextBatchIndex);
+                                      setBanner(res.error || "3 天聊天回放审视暂停。");
+                                    }
+                                  } finally {
+                                    setBusyAction("");
+                                  }
+                                }}
+                                className="mp-btn mp-btn-primary py-1 px-2.5 text-[11px]"
+                              >
+                                <History className="w-3 h-3" strokeWidth={1.4} />
+                                <span>
+                                  {stateReplayNextIdx > 0
+                                    ? `继续 3 天回放（第 ${stateReplayNextIdx + 1} 批）`
+                                    : "按每 3 天聊天回放审视"}
+                                </span>
+                              </button>
+                              {stateReplayNextIdx > 0 && (
+                                <button
+                                  type="button"
+                                  disabled={Boolean(busyAction)}
+                                  onClick={() => {
+                                    setStateReplayNextIdx(0);
+                                    setStateReplayProgress(null);
+                                  }}
+                                  className="mp-btn py-1 px-2 text-[11px]"
+                                  title="清除当前回放断点，下次从最早活跃状态重新开始"
+                                >
+                                  重置断点
+                                </button>
+                              )}
+                            </>
+                          )}
                           <button
                             type="button"
-                            disabled={busyAction === "state_review" || activeCount === 0}
+                            disabled={Boolean(busyAction) || activeCount === 0}
                             onClick={async () => {
                               setBusyAction("state_review");
                               try {
@@ -1282,10 +1366,10 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                                 setBusyAction("");
                               }
                             }}
-                            className="mp-btn mp-btn-primary py-1 px-2.5 text-[11px]"
+                            className="mp-btn py-1 px-2.5 text-[11px]"
                           >
                             <Sparkles className="w-3 h-3" strokeWidth={1.4} />
-                            <span>{busyAction === "state_review" ? "审视沉淀中..." : "全量审视沉淀全部活跃"}</span>
+                            <span>{busyAction === "state_review" ? "审视沉淀中..." : "全量审视（近期聊天）"}</span>
                           </button>
                           {selectedActiveIds.length > 0 && (
                             <>
@@ -1370,6 +1454,33 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                           )}
                         </div>
                       </div>
+
+                      {stateReplayProgress && (
+                        <div className="mp-subcard space-y-1.5 text-[11px]">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span>
+                              3 天聊天回放进度：第 {stateReplayProgress.doneBatches} / {stateReplayProgress.totalBatches} 批（{stateReplayProgress.currentRange}）
+                            </span>
+                            <span style={{ color: "var(--mp-accent)" }}>
+                              已归档 {stateReplayProgress.archivedCount} · 精简 {stateReplayProgress.refinedCount} · 剩余活跃 {stateReplayProgress.remainingActive}
+                            </span>
+                          </div>
+                          <div className="h-1.5 rounded-full overflow-hidden" style={{ background: "rgba(128,128,128,0.2)" }}>
+                            <div
+                              className="h-full transition-all"
+                              style={{
+                                width: `${Math.min(
+                                  100,
+                                  Math.round(
+                                    (stateReplayProgress.doneBatches / Math.max(1, stateReplayProgress.totalBatches)) * 100,
+                                  ),
+                                )}%`,
+                                background: "var(--mp-accent)",
+                              }}
+                            />
+                          </div>
+                        </div>
+                      )}
 
                       {filteredStates.length === 0 ? (
                         <div className="text-xs py-2" style={{ color: "var(--mp-muted)" }}>
@@ -2674,6 +2785,11 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                                     <span className="mp-badge mp-badge-accent mr-1.5">主动写入</span>
                                   )}
                                   {sn.content}
+                                  {sn.archiveReason && (
+                                    <div className="text-[11px] mt-0.5" style={{ color: "var(--mp-muted)" }}>
+                                      归档说明：{sn.archiveReason}（仅界面备注，不注入对话）
+                                    </div>
+                                  )}
                                   {(!sn.contentEmbedding?.length || !sn.indexEmbedding?.length) && (
                                     <button
                                       type="button"

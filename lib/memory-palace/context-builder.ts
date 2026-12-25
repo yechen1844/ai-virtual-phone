@@ -112,9 +112,16 @@ export function buildPalaceCharacterContext(characterId: string, appId = "chat")
         .join("\n")
     : "";
 
+  const rawPersona = (char?.persona ?? "").trim();
+  const rawPersonality = (char?.personality ?? "").trim();
+  const mergedPersona =
+    rawPersonality && !rawPersona.includes(rawPersonality)
+      ? [rawPersona, `性格：${rawPersonality}`].filter(Boolean).join("\n")
+      : rawPersona;
+
   return {
-    persona: char?.persona ?? "",
-    personality: char?.personality ?? "",
+    persona: mergedPersona,
+    personality: rawPersonality,
     presetName: preset?.name ?? "",
     universalPresetText: extractUniversalPresetEntries(preset),
     customSupplement: loadPalaceConfig().customSupplement.trim(),

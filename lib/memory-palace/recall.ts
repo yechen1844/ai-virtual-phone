@@ -375,7 +375,9 @@ export async function buildPalaceContextBundle(
       : activeStatesBody;
   const emotionText = formatEmotionAndTensions(emotion, tensions, nowMs, spikes);
 
-  const recentNodes = nodes.slice(-Math.max(0, cfg.fixedRecentNodeCount));
+  const recentNodes = nodes
+    .filter((n) => !n.tags.includes("核心归档"))
+    .slice(-Math.max(0, cfg.fixedRecentNodeCount));
   const recentNodeIds = new Set(recentNodes.map((n) => n.id));
   const recentNodesText = recentNodes
     .map((n) => `[${formatLocalDateTime(n.timestamp)}] ${n.content}`)
