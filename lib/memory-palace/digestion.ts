@@ -7,7 +7,7 @@
 //   4) 推动阁楼（心结）与窗台（期盼）状态机 + 刷新心境独白
 
 import { simpleLLMCall, simpleLLMCallWithMediaFallback } from "../api-helpers";
-import { generateEmbedding, resolveEmbeddingModel } from "../memory-embedding";
+import { generateEmbedding, keywordOverlapRatio, resolveEmbeddingModel } from "../memory-embedding";
 import { buildMultimodalTimelineForMemory } from "../memory-multimodal";
 import { formatTimelineEntryForSummarization } from "../short-term-assembler";
 import { resolveAuxiliaryApiConfig } from "../settings-storage";
@@ -29,6 +29,7 @@ import {
   getPalaceDaily,
   loadPalaceBoxes,
   loadPalaceCalendarAnchors,
+  loadPalaceDailies,
   loadPalaceEmotion,
   loadPalaceImpressions,
   loadPalaceNodes,
@@ -63,11 +64,22 @@ import {
 } from "./tension-cluster";
 import type {
   PalaceDaily,
+  PalaceEventBox,
+  PalaceNode,
   PalacePlateRoom,
+  PalaceStateItem,
   PalaceTensionItem,
   PalaceTensionStatus,
 } from "./types";
-import { clampNum, dateFromTimestamp, dateString, getUserName, localEndOfDayIso, parseJsonSafe } from "./utils";
+import {
+  clampNum,
+  dateFromTimestamp,
+  dateString,
+  getUserName,
+  localEndOfDayIso,
+  normalizeEntityKey,
+  parseJsonSafe,
+} from "./utils";
 
 type DailyJson = {
   content?: string;
@@ -1096,7 +1108,127 @@ type FullStateReviewJson = {
   note?: string;
 };
 
-/** 内部共用：每日结束时独立 1 次调用，对照今日完整聊天记录全量审视当前活跃时效状态。 */
+const STATE_DIVISION_NOTE = `职责分工说明：
+- 时效状态板只保留**单一、简短、客观的短期现实变动**（如近期出行/放假、生病忌口、常去地点停业、阶段性在忙的事）；
+- 心理与情感层面的牵挂/心结（阁楼）和两人的小约定/期盼（窗台）另有阁楼与窗台专门负责；具体事件经过由事件盒承载，长期稳定认知由门牌承载。`;
+
+/** 为一批待审视活跃状态从已建好的事件盒、记忆片段与日记里捞出各自记录日期之后的后续证据（0 LLM 消耗）。 */
+function buildRelatedEvidenceForStatesBatch(
+  batch: PalaceStateItem[],
+  allNodes: PalaceNode[],
+  allBoxes: PalaceEventBox[],
+  allDailies: PalaceDaily[],
+): string {
+  if (batch.length === 0) return "（暂无相关后续记录）";
+
+  const stateMatchers = batch.map((s) => {
+    const startDate = dateFromTimestamp(s.validFrom);
+    const keySet = new Set<string>();
+    const addKey = (raw: string) => {
+      const k = normalizeEntityKey(raw);
+      if (k.length >= 2) keySet.add(k);
+    };
+    addKey(s.entity);
+    s.affects.forEach(addKey);
+    s.triggerKeywords.forEach(addKey);
+    return {
+      startDate,
+      queryText: `${s.entity} ${s.state.slice(0, 120)}`,
+      keys: [...keySet],
+    };
+  });
+
+  const earliestDate = stateMatchers.reduce(
+    (min, m) => (m.startDate < min ? m.startDate : min),
+    stateMatchers[0].startDate,
+  );
+
+  const scored: Array<{ date: string; score: number; line: string; dedupKey: string }> = [];
+
+  for (const box of allBoxes) {
+    const boxDate = dateFromTimestamp(box.lastActiveAt || box.updatedAt);
+    if (boxDate < earliestDate) continue;
+    const boxHay = normalizeEntityKey(`${box.title} ${box.entities.join(" ")} ${box.tags.join(" ")} ${box.summary.slice(0, 220)}`);
+    let best = 0;
+    for (const m of stateMatchers) {
+      if (boxDate < m.startDate) continue;
+      let sc = 0;
+      for (const k of m.keys) {
+        if (boxHay.includes(k)) sc += 0.35;
+      }
+      sc += keywordOverlapRatio(m.queryText, `${box.title} ${box.summary.slice(0, 180)}`) * 0.8;
+      if (sc > best) best = sc;
+    }
+    if (best >= 0.32) {
+      scored.push({
+        date: boxDate,
+        score: best + 0.1,
+        dedupKey: `box:${box.id}`,
+        line: `- [事件盒 ${boxDate}] 【${box.title}】${box.summary.slice(0, 180)}`,
+      });
+    }
+  }
+
+  for (const node of allNodes) {
+    if (node.tags.includes("核心归档")) continue;
+    if (node.date < earliestDate) continue;
+    const nodeHay = normalizeEntityKey(`${node.indexText} ${node.entities.join(" ")} ${node.content.slice(0, 200)}`);
+    let best = 0;
+    for (const m of stateMatchers) {
+      if (node.date < m.startDate) continue;
+      let sc = 0;
+      for (const k of m.keys) {
+        if (nodeHay.includes(k)) sc += 0.32;
+      }
+      sc += keywordOverlapRatio(m.queryText, `${node.indexText} ${node.content.slice(0, 160)}`) * 0.75;
+      if (sc > best) best = sc;
+    }
+    if (best >= 0.34) {
+      scored.push({
+        date: node.date,
+        score: best,
+        dedupKey: `node:${node.id}`,
+        line: `- [记忆片段 ${node.date}] ${node.content.slice(0, 170)}`,
+      });
+    }
+  }
+
+  for (const daily of allDailies) {
+    if (daily.date < earliestDate) continue;
+    const dailyHay = normalizeEntityKey(`${daily.indexText} ${daily.content.slice(0, 320)}`);
+    let best = 0;
+    for (const m of stateMatchers) {
+      if (daily.date < m.startDate) continue;
+      let sc = 0;
+      for (const k of m.keys) {
+        if (dailyHay.includes(k)) sc += 0.3;
+      }
+      sc += keywordOverlapRatio(m.queryText, `${daily.indexText} ${daily.content.slice(0, 240)}`) * 0.7;
+      if (sc > best) best = sc;
+    }
+    if (best >= 0.36) {
+      scored.push({
+        date: daily.date,
+        score: best - 0.05,
+        dedupKey: `daily:${daily.id}`,
+        line: `- [日记 ${daily.date}] ${daily.content.slice(0, 200)}`,
+      });
+    }
+  }
+
+  scored.sort((a, b) => b.score - a.score || b.date.localeCompare(a.date));
+  const picked: string[] = [];
+  const seen = new Set<string>();
+  for (const it of scored) {
+    if (picked.length >= 26) break;
+    if (seen.has(it.dedupKey)) continue;
+    seen.add(it.dedupKey);
+    picked.push(it.line);
+  }
+  return picked.length > 0 ? picked.join("\n") : "（未检索到直接匹配的后续事件盒或片段，请结合日期与近期日记判断）";
+}
+
+/** 内部共用：每日结束时独立 1 次调用，对照今日完整聊天记录全量审视当前活跃时效状态（只做归档判断，不改写正文）。 */
 async function executeEndOfDayStateReviewPass(params: {
   characterId: string;
   characterName: string;
@@ -1156,7 +1288,7 @@ async function executeEndOfDayStateReviewPass(params: {
 
   const prompt = renderPalacePrompt(
     `从现在起，你是 {{char}}。今天是 {{date}}（{{weekday}}）。在今天结束之际，请你结合今天的完整聊天记录，把目前仍标为「生效中」的全部时效状态（共 {{totalCount}} 条）完整审视一遍。
-请以 {{char}} 自己的第一人称（「我」）思考与改写；提到 {{user}} 时，按平时习惯自然称呼（直呼 {{user}} 的名字、称「你」或「TA」都可以）。
+请以 {{char}} 自己的第一人称（「我」）判断；提到 {{user}} 时，按平时习惯自然称呼。
 
 【我是谁（人设、绑定预设与一路相伴的核心记忆）】
 {{persona}}
@@ -1171,21 +1303,19 @@ async function executeEndOfDayStateReviewPass(params: {
 【今日（{{date}}）完整聊天记录】
 {{todayChat}}
 
-请对照今天的真实聊天，区分哪些状态该归档、哪些该更新、哪些继续保留：
-1. **标入 expiredIndices（转为已到期归档，保留在历史库中不会删除）**：
+${STATE_DIVISION_NOTE}
+
+审视准则（本次只做归档判断，不修改条文正文，归档后仍保留在历史库中不会删除）：
+1. 标入 expiredIndices（转为已到期归档）：
    - 今天聊天里已经结束、解决、恢复，或从今天的日常互动能看出早已翻篇的旧状况；
-   - 表达同一件事的重复条目（保留最新最准的一条，其余归档）。
-2. **填入 refined（更新或精简）**：
-   - 若某条状态仍在持续，但今天聊天里出现了新进展，或原条文过于臃肿，可改写成简短平实的第一人称近况。
-3. 仍在持续且无需改动的状态保持活跃即可，不用输出。
+   - 表达同一件事的重复旧条目（保留最新最准的一条，其余归档）；
+   - 本身属于具体事件经过（事件盒已有）、长期稳定认知（门牌已有）或心理情感牵挂与约定（阁楼/窗台专门负责），不需要占着短期客观状态板的条目。
+2. 仍在自然持续的近期客观状况保持活跃即可，不用输出。
 
 请严格只输出 JSON（不要额外解释）：
 {
   "expiredIndices": [2, 5],
-  "refined": [
-    { "idx": 8, "state": "更新后的简短第一人称近况" }
-  ],
-  "note": "一句简短记录：结合今日聊天归档或更新了哪些状态"
+  "note": "一句简短记录：结合今日聊天归档了哪些已结束的状态"
 }`,
     characterName,
     userName,
@@ -1261,28 +1391,11 @@ async function executeEndOfDayStateReviewPass(params: {
     }
   }
 
-  const refinedMap = new Map<number, string>();
-  for (const r of parsed.refined ?? []) {
-    const idx = Number(r?.idx);
-    const nextText = typeof r?.state === "string" ? r.state.trim() : "";
-    if (Number.isInteger(idx) && idx >= 1 && idx <= targets.length && nextText && !expiredSet.has(idx - 1)) {
-      refinedMap.set(idx - 1, nextText);
-    }
-  }
-
   const toSave = [];
   for (const i of expiredSet) {
     const item = targets[i];
     if (item && item.status === "active") {
       toSave.push({ ...item, status: "expired" as const, updatedAt: anchorIso });
-    }
-  }
-  let refinedCount = 0;
-  for (const [i, nextText] of refinedMap.entries()) {
-    const item = targets[i];
-    if (item && item.state.trim() !== nextText) {
-      toSave.push({ ...item, state: nextText, updatedAt: anchorIso });
-      refinedCount += 1;
     }
   }
 
@@ -1295,13 +1408,13 @@ async function executeEndOfDayStateReviewPass(params: {
     success: true,
     totalReviewed: targets.length,
     archivedCount: expiredSet.size,
-    refinedCount,
+    refinedCount: 0,
     note: parsed.note?.trim() || undefined,
   };
 }
 
 /**
- * 全量审视沉淀当前活跃时效状态（只归档为 expired 或温和精简，绝不物理删除）：
+ * 全量审视沉淀当前活跃时效状态（只做归档判断，不改写正文、绝不物理删除）：
  * 注入角色完整人设、核心记忆与最近 3 个聊天日的真实对话作为依据。
  */
 export async function runPalaceFullStateReview(
@@ -1391,7 +1504,7 @@ export async function runPalaceFullStateReview(
 
     const prompt = renderPalacePrompt(
       `从现在起，你是 {{char}}。今天是 {{date}}（{{weekday}}）。请你结合近期真实聊天记录，把目前仍标为「生效中」的时效状态（共 {{totalCount}} 条）完整审视一遍。
-请以 {{char}} 自己的第一人称（「我」）思考与改写；提到 {{user}} 时，按平时习惯自然称呼（直呼 {{user}} 的名字、称「你」或「TA」都可以）。
+请以 {{char}} 自己的第一人称（「我」）判断；提到 {{user}} 时，按平时习惯自然称呼。
 
 【我是谁（人设、绑定预设与一路相伴的核心记忆）】
 {{persona}}
@@ -1406,21 +1519,19 @@ export async function runPalaceFullStateReview(
 【近期真实聊天记录（{{chatRange}}）】
 {{chatRecords}}
 
-请对照近期真实聊天，区分哪些状态该归档、哪些该更新、哪些继续保留：
-1. **标入 expiredIndices（转为已到期归档，保留在历史库中不会删除）**：
+${STATE_DIVISION_NOTE}
+
+审视准则（本次只做归档判断，不修改条文正文，归档后仍保留在历史库中不会删除）：
+1. 标入 expiredIndices（转为已到期归档）：
    - 已经结束、解决、恢复，或从近期日常互动能看出早已翻篇的旧状况；
-   - 表达同一件事的重复条目（保留最新最准的一条，其余归档）。
-2. **填入 refined（更新或精简）**：
-   - 若某条状态仍在持续，但近期聊天里出现了新进展，或原条文过于臃肿，可改写成简短平实的第一人称近况。
-3. 仍在持续且无需改动的状态保持活跃即可，不用输出。
+   - 表达同一件事的重复旧条目（保留最新最准的一条，其余归档）；
+   - 本身属于具体事件经过（事件盒已有）、长期稳定认知（门牌已有）或心理情感牵挂与约定（阁楼/窗台专门负责），不需要占着短期客观状态板的条目。
+2. 仍在持续且对当下相处有参考价值的近期客观状况保持活跃即可，不用输出。
 
 请严格只输出 JSON（不要额外解释）：
 {
   "expiredIndices": [1, 2, 5],
-  "refined": [
-    { "idx": 12, "state": "更新后的简短第一人称近况" }
-  ],
-  "note": "简短说明本次归档或更新了哪些状态"
+  "note": "简短说明本次归档了哪些已结束的旧状态"
 }`,
       characterName,
       userName,
@@ -1497,28 +1608,11 @@ export async function runPalaceFullStateReview(
       }
     }
 
-    const refinedMap = new Map<number, string>();
-    for (const r of parsed.refined ?? []) {
-      const idx = Number(r?.idx);
-      const nextText = typeof r?.state === "string" ? r.state.trim() : "";
-      if (Number.isInteger(idx) && idx >= 1 && idx <= targets.length && nextText && !expiredSet.has(idx - 1)) {
-        refinedMap.set(idx - 1, nextText);
-      }
-    }
-
     const toSave = [];
     for (const i of expiredSet) {
       const item = targets[i];
       if (item && item.status === "active") {
         toSave.push({ ...item, status: "expired" as const, updatedAt: anchorIso });
-      }
-    }
-    let refinedCount = 0;
-    for (const [i, nextText] of refinedMap.entries()) {
-      const item = targets[i];
-      if (item && item.state.trim() !== nextText) {
-        toSave.push({ ...item, state: nextText, updatedAt: anchorIso });
-        refinedCount += 1;
       }
     }
 
@@ -1531,7 +1625,7 @@ export async function runPalaceFullStateReview(
       success: true,
       totalReviewed: targets.length,
       archivedCount: expiredSet.size,
-      refinedCount,
+      refinedCount: 0,
       note: parsed.note?.trim() || undefined,
     };
   } finally {
@@ -1550,16 +1644,16 @@ export interface PalaceStateReplayProgress {
 }
 
 /**
- * 按每 3 个聊天日的时间窗口正序回放真实聊天记录，专门审视现有活跃时效状态：
- * - 起点自动取当前最早活跃状态的记录日期，一路推进至最新聊天日；
- * - 每批只喂截至该批截止日已产生、且仍为 active 的状态（已归档的下一批不再重复带）；
- * - 若连续 3 天聊天超过 360 条消息则自动拆分，确保不漏一句聊天也不撑爆单次上下文；
+ * 分批带后续记忆证据审视存量活跃状态（每批 35 条，只做归档判断，绝不改写正文）：
+ * - 站在今天，为每批状态自动从已有事件盒、记忆片段和日记中检索各自记录日期之后的后续证据；
+ * - 同时附上最近 7 篇每日日记作为当下生活近况；
  * - 支持断点续跑与随时暂停，任意一批失败立即暂停绝不跳过。
  */
 export async function runPalaceStateReplayByChat(
   characterId: string,
   characterName: string,
   opts?: {
+    batchSize?: number;
     windowDays?: number;
     maxMessagesPerBatch?: number;
     startBatchIndex?: number;
@@ -1602,12 +1696,19 @@ export async function runPalaceStateReplayByChat(
       };
     }
 
-    const initialStates = await loadPalaceStates(characterId);
-    const activeInitial = initialStates
+    const [allStates, allNodes, allBoxes, allDailies, coreMemory] = await Promise.all([
+      loadPalaceStates(characterId),
+      loadPalaceNodes(characterId),
+      loadPalaceBoxes(characterId),
+      loadPalaceDailies(characterId),
+      buildPalaceCoreMemoryContext(characterId),
+    ]);
+
+    const activeList = allStates
       .filter((s) => s.status === "active")
       .sort((a, b) => a.validFrom.localeCompare(b.validFrom));
 
-    if (activeInitial.length === 0) {
+    if (activeList.length === 0) {
       return {
         success: true,
         doneBatches: 0,
@@ -1618,87 +1719,30 @@ export async function runPalaceStateReplayByChat(
       };
     }
 
-    const earliestStateDate = dateFromTimestamp(activeInitial[0].validFrom);
-    const allTimeline = loadSourceTimeline(characterId, { full: true });
-    const byDate = new Map<string, typeof allTimeline>();
-    for (const entry of allTimeline) {
-      const d = dateFromTimestamp(entry.timestamp);
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) continue;
-      if (d < earliestStateDate) continue;
-      const arr = byDate.get(d);
-      if (arr) arr.push(entry);
-      else byDate.set(d, [entry]);
+    const batchSize = Math.max(10, Math.min(50, opts?.batchSize ?? 35));
+    const batches: PalaceStateItem[][] = [];
+    for (let offset = 0; offset < activeList.length; offset += batchSize) {
+      batches.push(activeList.slice(offset, offset + batchSize));
     }
-
-    const sortedDates = [...byDate.keys()].sort();
-    if (sortedDates.length === 0) {
-      return {
-        success: false,
-        error: `从最早活跃状态日期（${earliestStateDate}）至今未找到聊天记录原文`,
-        doneBatches: 0,
-        totalBatches: 0,
-        nextBatchIndex: 0,
-        archivedCount: 0,
-        refinedCount: 0,
-      };
-    }
-
-    const windowDays = Math.max(1, Math.min(7, opts?.windowDays ?? 3));
-    const maxMsgs = Math.max(120, Math.min(600, opts?.maxMessagesPerBatch ?? 360));
-
-    type ReplayBatch = {
-      startDate: string;
-      endDate: string;
-      entries: typeof allTimeline;
-    };
-    const batches: ReplayBatch[] = [];
-    let curDates: string[] = [];
-    let curEntries: typeof allTimeline = [];
-
-    const flushBatch = () => {
-      if (curDates.length === 0 || curEntries.length === 0) return;
-      batches.push({
-        startDate: curDates[0],
-        endDate: curDates[curDates.length - 1],
-        entries: curEntries,
-      });
-      curDates = [];
-      curEntries = [];
-    };
-
-    for (const d of sortedDates) {
-      const dayItems = byDate.get(d) ?? [];
-      if (dayItems.length > maxMsgs) {
-        flushBatch();
-        for (let offset = 0; offset < dayItems.length; offset += maxMsgs) {
-          batches.push({
-            startDate: d,
-            endDate: d,
-            entries: dayItems.slice(offset, offset + maxMsgs),
-          });
-        }
-        continue;
-      }
-      if (
-        curDates.length > 0 &&
-        (curDates.length >= windowDays || curEntries.length + dayItems.length > maxMsgs)
-      ) {
-        flushBatch();
-      }
-      curDates.push(d);
-      curEntries.push(...dayItems);
-    }
-    flushBatch();
 
     const totalBatches = batches.length;
     const startIdx = Math.max(0, Math.min(totalBatches, opts?.startBatchIndex ?? 0));
     const charCtx = buildPalaceCharacterContext(characterId);
-    const coreMemory = await buildPalaceCoreMemoryContext(characterId);
     const userName = getUserName(characterId);
+    const targetDate = dateString(0);
+    const anchorIso = new Date().toISOString();
+
+    const recentDailiesList = allDailies.slice(-7);
+    const recentDiariesText =
+      recentDailiesList.length > 0
+        ? recentDailiesList
+            .map((d) => `[日记 ${d.date}] ${d.content.slice(0, 420)}`)
+            .join("\n\n")
+        : "（暂无近期日记，请结合当前日期与后续记忆判断）";
 
     let doneBatches = startIdx;
     let archivedCount = 0;
-    let refinedCount = 0;
+    let remainingActive = activeList.length;
     let dirtyAny = false;
 
     for (let i = startIdx; i < totalBatches; i++) {
@@ -1711,41 +1755,23 @@ export async function runPalaceStateReplayByChat(
           totalBatches,
           nextBatchIndex: i,
           archivedCount,
-          refinedCount,
+          refinedCount: 0,
         };
       }
 
       const batch = batches[i];
-      const windowEndIso = localEndOfDayIso(batch.endDate);
-      const currentStates = await loadPalaceStates(characterId);
-      const targets = currentStates
-        .filter((s) => {
-          if (s.status !== "active") return false;
-          if (dateFromTimestamp(s.validFrom) > batch.endDate) return false;
-          return true;
-        })
-        .sort((a, b) => a.validFrom.localeCompare(b.validFrom));
+      const firstDate = dateFromTimestamp(batch[0].validFrom);
+      const lastDate = dateFromTimestamp(batch[batch.length - 1].validFrom);
+      const rangeLabel = firstDate === lastDate ? firstDate : `${firstDate} ~ ${lastDate}`;
 
-      const rangeLabel =
-        batch.startDate === batch.endDate
-          ? batch.startDate
-          : `${batch.startDate} ~ ${batch.endDate}`;
+      const relatedEvidence = buildRelatedEvidenceForStatesBatch(
+        batch,
+        allNodes,
+        allBoxes,
+        allDailies,
+      );
 
-      if (targets.length === 0) {
-        doneBatches = i + 1;
-        await opts?.onProgress?.({
-          doneBatches,
-          totalBatches,
-          nextBatchIndex: i + 1,
-          currentRange: rangeLabel,
-          archivedCount,
-          refinedCount,
-          remainingActive: currentStates.filter((s) => s.status === "active").length,
-        });
-        continue;
-      }
-
-      const statesList = targets
+      const statesList = batch
         .map((s, idx) => {
           const from = dateFromTimestamp(s.validFrom);
           const until = s.validUntil ? dateFromTimestamp(s.validUntil) : "无";
@@ -1753,73 +1779,69 @@ export async function runPalaceStateReplayByChat(
         })
         .join("\n");
 
-      const chatRecords = batch.entries
-        .map((entry) => formatTimelineEntryForSummarization(entry))
-        .join("\n");
-
       const prompt = renderPalacePrompt(
-        `从现在起，你是 {{char}}。现在请你结合 **{{windowStart}} 至 {{windowEnd}}** 这段时间的真实聊天记录，审视下方截至 {{windowEnd}} 仍处于「生效中」的时效状态（共 {{totalCount}} 条）。
-请以 {{char}} 自己的第一人称（「我」）思考与改写；提到 {{user}} 时，按平时习惯自然称呼（直呼 {{user}} 的名字、称「你」或「TA」都可以）。
+        `从现在起，你是 {{char}}。今天是 {{date}}（{{weekday}}）。请结合你的人设、核心记忆、近期的生活近况，以及下方为每条状态检索到的后续记忆线索，审视这批仍标为「生效中」的时效状态（共 {{totalCount}} 条）。
+请以 {{char}} 自己的第一人称（「我」）判断；提到 {{user}} 时，按平时习惯自然称呼。
 
-【我是谁（人设、绑定预设与一路相伴的核心记忆）】
+【我是谁（人设、绑定预设与核心记忆）】
 {{persona}}
 {{universalPreset}}
 {{customSupplement}}
 {{userPersona}}
 {{coreMemory}}
 
-【截至 {{windowEnd}} 仍标为生效中的时效状态（按记录时间排列）】
+【我们最近的生活近况（近期日记）】
+{{recentDiaries}}
+
+【这些状态记下之后的相关后续事件盒与记忆片段】
+{{relatedEvidence}}
+
+【待审视的活跃时效状态（按记录时间排列）】
 {{statesList}}
 
-【{{windowStart}} 至 {{windowEnd}} 的真实聊天记录】
-{{chatRecords}}
+${STATE_DIVISION_NOTE}
 
-请对照这段真实聊天记录，逐条审视上面的活跃状态：
-1. **标入 expiredIndices（转为已到期归档，保留在历史库中不会删除）**：
-   - 聊天记录里已经明确结束、完成、恢复或翻篇的事；
-   - 从这几天的日常聊天场景能自然看出早已过去、不再处于当时的临时状况；
-   - 与列表中另一条记录意思重复的旧版本（保留更准确的一条，其余归档）。
-2. **填入 refined（更新或精简）**：
-   - 若某件事在这几天的聊天里仍在持续，但有了新进展，或原本写得过于冗长自责，可改写成一句简短平实的第一人称当前近况（不需要改的不用输出）。
-3. 仍在自然持续且表述准确的状态保持原样即可，不用输出。
+审视准则（本次只做归档判断，不修改条文正文，归档后仍保留在历史库中可检索）：
+1. 标入 expiredIndices（转为已到期归档）：
+   - 后续记忆或近期生活近况已经表明结束、完成、恢复或翻篇的旧状况；
+   - 属于较早之前的临时琐事、当时情绪，或已有更新版本的重复旧条目；
+   - 本身属于具体事件经过（事件盒已有）、长期稳定认知（门牌已有）或心理情感牵挂与约定（阁楼/窗台专门负责），不需要占着短期客观状态板的条目。
+2. 目前依然在持续、对当下相处仍有参考价值的近期客观状况，保持活跃即可，不要放进 expiredIndices。
 
 请严格只输出 JSON（不要额外解释）：
 {
   "expiredIndices": [1, 4, 9],
-  "refined": [
-    { "idx": 6, "state": "更新或精简后的第一人称近况" }
-  ],
-  "note": "一句简短记录：结合这几天的聊天归档或更新了哪些状态"
+  "note": "一句简短记录：本次归档了哪几类已结束的旧状态"
 }`,
         characterName,
         userName,
         {
-          windowStart: batch.startDate,
-          windowEnd: batch.endDate,
-          totalCount: String(targets.length),
+          date: targetDate,
+          totalCount: String(batch.length),
           persona: charCtx.persona,
           universalPreset: charCtx.universalPresetText ? `【绑定预设通用条目】\n${charCtx.universalPresetText}` : "",
           customSupplement: charCtx.customSupplement ? `【额外补充规则】\n${charCtx.customSupplement}` : "",
           userPersona: charCtx.userPersona,
           coreMemory: coreMemory ? `【核心记忆（门牌 · 纪念日 · 岁月印象）】\n${coreMemory}` : "",
+          recentDiaries: recentDiariesText,
+          relatedEvidence,
           statesList,
-          chatRecords,
         },
-        windowEndIso,
+        anchorIso,
       );
 
       const res = await simpleLLMCall(
         apiConfig,
         [{ role: "user", content: prompt }],
-        { temperature: 0.25, label: `记忆宫殿·3天回放审视(${rangeLabel})` },
+        { temperature: 0.25, label: `记忆宫殿·分批归档状态(${i + 1}/${totalBatches})` },
       );
 
       pushPalaceFeedAudit({
         characterId,
         characterName,
         kind: "digestion",
-        sourceLabel: `3天聊天回放审视(${rangeLabel})`,
-        date: batch.endDate,
+        sourceLabel: `分批带证据归档状态(${i + 1}/${totalBatches})`,
+        date: targetDate,
         prompt,
         response: res.content || res.error || "",
         model: apiConfig.defaultModel,
@@ -1837,7 +1859,7 @@ export async function runPalaceStateReplayByChat(
           totalBatches,
           nextBatchIndex: i,
           archivedCount,
-          refinedCount,
+          refinedCount: 0,
         };
       }
 
@@ -1851,41 +1873,24 @@ export async function runPalaceStateReplayByChat(
           totalBatches,
           nextBatchIndex: i,
           archivedCount,
-          refinedCount,
+          refinedCount: 0,
         };
       }
 
       const expiredSet = new Set<number>();
       for (const rawIdx of parsed.expiredIndices ?? []) {
         const idx = Number(rawIdx);
-        if (Number.isInteger(idx) && idx >= 1 && idx <= targets.length) {
+        if (Number.isInteger(idx) && idx >= 1 && idx <= batch.length) {
           expiredSet.add(idx - 1);
-        }
-      }
-
-      const refinedMap = new Map<number, string>();
-      for (const r of parsed.refined ?? []) {
-        const idx = Number(r?.idx);
-        const nextText = typeof r?.state === "string" ? r.state.trim() : "";
-        if (Number.isInteger(idx) && idx >= 1 && idx <= targets.length && nextText && !expiredSet.has(idx - 1)) {
-          refinedMap.set(idx - 1, nextText);
         }
       }
 
       const nowIso = new Date().toISOString();
       const toSave = [];
       for (const idx of expiredSet) {
-        const item = targets[idx];
+        const item = batch[idx];
         if (item && item.status === "active") {
           toSave.push({ ...item, status: "expired" as const, updatedAt: nowIso });
-        }
-      }
-      let batchRefined = 0;
-      for (const [idx, nextText] of refinedMap.entries()) {
-        const item = targets[idx];
-        if (item && item.state.trim() !== nextText) {
-          toSave.push({ ...item, state: nextText, updatedAt: nowIso });
-          batchRefined += 1;
         }
       }
 
@@ -1895,21 +1900,17 @@ export async function runPalaceStateReplayByChat(
       }
 
       archivedCount += expiredSet.size;
-      refinedCount += batchRefined;
+      remainingActive = Math.max(0, remainingActive - expiredSet.size);
       doneBatches = i + 1;
 
-      const remainingAfter = Math.max(
-        0,
-        currentStates.filter((s) => s.status === "active").length - expiredSet.size,
-      );
       await opts?.onProgress?.({
         doneBatches,
         totalBatches,
         nextBatchIndex: i + 1,
         currentRange: rangeLabel,
         archivedCount,
-        refinedCount,
-        remainingActive: remainingAfter,
+        refinedCount: 0,
+        remainingActive,
       });
     }
 
@@ -1923,7 +1924,7 @@ export async function runPalaceStateReplayByChat(
       totalBatches,
       nextBatchIndex: totalBatches,
       archivedCount,
-      refinedCount,
+      refinedCount: 0,
     };
   } finally {
     releasePalaceLock(characterId);

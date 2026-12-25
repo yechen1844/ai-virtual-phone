@@ -24,7 +24,7 @@ registerDynamicPrefix(CONFIG_KEY);
 registerDynamicPrefix(STATE_PREFIX);
 
 export const DEFAULT_PALACE_CONFIG: PalaceConfig = {
-  configSchemaVersion: 10,
+  configSchemaVersion: 11,
   enabledCharacters: {},
   eventTriggerCount: 100,
   eventWindowMaxEntries: 200,
@@ -68,8 +68,14 @@ export function loadPalaceConfig(): PalaceConfig {
     const shouldUpgradeV8Prompts = !p.configSchemaVersion || p.configSchemaVersion < 8;
     const shouldUpgradeV9Prompts = !p.configSchemaVersion || p.configSchemaVersion < 9;
     const shouldUpgradeV10Prompts = !p.configSchemaVersion || p.configSchemaVersion < 10;
+    const shouldUpgradeV11Prompts = !p.configSchemaVersion || p.configSchemaVersion < 11;
     const upgradePromptIfOldDefault = (key: PalacePromptKey, saved: string | undefined): string => {
       if (!saved) return DEFAULT_PALACE_PROMPTS[key];
+      if (shouldUpgradeV11Prompts) {
+        if (key === "extract" && saved.includes("遇到值得暂时记住的变化或近况")) {
+          return DEFAULT_PALACE_PROMPTS.extract;
+        }
+      }
       if (shouldUpgradeV10Prompts) {
         if (
           key === "digestion" &&
@@ -162,7 +168,7 @@ export function loadPalaceConfig(): PalaceConfig {
       return saved;
     };
     const loaded: PalaceConfig = {
-      configSchemaVersion: 10,
+      configSchemaVersion: 11,
       enabledCharacters:
         p.enabledCharacters && typeof p.enabledCharacters === "object" ? p.enabledCharacters : {},
       eventTriggerCount: shouldUpgradeV1

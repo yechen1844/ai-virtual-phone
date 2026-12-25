@@ -1318,7 +1318,7 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                               className="mp-btn mp-btn-danger py-1 px-2.5 text-[11px]"
                             >
                               <Pause className="w-3 h-3" strokeWidth={1.4} />
-                              <span>暂停 3 天回放</span>
+                              <span>暂停分批归档</span>
                             </button>
                           ) : (
                             <>
@@ -1331,7 +1331,7 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                                   const startFrom = stateReplayNextIdx;
                                   try {
                                     const res = await runPalaceStateReplayByChat(characterId, characterName, {
-                                      windowDays: 3,
+                                      batchSize: 35,
                                       startBatchIndex: startFrom,
                                       shouldStop: () => stateReplayStopRef.current,
                                       onProgress: async (prog) => {
@@ -1344,18 +1344,18 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                                     if (res.stopped) {
                                       setStateReplayNextIdx(res.nextBatchIndex);
                                       setBanner(
-                                        `已暂停 3 天聊天回放（已完成 ${res.doneBatches}/${res.totalBatches} 批）：本次归档 ${res.archivedCount} 条，精简 ${res.refinedCount} 条，可随时继续。`,
+                                        `已暂停分批带证据归档（已完成 ${res.doneBatches}/${res.totalBatches} 批）：本次归档 ${res.archivedCount} 条，可随时继续。`,
                                       );
                                     } else if (res.success) {
                                       setStateReplayNextIdx(0);
                                       setStateReplayProgress(null);
                                       setSelectedStateIds([]);
                                       setBanner(
-                                        `已完成全部 ${res.totalBatches} 批 3 天聊天回放审视：共归档 ${res.archivedCount} 条，精简 ${res.refinedCount} 条。`,
+                                        `已完成全部 ${res.totalBatches} 批带证据状态归档审视：共归档 ${res.archivedCount} 条（未修改任何原文）。`,
                                       );
                                     } else {
                                       setStateReplayNextIdx(res.nextBatchIndex);
-                                      setBanner(res.error || "3 天聊天回放审视暂停。");
+                                      setBanner(res.error || "分批归档审视暂停。");
                                     }
                                   } finally {
                                     setBusyAction("");
@@ -1366,8 +1366,8 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                                 <History className="w-3 h-3" strokeWidth={1.4} />
                                 <span>
                                   {stateReplayNextIdx > 0
-                                    ? `继续 3 天回放（第 ${stateReplayNextIdx + 1} 批）`
-                                    : "按每 3 天聊天回放审视"}
+                                    ? `继续分批归档（第 ${stateReplayNextIdx + 1} 批）`
+                                    : "分批带证据审视归档（35条/批）"}
                                 </span>
                               </button>
                               {stateReplayNextIdx > 0 && (
@@ -1499,10 +1499,10 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                         <div className="mp-subcard space-y-1.5 text-[11px]">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <span>
-                              3 天聊天回放进度：第 {stateReplayProgress.doneBatches} / {stateReplayProgress.totalBatches} 批（{stateReplayProgress.currentRange}）
+                              分批带证据归档进度：第 {stateReplayProgress.doneBatches} / {stateReplayProgress.totalBatches} 批（{stateReplayProgress.currentRange}）
                             </span>
                             <span style={{ color: "var(--mp-accent)" }}>
-                              已归档 {stateReplayProgress.archivedCount} · 精简 {stateReplayProgress.refinedCount} · 剩余活跃 {stateReplayProgress.remainingActive}
+                              已归档 {stateReplayProgress.archivedCount} · 剩余活跃 {stateReplayProgress.remainingActive}
                             </span>
                           </div>
                           <div className="h-1.5 rounded-full overflow-hidden" style={{ background: "rgba(128,128,128,0.2)" }}>
