@@ -410,6 +410,35 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
   };
 
   const refreshInFlightRef = useRef(false);
+  const viewModeRef = useRef(viewMode);
+  const dirTabRef = useRef(dirTab);
+  viewModeRef.current = viewMode;
+  dirTabRef.current = dirTab;
+
+  const refreshShortTermTimeline = useCallback((targetCharId: string) => {
+    if (!targetCharId) {
+      setShortEvents([]);
+      setSharedEvents([]);
+      return;
+    }
+    const timeline = loadNativeTimeline(targetCharId).slice(-200);
+    setShortEvents(
+      timeline.filter(
+        (e) =>
+          !(e.sourceApp === "moments" && e.postAuthorType === "user") &&
+          !(e.sourceApp === "interview_magazine" && e.sourceDetail === "interview_shared_issue"),
+      ),
+    );
+    setSharedEvents(
+      timeline.filter(
+        (e) =>
+          (e.sourceApp === "moments" && e.postAuthorType === "user") ||
+          (e.sourceApp === "chat" && e.sourceDetail === "group") ||
+          (e.sourceApp === "interview_magazine" && e.sourceDetail === "interview_shared_issue"),
+      ),
+    );
+  }, []);
+
   const refreshData = useCallback(async () => {
     if (!characterId || refreshInFlightRef.current) return;
     refreshInFlightRef.current = true;
@@ -469,22 +498,10 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
       setCalendarAnchors(anchList);
       setSnapshots(snapList);
       setCharRunState(loadPalaceCharacterState(characterId));
-      const timeline = loadNativeTimeline(characterId).slice(-200);
-      setShortEvents(
-        timeline.filter(
-          (e) =>
-            !(e.sourceApp === "moments" && e.postAuthorType === "user") &&
-            !(e.sourceApp === "interview_magazine" && e.sourceDetail === "interview_shared_issue"),
-        ),
-      );
-      setSharedEvents(
-        timeline.filter(
-          (e) =>
-            (e.sourceApp === "moments" && e.postAuthorType === "user") ||
-            (e.sourceApp === "chat" && e.sourceDetail === "group") ||
-            (e.sourceApp === "interview_magazine" && e.sourceDetail === "interview_shared_issue"),
-        ),
-      );
+      // 仅在打开「短期与缓冲」页签时才组装跨 16 个来源的原生时间线，避免平时刷新白做开销
+      if (viewModeRef.current === "directory" && dirTabRef.current === "short_term") {
+        refreshShortTermTimeline(characterId);
+      }
       setCounts({
         nodes: nList.length,
         boxes: bList.length,
@@ -509,11 +526,22 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
       refreshInFlightRef.current = false;
       setLoading(false);
     }
-  }, [characterId]);
+  }, [characterId, refreshShortTermTimeline]);
 
   useEffect(() => {
     refreshData();
   }, [refreshData]);
+
+  useEffect(() => {
+    if (!characterId) {
+      setShortEvents([]);
+      setSharedEvents([]);
+      return;
+    }
+    if (viewMode === "directory" && dirTab === "short_term") {
+      refreshShortTermTimeline(characterId);
+    }
+  }, [characterId, viewMode, dirTab, refreshShortTermTimeline]);
 
   // Refresh live when Memory Assistant applies an edit/archive
   useEffect(() => {

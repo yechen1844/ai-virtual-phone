@@ -1784,8 +1784,12 @@ function pollIdleReconnect(now: number) {
         // 追问链正在管这个会话时不叠加打扰
         if (loadAllFollowUpSchedules().some(sched => sched.sessionId === rule.sessionId)) continue;
 
-        const messages = loadChatMessages(rule.sessionId);
-        const lastUser = [...messages].reverse().find(m => m.role === "user");
+        let messages = loadChatMessages(rule.sessionId, 80);
+        let lastUser = [...messages].reverse().find(m => m.role === "user");
+        if (!lastUser && messages.length === 80) {
+            messages = loadChatMessages(rule.sessionId);
+            lastUser = [...messages].reverse().find(m => m.role === "user");
+        }
         if (!lastUser) continue;
         const lastUserAt = new Date(lastUser.createdAt).getTime();
         const lastMsg = messages[messages.length - 1];
@@ -2647,7 +2651,7 @@ export function handleFloatPetDirectChat(userText: string, includeScreen: boolea
 
             appendCompanionLog("pet_chat", `桌宠直聊：「${trimmed.slice(0, 24)}」`);
             const latestMessages = loadChatMessages(session.id);
-            const beforeIds = new Set(latestMessages.map(m => m.id));
+            const beforeIds = new Set(latestMessages.slice(-60).map(m => m.id));
 
             const rounds = await generateBackgroundCompletionRounds(session, latestMessages, {
                 appTags: ["chat", "text"],
@@ -2677,7 +2681,7 @@ export function handleFloatPetDirectChat(userText: string, includeScreen: boolea
             }
 
             // 读取实际落库的助手消息，拆分为独立气泡与双语/表情包结构推回桌宠
-            const afterMessages = loadChatMessages(session.id);
+            const afterMessages = loadChatMessages(session.id, 60);
             const addedAssistant = afterMessages.filter(m =>
                 !beforeIds.has(m.id)
                 && m.role === "assistant"
@@ -2730,7 +2734,7 @@ export async function handleFloatIndulgenceTimeout(appLabel: string, stayMinutes
         }
         appendCompanionLog("timeout", `在「${appLabel}」停留 ${stayMinutes} 分钟，触发桌宠提醒`);
         const latestMessages = loadChatMessages(session.id);
-        const beforeIds = new Set(latestMessages.map(m => m.id));
+        const beforeIds = new Set(latestMessages.slice(-60).map(m => m.id));
         const userName = resolveUserIdentity(session.contactId, "chat")?.name?.trim() || "你";
         const rounds = await generateBackgroundCompletionRounds(session, latestMessages, {
             appTags: ["chat", "text", "indulgence_wake"],
@@ -2746,7 +2750,7 @@ export async function handleFloatIndulgenceTimeout(appLabel: string, stayMinutes
             latestMessages,
             { silent: true, fromFloatPet: true },
         );
-        const addedAssistant = loadChatMessages(session.id).filter(m =>
+        const addedAssistant = loadChatMessages(session.id, 60).filter(m =>
             !beforeIds.has(m.id)
             && m.role === "assistant"
             && m.mediaType !== "tool_call"

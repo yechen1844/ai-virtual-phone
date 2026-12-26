@@ -5,7 +5,7 @@
 //  2) 角色即便未启用记忆宫殿，也可在后台运行一键迁移；
 //  3) 切换到「记忆宫殿」或「复杂记忆」或「原生」均可秒级无损回退。
 
-import { kvGet, kvSet, registerDynamicPrefix } from "../kv-db";
+import { isKvHydrated, kvGet, kvSet, registerDynamicPrefix } from "../kv-db";
 import { isComplexMemoryEnabled, setComplexMemoryEnabled } from "../complex-memory/config";
 import { DEFAULT_PALACE_PROMPTS } from "./prompts";
 import type {
@@ -48,11 +48,32 @@ export const DEFAULT_PALACE_CONFIG: PalaceConfig = {
   prompts: { ...DEFAULT_PALACE_PROMPTS },
 };
 
+let _configCache: PalaceConfig | null = null;
+
+function clonePalaceConfig(cfg: PalaceConfig): PalaceConfig {
+  return {
+    ...cfg,
+    enabledCharacters: { ...cfg.enabledCharacters },
+    anchorStartDates: { ...cfg.anchorStartDates },
+    prompts: { ...cfg.prompts },
+  };
+}
+
+/** 清理记忆宫殿配置内存缓存（如数据导入/恢复后调用）。 */
+export function invalidatePalaceConfigCache(): void {
+  _configCache = null;
+}
+
 export function loadPalaceConfig(): PalaceConfig {
-  if (typeof window === "undefined") return { ...DEFAULT_PALACE_CONFIG };
+  if (typeof window === "undefined") return clonePalaceConfig(DEFAULT_PALACE_CONFIG);
+  if (_configCache && isKvHydrated()) return clonePalaceConfig(_configCache);
   try {
     const raw = kvGet(CONFIG_KEY);
-    if (!raw) return { ...DEFAULT_PALACE_CONFIG };
+    if (!raw) {
+      const def = clonePalaceConfig(DEFAULT_PALACE_CONFIG);
+      if (isKvHydrated()) _configCache = clonePalaceConfig(def);
+      return def;
+    }
     const p = JSON.parse(raw) as Partial<PalaceConfig>;
     const num = (v: unknown, fb: number, min = 0, max = 999999) =>
       typeof v === "number" && Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fb;
@@ -210,15 +231,18 @@ export function loadPalaceConfig(): PalaceConfig {
     if (shouldUpgradeV1 || shouldUpgradeV4Prompts || shouldUpgradeV5Prompts || shouldUpgradeV6Prompts || shouldUpgradeV7Prompts) {
       kvSet(CONFIG_KEY, JSON.stringify(loaded));
     }
+    if (isKvHydrated()) _configCache = clonePalaceConfig(loaded);
     return loaded;
   } catch {
-    return { ...DEFAULT_PALACE_CONFIG };
+    return clonePalaceConfig(DEFAULT_PALACE_CONFIG);
   }
 }
 
 export function savePalaceConfig(config: PalaceConfig): void {
   if (typeof window === "undefined") return;
-  kvSet(CONFIG_KEY, JSON.stringify(config));
+  const copy = clonePalaceConfig(config);
+  _configCache = copy;
+  kvSet(CONFIG_KEY, JSON.stringify(copy));
 }
 
 export function getPalacePrompt(key: PalacePromptKey): string {
