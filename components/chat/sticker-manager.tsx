@@ -169,7 +169,7 @@ export function StickerManager({ onBack }: { onBack: () => void }) {
                                 type="button"
                                 aria-label={`删除表情包组 ${pack.name}`}
                                 onClick={() => setDeletingPackId(pack.id)}
-                                className="absolute top-2 right-2 w-7 h-7 bg-white/60 dark:bg-black/40 backdrop-blur-md rounded-full flex items-center justify-center text-[var(--c-danger)] opacity-100 transition-opacity z-10 shadow-sm"
+                                className="absolute top-2 right-2 w-7 h-7 bg-white/85 dark:bg-black/65 rounded-full flex items-center justify-center text-[var(--c-danger)] opacity-100 transition-opacity z-10 shadow-sm"
                             ><Trash2 size={14} /></button>
                         </div>
                         );
@@ -368,7 +368,7 @@ const StickerCard = memo(function StickerCard({
         <div className="flex flex-col items-center gap-2 relative group cursor-pointer">
             <div className="w-full aspect-square rounded-[20px] overflow-hidden bg-black/5 dark:bg-white/5 flex items-center justify-center relative p-1 transition-transform group-active:scale-95">
                 {imageUrl ? (
-                    <img src={imageUrl} alt={sticker.name} className="w-full h-full object-contain drop-shadow-sm" />
+                    <img src={imageUrl} alt={sticker.name} loading="lazy" decoding="async" className="w-full h-full object-contain drop-shadow-sm" />
                 ) : (
                     <span className="ts-12 font-medium text-[var(--c-text)] opacity-40">...</span>
                 )}
@@ -376,7 +376,7 @@ const StickerCard = memo(function StickerCard({
                     type="button"
                     aria-label={`删除表情 ${sticker.name}`}
                     onClick={(e) => { e.stopPropagation(); setShowDeleteConfirm(true); }}
-                    className="absolute top-1.5 right-1.5 w-6 h-6 bg-white/60 dark:bg-black/40 backdrop-blur-md rounded-full flex items-center justify-center text-[var(--c-danger)] opacity-100 transition-opacity z-10 shadow-sm"
+                    className="absolute top-1.5 right-1.5 w-6 h-6 bg-white/85 dark:bg-black/65 rounded-full flex items-center justify-center text-[var(--c-danger)] opacity-100 transition-opacity z-10 shadow-sm"
                 ><Trash2 size={12} /></button>
                 <button
                     type="button"
@@ -384,7 +384,7 @@ const StickerCard = memo(function StickerCard({
                     onClick={(e) => { e.stopPropagation(); onToggleVisionMode(sticker); }}
                     aria-label={`切换 ${sticker.name} 为${visionMode === "storyboard" ? "静态图片" : "动态逐帧"}`}
                     title={`当前：${visionMode === "storyboard" ? "动态逐帧" : "静态图片"}（${isCached ? "已存本地 Base64 缓存" : "未存本地缓存"}），点击切换`}
-                    className="absolute bottom-1.5 left-1.5 px-1.5 h-5 bg-white/75 dark:bg-black/55 backdrop-blur-md rounded-full flex items-center gap-1 ts-10 font-semibold text-[var(--c-text-title)] z-10 shadow-sm border-none cursor-pointer disabled:opacity-60"
+                    className="absolute bottom-1.5 left-1.5 px-1.5 h-5 bg-white/90 dark:bg-black/70 rounded-full flex items-center gap-1 ts-10 font-semibold text-[var(--c-text-title)] z-10 shadow-sm border-none cursor-pointer disabled:opacity-60"
                 >
                     <span
                         className="w-1.5 h-1.5 rounded-full shrink-0"

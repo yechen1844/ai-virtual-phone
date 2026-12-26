@@ -11,7 +11,7 @@ import {
     isAnimatedImageBlob,
     checkAnimatedAssetSize,
 } from "./theme-storage";
-import { kvGet, kvSet, registerKvMigration } from "./kv-db";
+import { isKvHydrated, kvGet, kvSet, registerKvMigration } from "./kv-db";
 import {
     buildStickerVisionFromBlob,
     enqueueStickerVisionPrebake,
@@ -54,29 +54,56 @@ type AssignmentMap = Record<string, string[]>;
 
 // ── localStorage helpers ──
 
+// ── 轻量内存缓存（避免聊天气泡查找表情包时反复 JSON.parse 整份图集） ──
+let _packsCache: StickerPack[] | null = null;
+let _assignmentsCache: AssignmentMap | null = null;
+
+function clonePacks(packs: StickerPack[]): StickerPack[] {
+    return packs.map((p) => ({
+        ...p,
+        stickers: p.stickers.map((s) => ({ ...s })),
+    }));
+}
+
+function cloneAssignments(map: AssignmentMap): AssignmentMap {
+    const out: AssignmentMap = {};
+    for (const [k, v] of Object.entries(map)) {
+        out[k] = v.slice();
+    }
+    return out;
+}
+
 function readPacks(): StickerPack[] {
     if (typeof window === "undefined") return [];
+    if (_packsCache && isKvHydrated()) return clonePacks(_packsCache);
     try {
         const raw = kvGet(PACKS_KEY);
-        return raw ? JSON.parse(raw) : [];
+        const parsed: StickerPack[] = raw ? JSON.parse(raw) : [];
+        if (isKvHydrated()) _packsCache = clonePacks(parsed);
+        return parsed;
     } catch { return []; }
 }
 
 function writePacks(packs: StickerPack[]): void {
     if (typeof window === "undefined") return;
+    _packsCache = clonePacks(packs);
     kvSet(PACKS_KEY, JSON.stringify(packs));
 }
 
 function readAssignments(): AssignmentMap {
     if (typeof window === "undefined") return {};
+    if (_assignmentsCache && isKvHydrated()) return cloneAssignments(_assignmentsCache);
     try {
         const raw = kvGet(ASSIGN_KEY);
-        return raw ? JSON.parse(raw) : {};
+        const parsed: AssignmentMap = raw ? JSON.parse(raw) : {};
+        if (isKvHydrated()) _assignmentsCache = cloneAssignments(parsed);
+        return parsed;
     } catch { return {}; }
 }
 
 function writeAssignments(map: AssignmentMap): void {
     if (typeof window === "undefined") return;
+    _assignmentsCache = cloneAssignments(map);
     kvSet(ASSIGN_KEY, JSON.stringify(map));
 }
 

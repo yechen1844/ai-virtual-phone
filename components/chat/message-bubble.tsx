@@ -1632,6 +1632,8 @@ function StickerBubble({ msg, characterId }: { msg: ChatMessage; characterId?: s
                 <img
                     src={imgUrl}
                     alt={label || "表情包"}
+                    loading="lazy"
+                    decoding="async"
                     className="w-[120px] h-[120px] object-contain"
                     style={{ WebkitTouchCallout: 'none', userSelect: 'none', pointerEvents: 'none' }}
                 />

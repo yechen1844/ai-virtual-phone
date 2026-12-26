@@ -77,21 +77,64 @@ function runTransactionDone(transaction: IDBTransaction): Promise<void> {
   });
 }
 
+let _sharedThemeDb: IDBDatabase | null = null;
+let _sharedThemeDbPromise: Promise<IDBDatabase | null> | null = null;
+
+// 轻量 LRU 内存缓存（避免聊天室/表情包面板/管理页每次重读同一批 Base64）
+const MAX_ASSET_URL_CACHE = 300;
+const _assetUrlCache = new Map<string, string>();
+
+function setCachedAssetUrl(id: string, dataUrl: string): void {
+  if (_assetUrlCache.has(id)) _assetUrlCache.delete(id);
+  _assetUrlCache.set(id, dataUrl);
+  while (_assetUrlCache.size > MAX_ASSET_URL_CACHE) {
+    const oldest = _assetUrlCache.keys().next().value;
+    if (oldest === undefined) break;
+    _assetUrlCache.delete(oldest);
+  }
+}
+
+function getCachedAssetUrl(id: string): string | undefined {
+  const hit = _assetUrlCache.get(id);
+  if (hit === undefined) return undefined;
+  // 刷新 LRU 顺序
+  _assetUrlCache.delete(id);
+  _assetUrlCache.set(id, hit);
+  return hit;
+}
+
 async function openThemeDb(): Promise<IDBDatabase | null> {
   if (!hasBrowserApi()) {
     return null;
   }
+  if (_sharedThemeDb) {
+    return _sharedThemeDb;
+  }
+  if (_sharedThemeDbPromise) {
+    return _sharedThemeDbPromise;
+  }
 
   // Open at >= THEME_DB_VERSION: a backup restore may have bumped the stored
   // version higher, and opening at a fixed lower version would throw a VersionError.
-  return openIndexedDbAtLeast(THEME_DB_NAME, THEME_DB_VERSION, (database) => {
+  _sharedThemeDbPromise = openIndexedDbAtLeast(THEME_DB_NAME, THEME_DB_VERSION, (database) => {
     if (!database.objectStoreNames.contains(THEME_ASSET_STORE)) {
       database.createObjectStore(THEME_ASSET_STORE, { keyPath: "id" });
     }
   }).then((database) => {
-    database.onversionchange = () => database.close();
+    _sharedThemeDb = database;
+    database.onversionchange = () => {
+      try { database.close(); } catch { /* ignore */ }
+      if (_sharedThemeDb === database) _sharedThemeDb = null;
+    };
+    database.onclose = () => {
+      if (_sharedThemeDb === database) _sharedThemeDb = null;
+    };
     return database;
-  }).catch(() => null);
+  }).catch(() => null).finally(() => {
+    _sharedThemeDbPromise = null;
+  });
+
+  return _sharedThemeDbPromise;
 }
 
 function blobToDataUrl(blob: Blob): Promise<string> {
@@ -212,14 +255,11 @@ async function saveAssetRecord(record: ThemeAssetRecord): Promise<void> {
     return;
   }
 
-  try {
-    const transaction = database.transaction(THEME_ASSET_STORE, "readwrite");
-    const store = transaction.objectStore(THEME_ASSET_STORE);
-    store.put(record);
-    await runTransactionDone(transaction);
-  } finally {
-    database.close();
-  }
+  const transaction = database.transaction(THEME_ASSET_STORE, "readwrite");
+  const store = transaction.objectStore(THEME_ASSET_STORE);
+  store.put(record);
+  await runTransactionDone(transaction);
+  setCachedAssetUrl(record.id, record.dataUrl);
 }
 
 async function readAssetRecord(id: string): Promise<ThemeAssetRecord | null> {
@@ -228,18 +268,21 @@ async function readAssetRecord(id: string): Promise<ThemeAssetRecord | null> {
     return null;
   }
 
-  try {
-    const transaction = database.transaction(THEME_ASSET_STORE, "readonly");
-    const store = transaction.objectStore(THEME_ASSET_STORE);
-    const result = await runRequest(store.get(id));
-    await runTransactionDone(transaction);
-    return (result as ThemeAssetRecord | undefined) ?? null;
-  } finally {
-    database.close();
+  const transaction = database.transaction(THEME_ASSET_STORE, "readonly");
+  const store = transaction.objectStore(THEME_ASSET_STORE);
+  const result = await runRequest(store.get(id));
+  await runTransactionDone(transaction);
+  const record = (result as ThemeAssetRecord | undefined) ?? null;
+  if (record?.dataUrl) {
+    setCachedAssetUrl(record.id, record.dataUrl);
   }
+  return record;
 }
 
 export async function getThemeAssetDataUrl(id: string): Promise<string | null> {
+  if (!id) return null;
+  const cached = getCachedAssetUrl(id);
+  if (cached !== undefined) return cached;
   const record = await readAssetRecord(id);
   return record?.dataUrl ?? null;
 }
@@ -247,20 +290,60 @@ export async function getThemeAssetDataUrl(id: string): Promise<string | null> {
 export async function getThemeAssetMap(ids: string[]): Promise<Record<string, string>> {
   const map: Record<string, string> = {};
   const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
-  const rows = await Promise.all(uniqueIds.map((id) => readAssetRecord(id)));
-  rows.forEach((row) => {
-    if (!row) {
-      return;
+  const missingIds: string[] = [];
+
+  for (const id of uniqueIds) {
+    const cached = getCachedAssetUrl(id);
+    if (cached !== undefined) {
+      map[id] = cached;
+    } else {
+      missingIds.push(id);
     }
+  }
+  if (missingIds.length === 0) {
+    return map;
+  }
+
+  const database = await openThemeDb();
+  if (!database) {
+    return map;
+  }
+
+  // 单连接 + 单事务批量读取，避免 100 张表情包开关 100 次 IndexedDB
+  const transaction = database.transaction(THEME_ASSET_STORE, "readonly");
+  const store = transaction.objectStore(THEME_ASSET_STORE);
+  const rows = await Promise.all(
+    missingIds.map((id) => runRequest(store.get(id)).catch(() => undefined)),
+  );
+  await runTransactionDone(transaction).catch(() => {});
+
+  rows.forEach((raw) => {
+    const row = raw as ThemeAssetRecord | undefined;
+    if (!row?.dataUrl) return;
     map[row.id] = row.dataUrl;
+    setCachedAssetUrl(row.id, row.dataUrl);
   });
   return map;
 }
 
 export async function readThemeAssetRecords(ids: string[]): Promise<ThemeAssetRecord[]> {
   const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
-  const rows = await Promise.all(uniqueIds.map((id) => readAssetRecord(id)));
-  return rows.filter((row): row is ThemeAssetRecord => Boolean(row));
+  if (uniqueIds.length === 0) return [];
+  const database = await openThemeDb();
+  if (!database) return [];
+
+  const transaction = database.transaction(THEME_ASSET_STORE, "readonly");
+  const store = transaction.objectStore(THEME_ASSET_STORE);
+  const rows = await Promise.all(
+    uniqueIds.map((id) => runRequest(store.get(id)).catch(() => undefined)),
+  );
+  await runTransactionDone(transaction).catch(() => {});
+
+  const valid = rows.filter((row): row is ThemeAssetRecord => Boolean(row));
+  valid.forEach((row) => {
+    if (row.dataUrl) setCachedAssetUrl(row.id, row.dataUrl);
+  });
+  return valid;
 }
 
 export async function writeThemeAssetRecords(records: ThemeAssetRecord[]): Promise<void> {
@@ -275,7 +358,15 @@ export async function writeThemeAssetRecords(records: ThemeAssetRecord[]): Promi
     });
   });
 
-  await Promise.all(Array.from(uniqueRecords.values()).map((record) => saveAssetRecord(record)));
+  if (uniqueRecords.size === 0) return;
+  const database = await openThemeDb();
+  if (!database) return;
+
+  const transaction = database.transaction(THEME_ASSET_STORE, "readwrite");
+  const store = transaction.objectStore(THEME_ASSET_STORE);
+  uniqueRecords.forEach((record) => store.put(record));
+  await runTransactionDone(transaction);
+  uniqueRecords.forEach((record) => setCachedAssetUrl(record.id, record.dataUrl));
 }
 
 export async function deleteThemeAsset(id: string): Promise<void> {
@@ -283,13 +374,10 @@ export async function deleteThemeAsset(id: string): Promise<void> {
   if (!database) {
     return;
   }
-  try {
-    const transaction = database.transaction(THEME_ASSET_STORE, "readwrite");
-    transaction.objectStore(THEME_ASSET_STORE).delete(id);
-    await runTransactionDone(transaction);
-  } finally {
-    database.close();
-  }
+  const transaction = database.transaction(THEME_ASSET_STORE, "readwrite");
+  transaction.objectStore(THEME_ASSET_STORE).delete(id);
+  await runTransactionDone(transaction);
+  _assetUrlCache.delete(id);
 }
 
 export async function saveThemeAssetFromBlob(

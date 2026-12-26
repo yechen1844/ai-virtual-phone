@@ -140,32 +140,45 @@ export function StickerPanel({ onSend, characterId, characterIds }: StickerPanel
     const [activePackId, setActivePackId] = useState<string | null>(null);
     const [packUrlMap, setPackUrlMap] = useState<Record<string, string>>({});
 
+    const charKey = (characterIds && characterIds.length > 0 ? characterIds : characterId ? [characterId] : [])
+        .filter(Boolean)
+        .join("\u0000");
+    const [loadedPackIds, setLoadedPackIds] = useState<Record<string, boolean>>({});
+
     useEffect(() => {
-        const ids = characterIds && characterIds.length > 0 ? characterIds : characterId ? [characterId] : [];
+        const ids = charKey ? charKey.split("\u0000") : [];
         if (ids.length === 0) {
             setStickerPacks([]);
             setActivePackId(null);
             setPackUrlMap({});
+            setLoadedPackIds({});
             return;
         }
-        let cancelled = false;
         const packs = loadStickerPacksForCharacters(ids).filter(pack => pack.stickers.length > 0);
         setStickerPacks(packs);
         setActivePackId(prev => (prev && packs.some(pack => pack.id === prev) ? prev : packs[0]?.id ?? null));
-        Promise.all(packs.map(async pack => [pack.id, await resolvePackStickerMap(pack)] as const)).then(entries => {
-            if (cancelled) return;
-            const next: Record<string, string> = {};
-            for (const [packId, map] of entries) {
-                for (const [name, url] of Object.entries(map)) {
-                    next[`${packId}:${name}`] = url;
-                }
-            }
-            setPackUrlMap(next);
-        });
-        return () => { cancelled = true; };
-    }, [characterId, characterIds]);
+    }, [charKey]);
 
     const activePack = stickerPacks.find(pack => pack.id === activePackId) ?? stickerPacks[0] ?? null;
+
+    // 按需加载：仅读取当前选中图集的图片，避免一打开面板就把角色绑定的全部图集一次性全读出来
+    useEffect(() => {
+        if (!activePack || loadedPackIds[activePack.id]) return;
+        let cancelled = false;
+        const targetPack = activePack;
+        resolvePackStickerMap(targetPack).then(map => {
+            if (cancelled) return;
+            setPackUrlMap(prev => {
+                const next = { ...prev };
+                for (const [name, url] of Object.entries(map)) {
+                    next[`${targetPack.id}:${name}`] = url;
+                }
+                return next;
+            });
+            setLoadedPackIds(prev => (prev[targetPack.id] ? prev : { ...prev, [targetPack.id]: true }));
+        });
+        return () => { cancelled = true; };
+    }, [activePack, loadedPackIds]);
 
     return (
         <div className="h-[220px] flex flex-col">
@@ -200,7 +213,7 @@ export function StickerPanel({ onSend, characterId, characterIds }: StickerPanel
                         >
                             <div className="w-9 h-9 flex items-center justify-center shrink-0">
                                 {url ? (
-                                    <img src={url} alt={sticker.name} className="w-9 h-9 object-contain" />
+                                    <img src={url} alt={sticker.name} loading="lazy" decoding="async" className="w-9 h-9 object-contain" />
                                 ) : (
                                     <span className="ts-9 text-[var(--c-text)] max-w-full truncate">{sticker.name}</span>
                                 )}
