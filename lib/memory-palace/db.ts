@@ -82,27 +82,109 @@ function txDone(tx: IDBTransaction): Promise<void> {
   });
 }
 
-async function getAllByChar<T>(storeName: string, characterId: string): Promise<T[]> {
-  const db = await openDb();
-  if (!db) return [];
-  try {
-    const tx = db.transaction(storeName, "readonly");
-    const store = tx.objectStore(storeName);
-    const idx = store.index("by_character");
-    const items = await runReq(idx.getAll(characterId));
-    return Array.isArray(items) ? (items as T[]) : [];
-  } catch {
-    return [];
+// ── 按 (store, characterId) 维度轻量内存缓存，消除每轮聊天和刷新的全表 IndexedDB 重复搬运 ──
+const _storeCharCache = new Map<string, Map<string, unknown[]>>();
+const _storeCharInFlight = new Map<string, Promise<unknown[]>>();
+const _emotionCache = new Map<string, PalaceEmotionState | null>();
+const _storeEpoch = new Map<string, number>();
+
+function getStoreEpoch(storeName: string): number {
+  return _storeEpoch.get(storeName) ?? 0;
+}
+
+function bumpStoreEpoch(storeName: string): void {
+  _storeEpoch.set(storeName, getStoreEpoch(storeName) + 1);
+}
+
+/** 清理缓存：传入 storeName/characterId 可精细失效，不传则全量清空（如数据导入/恢复后）。 */
+export function invalidatePalaceDbCache(storeName?: string, characterId?: string): void {
+  if (!storeName) {
+    _storeCharCache.clear();
+    _emotionCache.clear();
+    _storeCharInFlight.clear();
+    for (const name of ALL_STORES) bumpStoreEpoch(name);
+    return;
+  }
+  bumpStoreEpoch(storeName);
+  if (storeName === STORE_EMOTIONS) {
+    if (characterId) _emotionCache.delete(characterId);
+    else _emotionCache.clear();
+    return;
+  }
+  if (characterId) {
+    _storeCharCache.get(storeName)?.delete(characterId);
+    _storeCharInFlight.delete(`${storeName}\u0000${characterId}`);
+  } else {
+    _storeCharCache.delete(storeName);
+    const prefix = `${storeName}\u0000`;
+    for (const k of Array.from(_storeCharInFlight.keys())) {
+      if (k.startsWith(prefix)) _storeCharInFlight.delete(k);
+    }
   }
 }
 
+async function getAllByChar<T>(storeName: string, characterId: string): Promise<T[]> {
+  if (!characterId) return [];
+  const cachedMap = _storeCharCache.get(storeName);
+  const cached = cachedMap?.get(characterId);
+  if (cached) return cached.slice() as T[];
+
+  const flightKey = `${storeName}\u0000${characterId}`;
+  const inFlight = _storeCharInFlight.get(flightKey);
+  if (inFlight) {
+    const res = await inFlight;
+    return res.slice() as T[];
+  }
+
+  const startEpoch = getStoreEpoch(storeName);
+  let promise: Promise<unknown[]> | null = null;
+  promise = (async (): Promise<unknown[]> => {
+    const db = await openDb();
+    if (!db) return [];
+    try {
+      const tx = db.transaction(storeName, "readonly");
+      const store = tx.objectStore(storeName);
+      const idx = store.index("by_character");
+      const items = await runReq(idx.getAll(characterId));
+      const arr = Array.isArray(items) ? items : [];
+      if (getStoreEpoch(storeName) === startEpoch) {
+        let map = _storeCharCache.get(storeName);
+        if (!map) {
+          map = new Map();
+          _storeCharCache.set(storeName, map);
+        }
+        map.set(characterId, arr);
+      }
+      return arr;
+    } catch {
+      return [];
+    } finally {
+      if (promise && _storeCharInFlight.get(flightKey) === promise) {
+        _storeCharInFlight.delete(flightKey);
+      }
+    }
+  })();
+
+  _storeCharInFlight.set(flightKey, promise);
+  const arr = await promise;
+  return arr.slice() as T[];
+}
+
 async function getOne<T>(storeName: string, key: string): Promise<T | null> {
+  if (storeName === STORE_EMOTIONS && _emotionCache.has(key)) {
+    return (_emotionCache.get(key) ?? null) as T | null;
+  }
   const db = await openDb();
   if (!db) return null;
   try {
+    const startEpoch = getStoreEpoch(storeName);
     const tx = db.transaction(storeName, "readonly");
     const res = await runReq(tx.objectStore(storeName).get(key));
-    return (res as T | undefined) ?? null;
+    const val = (res as T | undefined) ?? null;
+    if (storeName === STORE_EMOTIONS && getStoreEpoch(storeName) === startEpoch) {
+      _emotionCache.set(key, (val as PalaceEmotionState | null) ?? null);
+    }
+    return val;
   } catch {
     return null;
   }
@@ -114,8 +196,18 @@ async function putMany<T>(storeName: string, items: T[]): Promise<void> {
   if (!db) return;
   const tx = db.transaction(storeName, "readwrite");
   const store = tx.objectStore(storeName);
-  for (const item of items) store.put(item);
+  const touchedChars = new Set<string>();
+  for (const item of items) {
+    store.put(item);
+    const cid = (item as { characterId?: unknown })?.characterId;
+    if (typeof cid === "string" && cid) touchedChars.add(cid);
+  }
   await txDone(tx);
+  if (touchedChars.size > 0) {
+    for (const cid of touchedChars) invalidatePalaceDbCache(storeName, cid);
+  } else {
+    invalidatePalaceDbCache(storeName);
+  }
 }
 
 async function deleteOne(storeName: string, id: string): Promise<void> {
@@ -124,6 +216,7 @@ async function deleteOne(storeName: string, id: string): Promise<void> {
   const tx = db.transaction(storeName, "readwrite");
   tx.objectStore(storeName).delete(id);
   await txDone(tx);
+  invalidatePalaceDbCache(storeName);
 }
 
 // ── Nodes ──
@@ -320,6 +413,7 @@ export async function replacePalaceCommunities(
   for (const item of old) store.delete(item.id);
   for (const item of communities) store.put(item);
   await txDone(tx);
+  invalidatePalaceDbCache(STORE_COMMUNITIES, characterId);
 }
 
 // ── Impressions (V3 时间金字塔印象) ──
@@ -411,4 +505,5 @@ export async function deletePalaceCharacterAll(characterId: string): Promise<voi
   for (const a of anchors) tx.objectStore(STORE_CALENDAR_ANCHORS).delete(a.id);
   tx.objectStore(STORE_EMOTIONS).delete(characterId);
   await txDone(tx);
+  for (const name of ALL_STORES) invalidatePalaceDbCache(name, characterId);
 }

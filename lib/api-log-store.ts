@@ -55,16 +55,84 @@ const QA_LOGS_KEY = "ai_phone_qa_api_logs_v1";
 registerKvMigration(API_LOGS_KEY);
 registerKvMigration(QA_LOGS_KEY);
 
+const _logsCache = new Map<string, DebugInfo[]>();
+const _entryLengthCache = new WeakMap<DebugInfo, number>();
+const _flushTimers = new Map<string, ReturnType<typeof setTimeout>>();
+let _lifecycleHooksInstalled = false;
+
+const LOG_FLUSH_DEBOUNCE_MS = 1200;
+
+function getEntryLength(entry: DebugInfo): number {
+    const cached = _entryLengthCache.get(entry);
+    if (cached !== undefined) return cached;
+    const len = JSON.stringify(entry).length;
+    _entryLengthCache.set(entry, len);
+    return len;
+}
+
+function flushLogKey(key: string): void {
+    const timer = _flushTimers.get(key);
+    if (timer !== undefined) {
+        clearTimeout(timer);
+        _flushTimers.delete(key);
+    }
+    const logs = _logsCache.get(key);
+    if (!logs) return;
+    try { kvSet(key, JSON.stringify(logs)); } catch { /* 日志失败不影响主流程 */ }
+}
+
+function flushAllPendingLogs(): void {
+    for (const key of Array.from(_flushTimers.keys())) {
+        flushLogKey(key);
+    }
+}
+
+function installLifecycleFlushHooks(): void {
+    if (_lifecycleHooksInstalled || typeof window === "undefined") return;
+    _lifecycleHooksInstalled = true;
+    window.addEventListener("pagehide", flushAllPendingLogs);
+    document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "hidden") flushAllPendingLogs();
+    });
+}
+
 function _loadLogs(key: string): DebugInfo[] {
+    const cached = _logsCache.get(key);
+    if (cached) return cached;
     try {
         const raw = typeof window !== "undefined" ? kvGet(key) : null;
-        if (!raw) return [];
+        if (!raw) {
+            const empty: DebugInfo[] = [];
+            _logsCache.set(key, empty);
+            return empty;
+        }
         const parsed: unknown = JSON.parse(raw);
-        return Array.isArray(parsed) ? parsed as DebugInfo[] : [];
-    } catch { return []; }
+        const list = Array.isArray(parsed) ? parsed as DebugInfo[] : [];
+        _logsCache.set(key, list);
+        return list;
+    } catch {
+        const empty: DebugInfo[] = [];
+        _logsCache.set(key, empty);
+        return empty;
+    }
 }
-function _saveLogs(key: string, logs: DebugInfo[]): void {
-    try { kvSet(key, JSON.stringify(logs)); } catch { /* 日志失败不影响主流程 */ }
+
+function _scheduleSaveLogs(key: string, logs: DebugInfo[]): void {
+    _logsCache.set(key, logs);
+    installLifecycleFlushHooks();
+    if (_flushTimers.has(key)) return;
+    const timer = setTimeout(() => flushLogKey(key), LOG_FLUSH_DEBOUNCE_MS);
+    _flushTimers.set(key, timer);
+}
+
+function _clearLogs(key: string): void {
+    const timer = _flushTimers.get(key);
+    if (timer !== undefined) {
+        clearTimeout(timer);
+        _flushTimers.delete(key);
+    }
+    _logsCache.set(key, []);
+    try { kvRemove(key); } catch { }
 }
 
 function truncateForLog(text: string, limit: number): string {
@@ -140,9 +208,9 @@ function trimLogsForStorage(logs: DebugInfo[], maxCount: number, maxSerializedCh
     const newestFirst: DebugInfo[] = [];
     let serializedChars = 2; // []
 
-    // 每条只序列化一次，避免超预算时反复 stringify 整个日志环造成主线程卡顿。
+    // 复用 WeakMap 单条长度缓存，避免每次写入都重复 stringify 整个日志环造成主线程卡顿。
     for (let index = candidates.length - 1; index >= 0; index -= 1) {
-        const entryChars = JSON.stringify(candidates[index]).length;
+        const entryChars = getEntryLength(candidates[index]);
         const separatorChars = newestFirst.length > 0 ? 1 : 0;
         // 最近 LATEST_FULL_LOGS 条无条件保留：用户明确要求这几条不能被体积预算挤掉，
         // 否则会出现「明明说保留完整原文，结果只剩一条」。
@@ -155,12 +223,12 @@ function trimLogsForStorage(logs: DebugInfo[], maxCount: number, maxSerializedCh
     return newestFirst.reverse();
 }
 
-export function getApiLogs(): DebugInfo[] { return _loadLogs(API_LOGS_KEY); }
-export function clearApiLogs(): void { try { kvRemove(API_LOGS_KEY); } catch { } }
+export function getApiLogs(): DebugInfo[] { return _loadLogs(API_LOGS_KEY).slice(); }
+export function clearApiLogs(): void { _clearLogs(API_LOGS_KEY); }
 
 /** 工坊专用调用记录（仅工坊 UI 读取，与底层日志完全隔离）。 */
-export function getQaApiLogs(): DebugInfo[] { return _loadLogs(QA_LOGS_KEY); }
-export function clearQaApiLogs(): void { try { kvRemove(QA_LOGS_KEY); } catch { } }
+export function getQaApiLogs(): DebugInfo[] { return _loadLogs(QA_LOGS_KEY).slice(); }
+export function clearQaApiLogs(): void { _clearLogs(QA_LOGS_KEY); }
 
 /** 追加一条调用日志（id/timestamp 自动生成、超限文本截断），超出数量/体积上限时裁掉最旧的记录。 */
 export function pushApiLog(entry: Omit<DebugInfo, "id" | "timestamp">): void {
@@ -171,15 +239,18 @@ export function pushApiLog(entry: Omit<DebugInfo, "id" | "timestamp">): void {
     const maxCount = isQa ? MAX_QA_API_LOGS : MAX_API_LOGS;
     const maxSerializedChars = isQa ? MAX_QA_LOGS_SERIALIZED_CHARS : MAX_API_LOGS_SERIALIZED_CHARS;
     try {
-        const logs = _loadLogs(key);
-        logs.push({
+        const logs = _loadLogs(key).slice();
+        const nextEntry: DebugInfo = {
             ...rawEntryForLog(entry),
             id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
             timestamp: new Date().toISOString(),
-        });
-        // 升序（最旧→最新），最新在末尾；再只让最新 LATEST_FULL_LOGS 条完整、更早省略，控制体积
-        logs.sort((a, b) => String(a.timestamp ?? "").localeCompare(String(b.timestamp ?? "")));
+        };
+        const prevTail = logs.length > 0 ? logs[logs.length - 1] : null;
+        logs.push(nextEntry);
+        if (prevTail && String(prevTail.timestamp ?? "") > nextEntry.timestamp) {
+            logs.sort((a, b) => String(a.timestamp ?? "").localeCompare(String(b.timestamp ?? "")));
+        }
         const windowed = enforceLogFullWindow(logs, LATEST_FULL_LOGS);
-        _saveLogs(key, trimLogsForStorage(windowed, maxCount, maxSerializedChars));
+        _scheduleSaveLogs(key, trimLogsForStorage(windowed, maxCount, maxSerializedChars));
     } catch { /* 日志写入失败不影响主流程 */ }
 }
