@@ -362,18 +362,63 @@ export function cancelFollowUpChainOnly(sessionId: string) {
     cancelFollowUpBailout(sessionId);
 }
 
+const IDLE_BAILOUT_REARM_DELAY_MS = 8_000;
+const IDLE_BAILOUT_BUSY_RETRY_MS = 5_000;
+const pendingIdleBailoutTimers = new Map<string, number>();
+const pendingIdleBailoutRules = new Map<string, IdleReconnectRule>();
+let idleBailoutFlushInstalled = false;
+
+function flushPendingIdleBailouts(): void {
+    if (pendingIdleBailoutRules.size === 0) return;
+    const entries = Array.from(pendingIdleBailoutRules.entries());
+    for (const [sessionId, rule] of entries) {
+        const timer = pendingIdleBailoutTimers.get(sessionId);
+        if (timer !== undefined) {
+            window.clearTimeout(timer);
+            pendingIdleBailoutTimers.delete(sessionId);
+        }
+        pendingIdleBailoutRules.delete(sessionId);
+        void armIdleReconnectBailout(rule);
+    }
+}
+
+function scheduleIdleBailoutRearm(sessionId: string, rule: IdleReconnectRule, delayMs = IDLE_BAILOUT_REARM_DELAY_MS): void {
+    if (typeof window === "undefined") return;
+    if (!idleBailoutFlushInstalled) {
+        idleBailoutFlushInstalled = true;
+        window.addEventListener("pagehide", flushPendingIdleBailouts);
+        document.addEventListener("visibilitychange", () => {
+            if (document.visibilityState === "hidden") flushPendingIdleBailouts();
+        });
+    }
+    const prev = pendingIdleBailoutTimers.get(sessionId);
+    if (prev !== undefined) window.clearTimeout(prev);
+    pendingIdleBailoutRules.set(sessionId, rule);
+    const timer = window.setTimeout(() => {
+        pendingIdleBailoutTimers.delete(sessionId);
+        const latestRule = pendingIdleBailoutRules.get(sessionId);
+        if (!latestRule) return;
+        // 前台正在生成回复时继续让位，避免与当前轮抢占主线程
+        if (isForegroundChatGenerating(sessionId) || backgroundGeneratingSessions.has(sessionId)) {
+            scheduleIdleBailoutRearm(sessionId, latestRule, IDLE_BAILOUT_BUSY_RETRY_MS);
+            return;
+        }
+        pendingIdleBailoutRules.delete(sessionId);
+        void armIdleReconnectBailout(latestRule);
+    }, delayMs);
+    pendingIdleBailoutTimers.set(sessionId, timer);
+}
+
 /** Cancel any pending follow-up for a session (called when user sends a message). */
 export function cancelFollowUp(sessionId: string) {
     clearFollowUpSchedule(sessionId);
     cancelFollowUpBailout(sessionId);
-    // 用户发了消息：冷场重连计数清零，按新周期重挂服务端预约。
-    // armIdleReconnectBailout 内部要同步 buildChatPromptMessages 重建完整 LLM 快照，
-    // 在壳(APK)下 isShellLike 放行后每次发送都会执行——若在发送的关键路径里直接跑，
-    // 微任务会在绘制前执行，造成发送那一瞬卡顿。挪到 setTimeout(宏任务) 绘制后再重挂，
-    // 既保证快照及时刷新，又不阻塞发送帧。
+    // 用户发了消息：冷场重连计数立即清零，但把服务端备用快照重建（armIdleReconnectBailout，
+    // 内部会完整跑一遍 buildChatPromptMessages）推迟到发送闲时再执行，避免在点按钮的
+    // 第 0 毫秒冻结整屏与键盘收起动画；切后台时立即刷出保证离线兜底不丢。
     const idleRule = resetIdleReconnectForSession(sessionId);
     if (idleRule) {
-        window.setTimeout(() => { void armIdleReconnectBailout({ ...idleRule, consecutiveCount: 0 }); }, 0);
+        scheduleIdleBailoutRearm(sessionId, { ...idleRule, consecutiveCount: 0 });
     }
     // If an API call is already in-flight, mark it for cancellation
     if (firingSet.has(sessionId)) {

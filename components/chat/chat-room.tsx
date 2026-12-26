@@ -353,9 +353,51 @@ const OFFLINE_LOAD_MORE_COUNT = 10;
 // 触发模型回复时提取的历史窗口条数：比可见/组装窗口留足余量，但远小于全量，
 // 配合 loadChatMessages(session.id, n) 的快速取尾路径，避免大会话全量重排卡顿。
 const CHAT_GEN_HISTORY_FETCH_LIMIT = 1500;
-// 发送后进入「组装提示词」等同步重活前让出主线程的时长：约等于软键盘收起动画时长，
-// 保证「点发送 → 键盘开始下落」这段动画先跑完，不被后续同步重活卡住。
-const KEYBOARD_DISMISS_YIELD_MS = 250;
+// 发送后进入「组装提示词」等同步重活前让出主线程：
+// 若软键盘正在收起，等待 visualViewport 恢复稳定（上限 480ms）并再留两帧让输入框顺滑落底；
+// 若软键盘本来未打开，只需两帧让发送反馈上屏，避免白等固定 250ms。
+const KEYBOARD_DISMISS_MAX_WAIT_MS = 480;
+const KEYBOARD_DISMISS_POLL_MS = 30;
+const KEYBOARD_DISMISS_OPEN_THRESHOLD_PX = 60;
+
+async function waitForKeyboardDismissAndPaint(): Promise<void> {
+    if (typeof window === "undefined" || (typeof document !== "undefined" && document.hidden)) return;
+    const waitTwoFrames = () => new Promise<void>((resolve) => {
+        window.requestAnimationFrame(() => {
+            window.requestAnimationFrame(() => resolve());
+        });
+    });
+
+    const vv = window.visualViewport;
+    const getInset = () =>
+        vv ? Math.max(0, window.innerHeight - vv.height - vv.offsetTop) : 0;
+
+    if (!vv || getInset() <= KEYBOARD_DISMISS_OPEN_THRESHOLD_PX) {
+        await waitTwoFrames();
+        return;
+    }
+
+    const start = Date.now();
+    let lastInset = getInset();
+    let stableMs = 0;
+    while (Date.now() - start < KEYBOARD_DISMISS_MAX_WAIT_MS) {
+        await bgDelay(KEYBOARD_DISMISS_POLL_MS);
+        const curInset = getInset();
+        if (curInset <= KEYBOARD_DISMISS_OPEN_THRESHOLD_PX) {
+            break;
+        }
+        if (Math.abs(curInset - lastInset) < 4) {
+            stableMs += KEYBOARD_DISMISS_POLL_MS;
+            if (stableMs >= 90 && curInset < lastInset + 4 && Date.now() - start >= 240) {
+                break;
+            }
+        } else {
+            stableMs = 0;
+            lastInset = curInset;
+        }
+    }
+    await waitTwoFrames();
+}
 
 type PendingNativeToolCall = {
     id: string;
@@ -990,13 +1032,16 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
                             // 输入框已有文字：发送输入框内容并立即触发模型回复（一次按键完成），
                             // 避免「打完字却忘记发送」；没文字时才只触发 AI 主动回复
                             if (!inputLocked && trimmed) {
-                                if (!onSendText(trimmed, { autoReply: true })) return;
-                                setInputText("");
-                                resetTextareaHeight();
-                            } else {
-                                onTriggerAIResponse();
+                                // 先收面板与失焦，让安卓键盘与输入框立刻开始下滑，再提交发送与触发回复
+                                onClosePanels();
+                                if (onSendText(trimmed, { autoReply: true })) {
+                                    setInputText("");
+                                    resetTextareaHeight();
+                                }
+                                return;
                             }
                             onClosePanels();
+                            onTriggerAIResponse();
                         }}
                     >
                         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
@@ -3839,14 +3884,8 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
         setGenerationLock(session.id);
         streamAccumRef.current = "";
         setStreamPreview(null);
-        // 先把这一帧交还给浏览器：让按钮点击反馈、输入区收起、键盘下落动画立刻开始，
-        // 再去做组装提示词/工具表这类同步重活。否则主线程被占住，浏览器这一帧画不出来，
-        // 动画只能排在重活后面 —— 体感就是"点了按钮先卡一下，然后才看到收起动画"。
-        // 让出约一个键盘收起动画时长（~250ms）再进入 loadChatMessages / 组装提示词，
-        // 确保收起动画在重活之前完整跑完。仅推迟「何时开始算」，不改任何生成逻辑。
-        if (typeof document === "undefined" || !document.hidden) {
-            await bgDelay(KEYBOARD_DISMISS_YIELD_MS);
-        }
+        // 先让出主线程并等软键盘与输入框落稳（未开键盘时仅等两帧），避免输入框悬在半空被重活定住。
+        await waitForKeyboardDismissAndPaint();
         try {
             // 主线程卡顿点修复：发送后无需对全量历史做 filter+sort，组装只用到最近一段窗口，
             // 用带 limit 的快速逆序取尾路径（loadChatMessages(session.id, n)），避免 2.8 万条级
