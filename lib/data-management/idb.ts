@@ -656,35 +656,104 @@ export async function importSource(
         onProgress?.(doneRecords, totalRecords);
         continue;
       }
-      for (let recordIndex = 0; recordIndex < storePayload.records.length; recordIndex += 1) {
+      const BATCH_SIZE = 200;
+      const records = storePayload.records;
+      for (let batchStart = 0; batchStart < records.length; batchStart += BATCH_SIZE) {
+        const batchEnd = Math.min(records.length, batchStart + BATCH_SIZE);
+        const prepared: Array<{
+          index: number;
+          key: unknown;
+          hasKey: boolean;
+          value: unknown;
+        }> = [];
+        for (let recordIndex = batchStart; recordIndex < batchEnd; recordIndex += 1) {
+          try {
+            const record = records[recordIndex];
+            const key = await deserializeValue(record.key);
+            const value = await deserializeValue(record.value, resolver);
+            const hasKey = key !== undefined && key !== null;
+            prepared.push({ index: recordIndex, key, hasKey, value });
+          } catch (error) {
+            result.errors.push(`${payload.dbName}.${storePayload.name}#${recordIndex + 1}: ${formatImportError(error)}`);
+            tick();
+          }
+        }
+        if (prepared.length === 0) continue;
+
+        let batchOk = false;
         let done: Promise<void> | null = null;
         try {
-          const record = storePayload.records[recordIndex];
-          const key = await deserializeValue(record.key);
-          const value = await deserializeValue(record.value, resolver);
-          const hasKey = key !== undefined && key !== null;
           const transaction = db.transaction(storePayload.name, "readwrite");
           done = transactionDone(transaction);
           const store = transaction.objectStore(storePayload.name);
-          const existing = hasKey ? await runRequest(store.get(key as IDBValidKey)) : undefined;
-          if (existing !== undefined && !overwrite) {
+          if (overwrite) {
+            for (const item of prepared) {
+              if (store.keyPath === null && item.hasKey) {
+                store.put(item.value, item.key as IDBValidKey);
+              } else {
+                store.put(item.value);
+              }
+            }
             await done;
-            result.skipped += 1;
-            continue;
-          }
-          if (store.keyPath === null && hasKey) {
-            await runRequest(store.put(value, key as IDBValidKey));
+            result.overwritten += prepared.length;
           } else {
-            await runRequest(store.put(value));
+            let addedInBatch = 0;
+            let skippedInBatch = 0;
+            let overwrittenInBatch = 0;
+            for (const item of prepared) {
+              const existing = item.hasKey ? await runRequest(store.get(item.key as IDBValidKey)) : undefined;
+              if (existing !== undefined) {
+                skippedInBatch += 1;
+                continue;
+              }
+              if (store.keyPath === null && item.hasKey) {
+                store.put(item.value, item.key as IDBValidKey);
+              } else {
+                store.put(item.value);
+              }
+              addedInBatch += 1;
+            }
+            await done;
+            result.added += addedInBatch;
+            result.skipped += skippedInBatch;
+            result.overwritten += overwrittenInBatch;
           }
-          await done;
-          if (existing !== undefined) result.overwritten += 1;
-          else result.added += 1;
-        } catch (error) {
+          batchOk = true;
+          doneRecords += prepared.length;
+          onProgress?.(doneRecords, totalRecords);
+        } catch {
           await done?.catch(() => undefined);
-          result.errors.push(`${payload.dbName}.${storePayload.name}#${recordIndex + 1}: ${formatImportError(error)}`);
-        } finally {
-          tick();
+        }
+
+        // 批量事务失败时（如单条主键/格式冲突）退回逐条写入，保证其余记录正常导入
+        if (!batchOk) {
+          for (const item of prepared) {
+            let singleDone: Promise<void> | null = null;
+            try {
+              const transaction = db.transaction(storePayload.name, "readwrite");
+              singleDone = transactionDone(transaction);
+              const store = transaction.objectStore(storePayload.name);
+              const existing = item.hasKey ? await runRequest(store.get(item.key as IDBValidKey)) : undefined;
+              if (existing !== undefined && !overwrite) {
+                await singleDone;
+                result.skipped += 1;
+                continue;
+              }
+              if (store.keyPath === null && item.hasKey) {
+                await runRequest(store.put(item.value, item.key as IDBValidKey));
+              } else {
+                await runRequest(store.put(item.value));
+              }
+              await singleDone;
+              if (existing !== undefined) result.overwritten += 1;
+              else result.added += 1;
+            } catch (error) {
+              await singleDone?.catch(() => undefined);
+              result.errors.push(`${payload.dbName}.${storePayload.name}#${item.index + 1}: ${formatImportError(error)}`);
+            } finally {
+              tick();
+            }
+          }
         }
       }
     }

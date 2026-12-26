@@ -167,6 +167,8 @@ interface NativeFloatCompanion {
   isNativeKeepAliveActive?(): boolean;
   isNativeBackgroundActive?(): boolean;
   commitReportedSteps?(steps: number): void;
+  peekDeliveredWakesJson?(): string;
+  ackDeliveredWakesJson?(keysJson: string): void;
   consumeDeliveredWakesJson(): string;
   clearPendingNativeTurnsBefore?(cutoffMs: number): void;
   recordMainChatTurn?(sessionId: string, role: string, text: string, ts: number): void;
@@ -398,6 +400,28 @@ export function isNativeBackgroundTakingOver(): boolean {
   } catch {
     return false;
   }
+}
+
+export function peekNativeDeliveredWakes(): { items: DeliveredNativeWake[]; supported: boolean } {
+  if (!isFloatCompanionNativeAvailable()) return { items: [], supported: false };
+  const peekFn = window.FloatCompanion?.peekDeliveredWakesJson;
+  if (typeof peekFn !== "function" || typeof window.FloatCompanion?.ackDeliveredWakesJson !== "function") {
+    return { items: [], supported: false };
+  }
+  try {
+    const raw = peekFn.call(window.FloatCompanion);
+    const arr = JSON.parse(raw);
+    return { items: Array.isArray(arr) ? arr : [], supported: true };
+  } catch {
+    return { items: [], supported: true };
+  }
+}
+
+export function ackNativeDeliveredWakes(keys: string[]): void {
+  if (!isFloatCompanionNativeAvailable() || keys.length === 0) return;
+  try {
+    window.FloatCompanion?.ackDeliveredWakesJson?.(JSON.stringify(keys));
+  } catch { /* ignore */ }
 }
 
 export function consumeNativeDeliveredWakes(): DeliveredNativeWake[] {

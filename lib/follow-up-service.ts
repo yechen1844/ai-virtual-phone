@@ -61,11 +61,14 @@ import { GENERATION_LOCK_PREFIX } from "./runtime-diagnostics";
 import { hydrateSettingsDb } from "./settings-db";
 import { loadCharacters } from "./character-storage";
 import { pushApiLog } from "./api-log-store";
+import { awaitChatDbIdle } from "./chat-db";
 import {
     appendCompanionLog,
+    ackNativeDeliveredWakes,
     clearNativeMainChatTailTurnsBefore,
     clearNativePendingTurnsBefore,
     consumeNativeDeliveredWakes,
+    peekNativeDeliveredWakes,
     getLastSharedProactiveAt,
     hasNativePendingDeliveredWakes,
     isFloatCompanionNativeAvailable,
@@ -823,8 +826,13 @@ export function reconcileNativeDeliveredWakes(): Promise<void> {
             hydrateSettingsDb(),
         ]).catch(() => undefined);
         if (!isChatStorageHydrated()) return false;
-        const delivered = consumeNativeDeliveredWakes();
+        // 新版安卓壳支持 peek + 确认落盘后 ack：避免刚切回 Float 就划掉后台导致桌宠消息丢在未落盘窗口。
+        // 旧版壳无 peek 接口时自动回退原有的 consumeNativeDeliveredWakes。
+        const peeked = peekNativeDeliveredWakes();
+        const useAckProtocol = peeked.supported;
+        const delivered = useAckProtocol ? peeked.items : consumeNativeDeliveredWakes();
         if (delivered.length === 0) return false;
+        const ackKeys: string[] = [];
 
         let consumedAny = false;
         extendScheduledOutboxGrace();
@@ -837,6 +845,8 @@ export function reconcileNativeDeliveredWakes(): Promise<void> {
 
             for (const item of delivered) {
                 consumedAny = true;
+                if (item.schedId) ackKeys.push(item.schedId);
+                else if (item.createdAt) ackKeys.push(`ts:${item.createdAt}`);
                 if (typeof item.createdAt === "number" && item.createdAt > maxDeliveredAt) {
                     maxDeliveredAt = item.createdAt;
                 }
@@ -1014,6 +1024,11 @@ export function reconcileNativeDeliveredWakes(): Promise<void> {
             }
 
             if (mutated) saveReconciledNativeIdSet(seenIds);
+            // 等本批消息的 IndexedDB 写入真正落盘后再 ack 清空安卓原生队列
+            await awaitChatDbIdle();
+            if (useAckProtocol && ackKeys.length > 0) {
+                ackNativeDeliveredWakes(ackKeys);
+            }
             // 不要在这里立刻清 pendingNativeTurns：此时到新 bundle 落盘之间还有一个重建窗口，
             // 正好有人从桌宠发下一轮时会读到不含本轮回复的旧包。只登记清理水位，
             // 等新 bundle 成功写入后再按水位清理（见 runSyncTimedWakesToNativeOnce）。

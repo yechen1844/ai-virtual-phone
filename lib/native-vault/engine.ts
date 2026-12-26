@@ -483,12 +483,16 @@ export function restoreFromNativeVault(onProgress?: NativeVaultProgress): Promis
     );
     const count = Math.max(1, allSources.length);
 
+    let lastProgressAt = 0;
     for (let idx = 0; idx < allSources.length; idx += 1) {
       const { modLabel, src } = allSources[idx];
+      const basePercent = (idx / count) * 95;
+      const spanPercent = 95 / count;
       onProgress?.({
-        percent: Math.round((idx / count) * 95),
+        percent: Math.round(basePercent),
         detail: `恢复 ${modLabel} · ${src.label}…`,
       });
+      lastProgressAt = Date.now();
       const handle = bridge.vaultReadSourceOpen!(src.sourceKey);
       if (!handle) {
         total.errors.push(`${modLabel} · ${src.label}: 本地保险箱分片缺失`);
@@ -516,8 +520,19 @@ export function restoreFromNativeVault(onProgress?: NativeVaultProgress): Promis
         total.errors.push(`${modLabel} · ${src.label}: 结构异常`);
         continue;
       }
-      for (const sourcePayload of parsed.sources) {
-        const res = await importSource(sourcePayload, true, resolver);
+      const subCount = Math.max(1, parsed.sources.length);
+      for (let sIdx = 0; sIdx < parsed.sources.length; sIdx += 1) {
+        const sourcePayload = parsed.sources[sIdx];
+        const res = await importSource(sourcePayload, true, resolver, (done, tot) => {
+          const now = Date.now();
+          if (done < tot && now - lastProgressAt < 100) return;
+          lastProgressAt = now;
+          const innerFrac = tot > 0 ? (sIdx + done / tot) / subCount : (sIdx + 1) / subCount;
+          onProgress?.({
+            percent: Math.min(95, Math.round(basePercent + innerFrac * spanPercent)),
+            detail: `恢复 ${modLabel} · ${src.label}（${done}/${tot}）`,
+          });
+        });
         total.added += res.added;
         total.skipped += res.skipped;
         total.overwritten += res.overwritten;

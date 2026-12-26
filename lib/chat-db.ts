@@ -147,8 +147,17 @@ function safeParse<T>(raw: string | null): T[] {
  * 有限次退避重试，仍失败才告警。主存储仍是 chat-storage 的内存缓存，
  * 这里的重试只是降低「强杀后丢消息」的概率。
  */
+const _activePersistWrites = new Set<Promise<void>>();
+
+/** 等待当前所有在途的聊天消息/会话 IndexedDB 写入真正落盘后再继续。 */
+export async function awaitChatDbIdle(): Promise<void> {
+    while (_activePersistWrites.size > 0) {
+        await Promise.allSettled(Array.from(_activePersistWrites));
+    }
+}
+
 function persistWithRetry(label: string, op: () => Promise<unknown>, attempts = 3): void {
-    void (async () => {
+    const task = (async () => {
         for (let attempt = 0; attempt < attempts; attempt++) {
             try {
                 await op();
@@ -166,6 +175,10 @@ function persistWithRetry(label: string, op: () => Promise<unknown>, attempts = 
             }
         }
     })();
+    _activePersistWrites.add(task);
+    void task.finally(() => {
+        _activePersistWrites.delete(task);
+    });
 }
 
 export function dbPutMessage(msg: ChatMessage): void {

@@ -461,6 +461,15 @@ class FloatCompanionBridge(
     }
 
     @JavascriptInterface
+    fun peekDeliveredWakesJson(): String =
+        FloatCompanionStore.peekDeliveredWakesJson(context)
+
+    @JavascriptInterface
+    fun ackDeliveredWakesJson(keysJson: String) {
+        FloatCompanionStore.ackDeliveredWakesJson(context, keysJson)
+    }
+
+    @JavascriptInterface
     fun consumeDeliveredWakesJson(): String =
         FloatCompanionStore.consumeDeliveredWakesJson(context)
 

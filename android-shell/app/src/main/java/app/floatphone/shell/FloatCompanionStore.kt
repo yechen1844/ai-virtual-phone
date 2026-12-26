@@ -1026,6 +1026,47 @@ object FloatCompanionStore {
     }
 
     @Synchronized
+    fun peekDeliveredWakesJson(ctx: Context): String {
+        val raw = prefs(ctx).getString(KEY_DELIVERED_WAKES_JSON, "[]") ?: "[]"
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return "[]"
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val shotPath = item.optString("screenshotPath", "")
+            if (shotPath.isNotBlank()) {
+                val dataUrl = readPetScreenshotDataUrl(shotPath)
+                if (dataUrl.isNotBlank()) {
+                    item.put("screenshotDataUrl", dataUrl)
+                }
+                item.remove("screenshotPath")
+            }
+        }
+        return arr.toString()
+    }
+
+    @Synchronized
+    fun ackDeliveredWakesJson(ctx: Context, keysJson: String) {
+        val ackArr = runCatching { JSONArray(keysJson) }.getOrNull() ?: return
+        if (ackArr.length() == 0) return
+        val ackSet = HashSet<String>()
+        for (i in 0 until ackArr.length()) {
+            val k = ackArr.optString(i, "")
+            if (k.isNotBlank()) ackSet.add(k)
+        }
+        if (ackSet.isEmpty()) return
+        val raw = prefs(ctx).getString(KEY_DELIVERED_WAKES_JSON, "[]") ?: "[]"
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return
+        val kept = JSONArray()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val sid = item.optString("schedId", "")
+            val tsKey = "ts:${item.optLong("createdAt", 0L)}"
+            val acked = (sid.isNotBlank() && ackSet.contains(sid)) || ackSet.contains(tsKey)
+            if (!acked) kept.put(item)
+        }
+        prefs(ctx).edit().putString(KEY_DELIVERED_WAKES_JSON, kept.toString()).apply()
+    }
+
+    @Synchronized
     fun consumeDeliveredWakesJson(ctx: Context): String {
         val raw = prefs(ctx).getString(KEY_DELIVERED_WAKES_JSON, "[]") ?: "[]"
         prefs(ctx).edit().putString(KEY_DELIVERED_WAKES_JSON, "[]").apply()
