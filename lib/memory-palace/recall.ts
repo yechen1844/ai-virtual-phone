@@ -241,6 +241,7 @@ function formatEmotionAndTensions(
 /** 计算一条候选记忆在所有 Sub-Spike 里的最高语义分 + 实体硬匹配加分。 */
 function scoreTextAgainstSpikes(
   spikes: string[],
+  compactQuery: string,
   spikeEmbeddings: Array<number[] | null>,
   contextEmbedding: number[] | null,
   itemText: string,
@@ -273,8 +274,7 @@ function scoreTextAgainstSpikes(
     }
   }
 
-  // 精确实体硬匹配保底
-  const compactQuery = normalizeEntityKey(spikes.join(" "));
+  // 精确实体硬匹配保底（compactQuery 由调用方在循环外预计算一次）
   let entityHits = 0;
   for (const ent of itemEntities) {
     const ek = normalizeEntityKey(ent);
@@ -282,7 +282,11 @@ function scoreTextAgainstSpikes(
   }
   if (entityHits > 0) matchedBy = "专名硬命中";
 
-  const kw = Math.max(...spikes.map((s) => keywordOverlapRatio(s, itemText)), 0);
+  let kw = 0;
+  for (let i = 0; i < spikes.length; i++) {
+    const ov = keywordOverlapRatio(spikes[i], itemText);
+    if (ov > kw) kw = ov;
+  }
   const entityBonus = entityHits > 0 ? Math.min(0.45, 0.25 + entityHits * 0.1) : 0;
   const baseScore =
     maxVec > 0
@@ -426,10 +430,12 @@ export async function buildPalaceContextBundle(
         matchedBy: string;
       }> = [];
 
+      const compactQuery = normalizeEntityKey(spikes.join(" "));
       for (const n of nodes) {
         if (recentNodeIds.has(n.id)) continue;
         const { score: rel, matchedBy } = scoreTextAgainstSpikes(
           spikes,
+          compactQuery,
           spikeEmbeddings,
           contextEmbedding,
           `${n.indexText} ${n.content}`,
@@ -452,6 +458,7 @@ export async function buildPalaceContextBundle(
       for (const b of boxes) {
         const { score: rel, matchedBy } = scoreTextAgainstSpikes(
           spikes,
+          compactQuery,
           spikeEmbeddings,
           contextEmbedding,
           `${b.title} ${b.summary}`,
@@ -476,6 +483,7 @@ export async function buildPalaceContextBundle(
         if (yesterday && d.id === yesterday.id) continue;
         const { score: rel, matchedBy } = scoreTextAgainstSpikes(
           spikes,
+          compactQuery,
           spikeEmbeddings,
           contextEmbedding,
           `${d.indexText} ${d.content}`,
@@ -497,6 +505,7 @@ export async function buildPalaceContextBundle(
       for (const c of communities) {
         const { score: rel, matchedBy } = scoreTextAgainstSpikes(
           spikes,
+          compactQuery,
           spikeEmbeddings,
           contextEmbedding,
           `${c.title} ${c.summary}`,

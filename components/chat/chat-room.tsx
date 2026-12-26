@@ -362,9 +362,38 @@ const KEYBOARD_DISMISS_OPEN_THRESHOLD_PX = 60;
 
 async function waitForKeyboardDismissAndPaint(): Promise<void> {
     if (typeof window === "undefined" || (typeof document !== "undefined" && document.hidden)) return;
+    // 若用户在等待动画帧时切后台/锁屏，rAF 会被挂起；监听 visibilitychange 立即结束等待，
+    // 并配合 Worker 定时器兜底，确保请求照常发出拿回复（绝非超时报错）。
     const waitTwoFrames = () => new Promise<void>((resolve) => {
-        window.requestAnimationFrame(() => {
-            window.requestAnimationFrame(() => resolve());
+        let settled = false;
+        let raf1 = 0;
+        let raf2 = 0;
+        let cancelFallback: () => void = () => {};
+        const finish = () => {
+            if (settled) return;
+            settled = true;
+            if (raf1) window.cancelAnimationFrame(raf1);
+            if (raf2) window.cancelAnimationFrame(raf2);
+            cancelFallback();
+            if (typeof document !== "undefined") {
+                document.removeEventListener("visibilitychange", onVis);
+            }
+            resolve();
+        };
+        const onVis = () => {
+            if (document.hidden) finish();
+        };
+        if (typeof document !== "undefined") {
+            document.addEventListener("visibilitychange", onVis);
+            if (document.hidden) { finish(); return; }
+        }
+        cancelFallback = bgSetTimeout(finish, 80);
+        raf1 = window.requestAnimationFrame(() => {
+            raf1 = 0;
+            raf2 = window.requestAnimationFrame(() => {
+                raf2 = 0;
+                finish();
+            });
         });
     });
 
@@ -381,14 +410,16 @@ async function waitForKeyboardDismissAndPaint(): Promise<void> {
     let lastInset = getInset();
     let stableMs = 0;
     while (Date.now() - start < KEYBOARD_DISMISS_MAX_WAIT_MS) {
+        if (typeof document !== "undefined" && document.hidden) return;
         await bgDelay(KEYBOARD_DISMISS_POLL_MS);
+        if (typeof document !== "undefined" && document.hidden) return;
         const curInset = getInset();
         if (curInset <= KEYBOARD_DISMISS_OPEN_THRESHOLD_PX) {
             break;
         }
         if (Math.abs(curInset - lastInset) < 4) {
             stableMs += KEYBOARD_DISMISS_POLL_MS;
-            if (stableMs >= 90 && curInset < lastInset + 4 && Date.now() - start >= 240) {
+            if (stableMs >= 90 && Date.now() - start >= 240) {
                 break;
             }
         } else {
@@ -1034,6 +1065,9 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
                             if (!inputLocked && trimmed) {
                                 // 先收面板与失焦，让安卓键盘与输入框立刻开始下滑，再提交发送与触发回复
                                 onClosePanels();
+                                if (textareaRef.current && document.activeElement === textareaRef.current) {
+                                    textareaRef.current.blur();
+                                }
                                 if (onSendText(trimmed, { autoReply: true })) {
                                     setInputText("");
                                     resetTextareaHeight();
@@ -1940,10 +1974,12 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
         const nextHasMore = allMsgs.length > INITIAL_LOAD;
         hasMoreRef.current = nextHasMore;
         setHasMore(nextHasMore);
+        let cancelled = false;
         const charIds = session.isGroup && session.participantIds
             ? session.participantIds
             : [session.contactId];
         Promise.all(charIds.map(id => prewarmStickerCache(id))).then(() => {
+            if (cancelled) return;
             setStickerReady(true);
             needsInitialScrollRef.current = true;
             prevMsgCountRef.current = 0;
@@ -1996,6 +2032,9 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
             kvRemove(pendingKey);
             void runManagedGeneration({ history: msgs, onDecline: triggerReply });
         }
+        return () => {
+            cancelled = true;
+        };
     }, [session.id]);
 
     const needsInitialScrollRef = useRef(true);
@@ -2854,23 +2893,23 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
     };
 
     // ── Toast helper ──
-    const clearChatToast = () => {
+    const clearChatToast = useCallback(() => {
         clearTimeout(chatToastTimer.current);
         setChatToast(null);
-    };
+    }, []);
 
-    const showChatToast = (text: string, duration = 2000) => {
+    const showChatToast = useCallback((text: string, duration = 2000) => {
         clearTimeout(chatToastTimer.current);
         setChatToast(text);
         if (duration > 0) {
             chatToastTimer.current = setTimeout(() => setChatToast(null), duration);
         }
-    };
+    }, []);
 
-    const showPersistentChatToast = (text: string) => {
+    const showPersistentChatToast = useCallback((text: string) => {
         clearTimeout(chatToastTimer.current);
         setChatToast(text);
-    };
+    }, []);
 
     /**
      * 诊断提示：手机端看不到 console，静默失败必须留在聊天里才能事后定位。
@@ -3014,7 +3053,7 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
     }, []);
 
     // ── Music Card Click-to-Play ──
-    const handleMusicCardPlay = async (title: string, artist?: string) => {
+    const handleMusicCardPlay = useCallback(async (title: string, artist?: string) => {
         const musicBridge = getMusicControlBridge();
         if (!musicBridge) { showChatToast("音乐播放器未就绪"); return; }
         showPersistentChatToast("加载音乐中...");
@@ -3046,7 +3085,7 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
         } catch {
             showChatToast("没有找到该音乐哦~");
         }
-    };
+    }, [clearChatToast, showChatToast, showPersistentChatToast]);
 
     // Helper: Split AI response by \n\n into multiple messages (online chat mode)
     // Uses shared parseAIResponse for rich-media support.
@@ -3368,7 +3407,8 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                 memoryContent: pending.pendingRequest.content,
                 memoryReason: pending.pendingRequest.reason,
                 memoryImportance: pending.pendingRequest.importance,
-                // scope / action / code / room 必须随待确认请求一起保存，确认时还原完整意图
+                // characterId / scope / action / code / room 必须随待确认请求一起保存，确认时还原完整意图
+                memoryCharacterId: pending.pendingRequest.characterId,
                 memoryScope: pending.pendingRequest.scope,
                 memoryAction: pending.pendingRequest.action,
                 memoryCode: pending.pendingRequest.code,
@@ -3403,7 +3443,7 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
         const request: MemoryWriteRequest = {
             capabilityId: "memory_write",
             sessionId: session.id,
-            characterId: session.contactId,
+            characterId: msg.mediaData?.memoryCharacterId || session.contactId,
             content: msg.mediaData?.memoryContent || msg.content,
             importance: msg.mediaData?.memoryImportance ?? 0.8,
             ...(msg.mediaData?.memoryReason ? { reason: msg.mediaData.memoryReason } : {}),

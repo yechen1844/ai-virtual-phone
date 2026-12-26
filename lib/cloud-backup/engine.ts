@@ -1,4 +1,5 @@
 import { buildSingleSourcePayload, getBackupModules } from "../data-management/backup";
+import { invalidateRuntimeCachesAfterDataChange } from "../data-management/cache-reset";
 import { importSource } from "../data-management/idb";
 import { createMediaCollector, utf8Bytes, type MediaResolver } from "../data-management/serializers";
 import type { DataModuleId, ModulePayload } from "../data-management/types";
@@ -987,6 +988,7 @@ async function restoreFromCloudManifestInternal(
   if (invalidMedia.size > 0) {
     total.errors.push(`${invalidMedia.size} 个媒体对象缺失或损坏，部分图片/文件可能丢失`);
   }
+  invalidateRuntimeCachesAfterDataChange();
   onProgress({ percent: 100, detail: "完成" });
   return total;
 }

@@ -123,6 +123,72 @@ export function invalidatePalaceDbCache(storeName?: string, characterId?: string
   }
 }
 
+function compareStrAsc(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function compareStrDesc(a: string, b: string): number {
+  return a > b ? -1 : a < b ? 1 : 0;
+}
+
+function normalizeAndSortStoreItems(storeName: string, items: unknown[]): unknown[] {
+  if (storeName === STORE_NODES) {
+    const dirty: PalaceNode[] = [];
+    const normalized = (items as PalaceNode[]).map((n) => {
+      if (!n.tags?.includes("核心归档")) return n;
+      const match = ARCHIVE_REASON_SUFFIX_RE.exec(n.content || "");
+      const hasPrefixIdx = ARCHIVE_INDEX_PREFIX_RE.test(n.indexText || "");
+      const hasNoisyKw = Array.isArray(n.keywords) && n.keywords.includes("归档");
+      if (!match && !hasPrefixIdx && !hasNoisyKw) return n;
+
+      const cleanedContent = match ? n.content.replace(ARCHIVE_REASON_SUFFIX_RE, "").trim() : n.content;
+      const cleanedReason = n.archiveReason || match?.[1]?.trim() || undefined;
+      const cleanedIndex = hasPrefixIdx
+        ? n.indexText.replace(ARCHIVE_INDEX_PREFIX_RE, "").trim().slice(0, 120)
+        : n.indexText;
+      const cleanedKeywords = hasNoisyKw
+        ? n.keywords.filter(
+            (k) => k !== "归档" && k !== "self_notes" && k !== "user" && k !== "self" && k !== "bond" && k !== "shared_jokes",
+          )
+        : n.keywords;
+      const next: PalaceNode = {
+        ...n,
+        content: cleanedContent,
+        indexText: cleanedIndex,
+        keywords: cleanedKeywords,
+        ...(cleanedReason ? { archiveReason: cleanedReason } : {}),
+      };
+      dirty.push(next);
+      return next;
+    });
+    if (dirty.length > 0) {
+      void putMany(STORE_NODES, dirty).catch(() => {});
+    }
+    return normalized.sort((a, b) => compareStrAsc(a.timestamp, b.timestamp));
+  }
+  if (storeName === STORE_BOXES) {
+    return (items as PalaceEventBox[]).slice().sort((a, b) => compareStrDesc(a.lastActiveAt, b.lastActiveAt));
+  }
+  if (storeName === STORE_STATES || storeName === STORE_TENSIONS || storeName === STORE_COMMUNITIES) {
+    return (items as Array<{ updatedAt: string }>).slice().sort((a, b) => compareStrDesc(a.updatedAt, b.updatedAt));
+  }
+  if (storeName === STORE_DAILIES) {
+    return (items as PalaceDaily[]).slice().sort((a, b) => compareStrAsc(a.date, b.date));
+  }
+  if (storeName === STORE_DIGEST_REPORTS || storeName === STORE_CORE_SNAPSHOTS) {
+    return (items as Array<{ createdAt: string }>).slice().sort((a, b) => compareStrDesc(a.createdAt, b.createdAt));
+  }
+  if (storeName === STORE_IMPRESSIONS) {
+    return (items as PalaceImpression[])
+      .slice()
+      .sort((a, b) => compareStrAsc(a.periodStart, b.periodStart) || compareStrAsc(a.periodEnd, b.periodEnd));
+  }
+  if (storeName === STORE_CALENDAR_ANCHORS) {
+    return (items as PalaceCalendarAnchor[]).slice().sort((a, b) => compareStrAsc(a.monthDay, b.monthDay));
+  }
+  return items;
+}
+
 async function getAllByChar<T>(storeName: string, characterId: string): Promise<T[]> {
   if (!characterId) return [];
   const cachedMap = _storeCharCache.get(storeName);
@@ -146,7 +212,7 @@ async function getAllByChar<T>(storeName: string, characterId: string): Promise<
       const store = tx.objectStore(storeName);
       const idx = store.index("by_character");
       const items = await runReq(idx.getAll(characterId));
-      const arr = Array.isArray(items) ? items : [];
+      const arr = Array.isArray(items) ? normalizeAndSortStoreItems(storeName, items) : [];
       if (getStoreEpoch(storeName) === startEpoch) {
         let map = _storeCharCache.get(storeName);
         if (!map) {
@@ -224,39 +290,7 @@ const ARCHIVE_REASON_SUFFIX_RE = /（归档原因：([^）]+)）\s*$/;
 const ARCHIVE_INDEX_PREFIX_RE = /^核心归档\s+(?:self_notes|user|self|bond|shared_jokes)\s+/;
 
 export async function loadPalaceNodes(characterId: string): Promise<PalaceNode[]> {
-  const list = await getAllByChar<PalaceNode>(STORE_NODES, characterId);
-  const dirty: PalaceNode[] = [];
-  const normalized = list.map((n) => {
-    if (!n.tags?.includes("核心归档")) return n;
-    const match = ARCHIVE_REASON_SUFFIX_RE.exec(n.content || "");
-    const hasPrefixIdx = ARCHIVE_INDEX_PREFIX_RE.test(n.indexText || "");
-    const hasNoisyKw = Array.isArray(n.keywords) && n.keywords.includes("归档");
-    if (!match && !hasPrefixIdx && !hasNoisyKw) return n;
-
-    const cleanedContent = match ? n.content.replace(ARCHIVE_REASON_SUFFIX_RE, "").trim() : n.content;
-    const cleanedReason = n.archiveReason || match?.[1]?.trim() || undefined;
-    const cleanedIndex = hasPrefixIdx
-      ? n.indexText.replace(ARCHIVE_INDEX_PREFIX_RE, "").trim().slice(0, 120)
-      : n.indexText;
-    const cleanedKeywords = hasNoisyKw
-      ? n.keywords.filter(
-          (k) => k !== "归档" && k !== "self_notes" && k !== "user" && k !== "self" && k !== "bond" && k !== "shared_jokes",
-        )
-      : n.keywords;
-    const next: PalaceNode = {
-      ...n,
-      content: cleanedContent,
-      indexText: cleanedIndex,
-      keywords: cleanedKeywords,
-      ...(cleanedReason ? { archiveReason: cleanedReason } : {}),
-    };
-    dirty.push(next);
-    return next;
-  });
-  if (dirty.length > 0) {
-    void putMany(STORE_NODES, dirty).catch(() => {});
-  }
-  return normalized.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+  return getAllByChar<PalaceNode>(STORE_NODES, characterId);
 }
 export const savePalaceNode = (node: PalaceNode) => putMany(STORE_NODES, [node]);
 export const savePalaceNodes = (nodes: PalaceNode[]) => putMany(STORE_NODES, nodes);
@@ -264,8 +298,7 @@ export const deletePalaceNode = (id: string) => deleteOne(STORE_NODES, id);
 
 // ── EventBoxes ──
 export async function loadPalaceBoxes(characterId: string): Promise<PalaceEventBox[]> {
-  const list = await getAllByChar<PalaceEventBox>(STORE_BOXES, characterId);
-  return list.sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt));
+  return getAllByChar<PalaceEventBox>(STORE_BOXES, characterId);
 }
 export const savePalaceBox = (box: PalaceEventBox) => putMany(STORE_BOXES, [box]);
 export const savePalaceBoxes = (boxes: PalaceEventBox[]) => putMany(STORE_BOXES, boxes);
@@ -273,8 +306,7 @@ export const deletePalaceBox = (id: string) => deleteOne(STORE_BOXES, id);
 
 // ── Temporal States ──
 export async function loadPalaceStates(characterId: string): Promise<PalaceStateItem[]> {
-  const list = await getAllByChar<PalaceStateItem>(STORE_STATES, characterId);
-  return list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  return getAllByChar<PalaceStateItem>(STORE_STATES, characterId);
 }
 export const savePalaceState = (item: PalaceStateItem) => putMany(STORE_STATES, [item]);
 export const savePalaceStates = (items: PalaceStateItem[]) => putMany(STORE_STATES, items);
@@ -364,8 +396,7 @@ export const deletePalacePlate = (id: string) => deleteOne(STORE_PLATES, id);
 
 // ── Dailies ──
 export async function loadPalaceDailies(characterId: string): Promise<PalaceDaily[]> {
-  const list = await getAllByChar<PalaceDaily>(STORE_DAILIES, characterId);
-  return list.sort((a, b) => a.date.localeCompare(b.date));
+  return getAllByChar<PalaceDaily>(STORE_DAILIES, characterId);
 }
 export const getPalaceDaily = (characterId: string, date: string) =>
   getOne<PalaceDaily>(STORE_DAILIES, `pday_${characterId}_${date.replace(/-/g, "")}`);
@@ -374,8 +405,7 @@ export const deletePalaceDaily = (id: string) => deleteOne(STORE_DAILIES, id);
 
 // ── Tensions (Attic & Windowsill) ──
 export async function loadPalaceTensions(characterId: string): Promise<PalaceTensionItem[]> {
-  const list = await getAllByChar<PalaceTensionItem>(STORE_TENSIONS, characterId);
-  return list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  return getAllByChar<PalaceTensionItem>(STORE_TENSIONS, characterId);
 }
 export const savePalaceTension = (item: PalaceTensionItem) => putMany(STORE_TENSIONS, [item]);
 export const savePalaceTensions = (items: PalaceTensionItem[]) => putMany(STORE_TENSIONS, items);
@@ -388,16 +418,14 @@ export const savePalaceEmotion = (emotion: PalaceEmotionState) => putMany(STORE_
 
 // ── Digest Reports (Phase 2) ──
 export async function loadPalaceDigestReports(characterId: string): Promise<PalaceDigestReport[]> {
-  const list = await getAllByChar<PalaceDigestReport>(STORE_DIGEST_REPORTS, characterId);
-  return list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return getAllByChar<PalaceDigestReport>(STORE_DIGEST_REPORTS, characterId);
 }
 export const savePalaceDigestReport = (report: PalaceDigestReport) =>
   putMany(STORE_DIGEST_REPORTS, [report]);
 
 // ── Communities (Phase 2) ──
 export async function loadPalaceCommunities(characterId: string): Promise<PalaceCommunity[]> {
-  const list = await getAllByChar<PalaceCommunity>(STORE_COMMUNITIES, characterId);
-  return list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  return getAllByChar<PalaceCommunity>(STORE_COMMUNITIES, characterId);
 }
 export const savePalaceCommunities = (communities: PalaceCommunity[]) =>
   putMany(STORE_COMMUNITIES, communities);
@@ -418,8 +446,7 @@ export async function replacePalaceCommunities(
 
 // ── Impressions (V3 时间金字塔印象) ──
 export async function loadPalaceImpressions(characterId: string): Promise<PalaceImpression[]> {
-  const list = await getAllByChar<PalaceImpression>(STORE_IMPRESSIONS, characterId);
-  return list.sort((a, b) => a.periodStart.localeCompare(b.periodStart) || a.periodEnd.localeCompare(b.periodEnd));
+  return getAllByChar<PalaceImpression>(STORE_IMPRESSIONS, characterId);
 }
 export const savePalaceImpression = (item: PalaceImpression) => putMany(STORE_IMPRESSIONS, [item]);
 export const savePalaceImpressions = (items: PalaceImpression[]) => putMany(STORE_IMPRESSIONS, items);
@@ -427,16 +454,14 @@ export const deletePalaceImpression = (id: string) => deleteOne(STORE_IMPRESSION
 
 // ── Core Snapshots (V3 核心版本快照与回滚) ──
 export async function loadPalaceCoreSnapshots(characterId: string): Promise<PalaceCoreSnapshot[]> {
-  const list = await getAllByChar<PalaceCoreSnapshot>(STORE_CORE_SNAPSHOTS, characterId);
-  return list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return getAllByChar<PalaceCoreSnapshot>(STORE_CORE_SNAPSHOTS, characterId);
 }
 export const savePalaceCoreSnapshot = (snap: PalaceCoreSnapshot) => putMany(STORE_CORE_SNAPSHOTS, [snap]);
 export const deletePalaceCoreSnapshot = (id: string) => deleteOne(STORE_CORE_SNAPSHOTS, id);
 
 // ── Calendar Anchors (V3 日历循环锚点/纪念日) ──
 export async function loadPalaceCalendarAnchors(characterId: string): Promise<PalaceCalendarAnchor[]> {
-  const list = await getAllByChar<PalaceCalendarAnchor>(STORE_CALENDAR_ANCHORS, characterId);
-  return list.sort((a, b) => a.monthDay.localeCompare(b.monthDay));
+  return getAllByChar<PalaceCalendarAnchor>(STORE_CALENDAR_ANCHORS, characterId);
 }
 export const savePalaceCalendarAnchor = (anchor: PalaceCalendarAnchor) => putMany(STORE_CALENDAR_ANCHORS, [anchor]);
 export const savePalaceCalendarAnchors = (anchors: PalaceCalendarAnchor[]) => putMany(STORE_CALENDAR_ANCHORS, anchors);

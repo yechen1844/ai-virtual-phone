@@ -180,12 +180,31 @@ function preserveCustomAppPresetPrompts(fresh: PresetConfig, previous: PresetCon
 
 // --- Presets ──────────────────────────────────────────
 
+let _cleanedPresetsRef: PresetConfig[] | null = null;
+let _cleanedPresetsResult: PresetConfig[] | null = null;
+
+export function invalidatePresetsRuntimeCache(): void {
+    _cleanedPresetsRef = null;
+    _cleanedPresetsResult = null;
+}
+
 export function loadPresets(): PresetConfig[] {
     if (typeof window === "undefined") return [];
     try {
         const cachedPresets = readPresetsCache();
+        // 引用未变时直接复用已清洗/补齐结果，避免每次读取都做两次整套 JSON.stringify 对比
+        if (_cleanedPresetsRef === cachedPresets && _cleanedPresetsResult) {
+            return _cleanedPresetsResult;
+        }
         const presets: PresetConfig[] = cachedPresets.map(stripDeprecatedPresetFields);
-        let shouldPersistCleanup = JSON.stringify(cachedPresets) !== JSON.stringify(presets);
+        let shouldPersistCleanup = false;
+        for (let i = 0; i < cachedPresets.length; i += 1) {
+            const raw = cachedPresets[i] as PresetConfig & { fold_tags?: unknown; featureTag?: unknown; followUpOnly?: unknown };
+            if ("fold_tags" in raw || raw.featureTag !== undefined || raw.followUpOnly !== undefined) {
+                shouldPersistCleanup = true;
+                break;
+            }
+        }
 
         // Ensure built-in preset exists and is up-to-date
         const existingBuiltin = presets.find(p => p.builtIn);
@@ -218,6 +237,8 @@ export function loadPresets(): PresetConfig[] {
             }
         }
 
+        _cleanedPresetsRef = readPresetsCache();
+        _cleanedPresetsResult = presets;
         return presets;
     } catch {
         return [];
@@ -284,6 +305,7 @@ function normalizePresetPromptScope(prompt: Prompt): Prompt {
 
 export function savePresets(presets: PresetConfig[]): void {
     if (typeof window === "undefined") return;
+    invalidatePresetsRuntimeCache();
     writePresetsCache(presets.map(stripDeprecatedPresetFields));
     // 统一变更通知：预设管理器直接编辑保存此前不发事件，挂载中的聊天页（流式预览
     // 标签配置等）拿不到新配置，最终清洗按新预设、预览按旧预设。监听方刷新是幂等的。
@@ -292,6 +314,7 @@ export function savePresets(presets: PresetConfig[]): void {
 
 export async function savePresetsAsync(presets: PresetConfig[]): Promise<void> {
     if (typeof window === "undefined") return;
+    invalidatePresetsRuntimeCache();
     await writePresetsCacheAsync(presets.map(stripDeprecatedPresetFields));
     window.dispatchEvent(new CustomEvent("settings-presets-updated"));
 }

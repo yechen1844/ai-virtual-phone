@@ -1,6 +1,7 @@
 import JSZip from "jszip";
 import { downloadFile, type DownloadFileOptions } from "../download-utils";
 import { sha256BlobHex } from "../sha256-stream";
+import { invalidateRuntimeCachesAfterDataChange } from "./cache-reset";
 import { CLOUD_CREDENTIAL_KV_KEYS, DATA_MODULES } from "./modules";
 import { clearSource, exportSource, importSource, inspectSource } from "./idb";
 import { createMediaCollector, estimateValueBytes, utf8Bytes, type MediaCollector, type MediaResolver } from "./serializers";
@@ -501,6 +502,7 @@ export async function downloadBackupBlob(blob: Blob, manifest: BackupManifest, o
 }
 
 export async function importBackupBlob(blob: Blob, moduleIds?: DataModuleId[], options: ImportOptions = {}): Promise<ImportResult> {
+  invalidateRuntimeCachesAfterDataChange();
   const zip = await JSZip.loadAsync(blob);
   const manifestFile = zip.file("manifest.json");
   if (!manifestFile) throw new Error("备份文件缺少 manifest.json");
@@ -552,10 +554,12 @@ export async function importBackupBlob(blob: Blob, moduleIds?: DataModuleId[], o
     total.errors.push(`${invalidMedia.size} 个媒体对象缺失或损坏，部分图片/文件可能丢失`);
   }
 
+  invalidateRuntimeCachesAfterDataChange();
   return total;
 }
 
 export async function clearModules(moduleIds: DataModuleId[]): Promise<ClearResult> {
+  invalidateRuntimeCachesAfterDataChange();
   const selected = getSelectedModules(moduleIds);
   const total: ClearResult = { removed: 0, errors: [] };
 
@@ -567,5 +571,6 @@ export async function clearModules(moduleIds: DataModuleId[]): Promise<ClearResu
     }
   }
 
+  invalidateRuntimeCachesAfterDataChange();
   return total;
 }

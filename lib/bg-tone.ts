@@ -84,8 +84,14 @@ function firstGradientColor(backgroundImage: string): CssColor | null {
   return gradient ? parseCssColor(gradient) : null;
 }
 
-/** 采样图片上部 40% 区域（状态栏所在位置）的平均颜色。 */
+const _sampledImageColorCache = new Map<string, RgbColor | null>();
+const MAX_SAMPLED_COLOR_CACHE = 48;
+
+/** 采样图片上部 40% 区域（状态栏所在位置）的平均颜色（按 URL 缓存避免重复解码画布）。 */
 function sampleImageColor(url: string): Promise<RgbColor | null> {
+  if (_sampledImageColorCache.has(url)) {
+    return Promise.resolve(_sampledImageColorCache.get(url) ?? null);
+  }
   return new Promise((resolve) => {
     const img = new Image();
     img.crossOrigin = "anonymous";
@@ -116,7 +122,13 @@ function sampleImageColor(url: string): Promise<RgbColor | null> {
         blue += (data[i + 2] * alpha) + (255 * (1 - alpha));
         weight += 1;
       }
-      resolve(weight > 0 ? { r: red / weight, g: green / weight, b: blue / weight } : null);
+      const color = weight > 0 ? { r: red / weight, g: green / weight, b: blue / weight } : null;
+      if (_sampledImageColorCache.size >= MAX_SAMPLED_COLOR_CACHE) {
+        const oldest = _sampledImageColorCache.keys().next().value;
+        if (oldest !== undefined) _sampledImageColorCache.delete(oldest);
+      }
+      _sampledImageColorCache.set(url, color);
+      resolve(color);
     };
     img.onerror = () => resolve(null);
     img.src = url;
@@ -196,8 +208,15 @@ function findBgElements(shell: HTMLElement, activeApp: string | null): HTMLEleme
     const elements = Array.from(shell.querySelectorAll(sel)) as HTMLElement[];
     for (const el of elements) {
       const style = getComputedStyle(el);
-      const visible = style.display !== "none" && style.visibility !== "hidden" && el.getClientRects().length > 0;
-      if (visible && !found.includes(el)) found.push(el);
+      if (style.display === "none" || style.visibility === "hidden") continue;
+      if (el.getClientRects().length === 0) continue;
+      if (!found.includes(el)) {
+        found.push(el);
+        // 只需首个可见最高优先级元素即可，避免对全页剩余节点连续触发 getClientRects
+        if (sel === '[class*="session-"]' || sel === '.qa-app-shell' || sel === '.reading-app-surface') {
+          return found;
+        }
+      }
     }
   }
   return found;

@@ -3,7 +3,7 @@
 // 聊天引擎（整段/流式/原生工具）与 simpleLLMCall（记忆总结、朋友圈、日历等
 // 通用 LLM 调用）共用这份日志，统一在「底层调用大模型日志」面板查看。
 
-import { kvGet, kvSet, kvRemove, registerKvMigration } from "./kv-db";
+import { isKvHydrated, kvGet, kvSet, kvRemove, registerKvMigration } from "./kv-db";
 
 export type DebugInfo = {
     id: string;
@@ -96,29 +96,39 @@ function installLifecycleFlushHooks(): void {
     });
 }
 
+/** 清理内存日志缓存并取消挂起的延迟落盘（导入/恢复/清理数据时调用，防止旧日志反写覆盖）。 */
+export function invalidateApiLogsCache(): void {
+    for (const timer of _flushTimers.values()) {
+        clearTimeout(timer);
+    }
+    _flushTimers.clear();
+    _logsCache.clear();
+}
+
 function _loadLogs(key: string): DebugInfo[] {
-    const cached = _logsCache.get(key);
+    const hydrated = isKvHydrated();
+    const cached = hydrated ? _logsCache.get(key) : undefined;
     if (cached) return cached;
     try {
         const raw = typeof window !== "undefined" ? kvGet(key) : null;
         if (!raw) {
             const empty: DebugInfo[] = [];
-            _logsCache.set(key, empty);
+            if (hydrated) _logsCache.set(key, empty);
             return empty;
         }
         const parsed: unknown = JSON.parse(raw);
         const list = Array.isArray(parsed) ? parsed as DebugInfo[] : [];
-        _logsCache.set(key, list);
+        if (hydrated) _logsCache.set(key, list);
         return list;
     } catch {
         const empty: DebugInfo[] = [];
-        _logsCache.set(key, empty);
+        if (hydrated) _logsCache.set(key, empty);
         return empty;
     }
 }
 
 function _scheduleSaveLogs(key: string, logs: DebugInfo[]): void {
-    _logsCache.set(key, logs);
+    if (isKvHydrated()) _logsCache.set(key, logs);
     installLifecycleFlushHooks();
     if (_flushTimers.has(key)) return;
     const timer = setTimeout(() => flushLogKey(key), LOG_FLUSH_DEBOUNCE_MS);

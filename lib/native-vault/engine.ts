@@ -7,6 +7,7 @@ import {
   getBackupModules,
   isModulePayload,
 } from "../data-management/backup";
+import { invalidateRuntimeCachesAfterDataChange } from "../data-management/cache-reset";
 import { exportSource, importSource } from "../data-management/idb";
 import {
   createMediaCollector,
@@ -437,6 +438,7 @@ export function runNativeVaultBackup(options: {
  */
 export function restoreFromNativeVault(onProgress?: NativeVaultProgress): Promise<ImportResult> {
   return withVaultLock(async () => {
+    invalidateRuntimeCachesAfterDataChange();
     const bridge = getBridge();
     if (!bridge || !isNativeVaultAvailable()) {
       throw new Error("当前环境不支持安卓本地保险箱");
@@ -543,6 +545,7 @@ export function restoreFromNativeVault(onProgress?: NativeVaultProgress): Promis
     if (invalidMedia.size > 0) {
       total.errors.push(`${invalidMedia.size} 个本地媒体文件校验失败`);
     }
+    invalidateRuntimeCachesAfterDataChange();
     onProgress?.({ percent: 100, detail: "恢复完成" });
     return total;
   });

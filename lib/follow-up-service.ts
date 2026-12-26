@@ -365,24 +365,29 @@ export function cancelFollowUpChainOnly(sessionId: string) {
 const IDLE_BAILOUT_REARM_DELAY_MS = 8_000;
 const IDLE_BAILOUT_BUSY_RETRY_MS = 5_000;
 const pendingIdleBailoutTimers = new Map<string, number>();
-const pendingIdleBailoutRules = new Map<string, IdleReconnectRule>();
 let idleBailoutFlushInstalled = false;
 
+function getLatestIdleRuleForSession(sessionId: string): IdleReconnectRule | null {
+    return loadIdleReconnectRules().find((item) => item.sessionId === sessionId) ?? null;
+}
+
 function flushPendingIdleBailouts(): void {
-    if (pendingIdleBailoutRules.size === 0) return;
-    const entries = Array.from(pendingIdleBailoutRules.entries());
-    for (const [sessionId, rule] of entries) {
+    if (pendingIdleBailoutTimers.size === 0) return;
+    const sessionIds = Array.from(pendingIdleBailoutTimers.keys());
+    for (const sessionId of sessionIds) {
         const timer = pendingIdleBailoutTimers.get(sessionId);
         if (timer !== undefined) {
             window.clearTimeout(timer);
             pendingIdleBailoutTimers.delete(sessionId);
         }
-        pendingIdleBailoutRules.delete(sessionId);
-        void armIdleReconnectBailout(rule);
+        const latestRule = getLatestIdleRuleForSession(sessionId);
+        if (latestRule) {
+            void armIdleReconnectBailout(latestRule);
+        }
     }
 }
 
-function scheduleIdleBailoutRearm(sessionId: string, rule: IdleReconnectRule, delayMs = IDLE_BAILOUT_REARM_DELAY_MS): void {
+function scheduleIdleBailoutRearm(sessionId: string, delayMs = IDLE_BAILOUT_REARM_DELAY_MS): void {
     if (typeof window === "undefined") return;
     if (!idleBailoutFlushInstalled) {
         idleBailoutFlushInstalled = true;
@@ -393,17 +398,15 @@ function scheduleIdleBailoutRearm(sessionId: string, rule: IdleReconnectRule, de
     }
     const prev = pendingIdleBailoutTimers.get(sessionId);
     if (prev !== undefined) window.clearTimeout(prev);
-    pendingIdleBailoutRules.set(sessionId, rule);
     const timer = window.setTimeout(() => {
         pendingIdleBailoutTimers.delete(sessionId);
-        const latestRule = pendingIdleBailoutRules.get(sessionId);
+        const latestRule = getLatestIdleRuleForSession(sessionId);
         if (!latestRule) return;
         // 前台正在生成回复时继续让位，避免与当前轮抢占主线程
         if (isForegroundChatGenerating(sessionId) || backgroundGeneratingSessions.has(sessionId)) {
-            scheduleIdleBailoutRearm(sessionId, latestRule, IDLE_BAILOUT_BUSY_RETRY_MS);
+            scheduleIdleBailoutRearm(sessionId, IDLE_BAILOUT_BUSY_RETRY_MS);
             return;
         }
-        pendingIdleBailoutRules.delete(sessionId);
         void armIdleReconnectBailout(latestRule);
     }, delayMs);
     pendingIdleBailoutTimers.set(sessionId, timer);
@@ -415,10 +418,10 @@ export function cancelFollowUp(sessionId: string) {
     cancelFollowUpBailout(sessionId);
     // 用户发了消息：冷场重连计数立即清零，但把服务端备用快照重建（armIdleReconnectBailout，
     // 内部会完整跑一遍 buildChatPromptMessages）推迟到发送闲时再执行，避免在点按钮的
-    // 第 0 毫秒冻结整屏与键盘收起动画；切后台时立即刷出保证离线兜底不丢。
+    // 第 0 毫秒冻结整屏与键盘收起动画；到期或切后台时重新读取最新规则，防止复活已删/已改规则。
     const idleRule = resetIdleReconnectForSession(sessionId);
     if (idleRule) {
-        scheduleIdleBailoutRearm(sessionId, { ...idleRule, consecutiveCount: 0 });
+        scheduleIdleBailoutRearm(sessionId);
     }
     // If an API call is already in-flight, mark it for cancellation
     if (firingSet.has(sessionId)) {

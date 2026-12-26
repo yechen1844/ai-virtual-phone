@@ -222,6 +222,7 @@ export type ChatMessage = {
         memoryImportance?: number;// 记忆写入重要性
         // 写入目标（必须随待确认请求一起保存，否则用户点确认后会丢失，一律落回 float 长期记忆）
         memoryScope?: "event" | "core" | "long_term";
+        memoryCharacterId?: string;
         memoryAction?: "add" | "update" | "archive";
         memoryCode?: string;
         memoryRoom?: "self_notes" | "user" | "self" | "bond" | "shared_jokes";
@@ -377,7 +378,7 @@ export function getChatMessagePreview(msg: ChatMessage): string {
     if (isMovieDiscussMessage(msg)) return "";
 
     const userName = (() => { try { return resolveUserIdentity()?.name; } catch { return undefined; } })();
-    const toYou = (text: string) => userName ? text.replace(new RegExp(userName, "g"), "你") : text;
+    const toYou = (text: string) => userName ? text.replaceAll(userName, "你") : text;
 
     // Retracted: "你/对方撤回了一条消息"
     if (msg.isRetracted) return (msg.role === "user" ? "你" : "对方") + "撤回了一条消息";

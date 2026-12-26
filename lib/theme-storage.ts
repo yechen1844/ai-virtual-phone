@@ -80,17 +80,35 @@ function runTransactionDone(transaction: IDBTransaction): Promise<void> {
 let _sharedThemeDb: IDBDatabase | null = null;
 let _sharedThemeDbPromise: Promise<IDBDatabase | null> | null = null;
 
-// 轻量 LRU 内存缓存（避免聊天室/表情包面板/管理页每次重读同一批 Base64）
+// 轻量 LRU 内存缓存：同时限制条数（300）与总字符体积（~24MB），防止大图/GIF 占满手机内存
 const MAX_ASSET_URL_CACHE = 300;
+const MAX_ASSET_URL_CACHE_CHARS = 24 * 1024 * 1024;
+const MAX_SINGLE_CACHED_ASSET_CHARS = 2 * 1024 * 1024;
 const _assetUrlCache = new Map<string, string>();
+let _assetUrlCacheChars = 0;
+
+function deleteCachedAssetUrl(id: string): void {
+  const prev = _assetUrlCache.get(id);
+  if (prev === undefined) return;
+  _assetUrlCache.delete(id);
+  _assetUrlCacheChars = Math.max(0, _assetUrlCacheChars - prev.length);
+}
+
+/** 清理主题与表情包图片内存缓存（导入/恢复/清理数据时调用）。 */
+export function invalidateThemeAssetCache(): void {
+  _assetUrlCache.clear();
+  _assetUrlCacheChars = 0;
+}
 
 function setCachedAssetUrl(id: string, dataUrl: string): void {
-  if (_assetUrlCache.has(id)) _assetUrlCache.delete(id);
+  deleteCachedAssetUrl(id);
+  if (dataUrl.length > MAX_SINGLE_CACHED_ASSET_CHARS) return;
   _assetUrlCache.set(id, dataUrl);
-  while (_assetUrlCache.size > MAX_ASSET_URL_CACHE) {
+  _assetUrlCacheChars += dataUrl.length;
+  while (_assetUrlCache.size > MAX_ASSET_URL_CACHE || _assetUrlCacheChars > MAX_ASSET_URL_CACHE_CHARS) {
     const oldest = _assetUrlCache.keys().next().value;
     if (oldest === undefined) break;
-    _assetUrlCache.delete(oldest);
+    deleteCachedAssetUrl(oldest);
   }
 }
 
@@ -377,7 +395,7 @@ export async function deleteThemeAsset(id: string): Promise<void> {
   const transaction = database.transaction(THEME_ASSET_STORE, "readwrite");
   transaction.objectStore(THEME_ASSET_STORE).delete(id);
   await runTransactionDone(transaction);
-  _assetUrlCache.delete(id);
+  deleteCachedAssetUrl(id);
 }
 
 export async function saveThemeAssetFromBlob(

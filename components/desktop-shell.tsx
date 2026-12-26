@@ -3636,14 +3636,14 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
     // 初始检测（延迟让 app 渲染完毕）
     detect();
 
-    // 监听 workspace 内 DOM 变化（如：进入聊天室、切换子页面）
-    // 修复：仅当进入 App 时才监听，防止桌面组件（如时钟秒针更新）疯狂触发画布亮度计算导致严重发烫
+    // 仅在 App 直接切换子页面容器（childList，不开 subtree）时重测状态栏亮度，
+    // 避免聊天消息逐条插入、流式渲染、列表滚动时频繁全页扫描样式与重排
     let observer: MutationObserver | null = null;
     if (activeApp !== null) {
       const workspace = shell.querySelector(".phone-workspace");
       if (workspace) {
         observer = new MutationObserver(detect);
-        observer.observe(workspace, { childList: true, subtree: true });
+        observer.observe(workspace, { childList: true });
       }
     }
 

@@ -58,6 +58,12 @@ type AssignmentMap = Record<string, string[]>;
 let _packsCache: StickerPack[] | null = null;
 let _assignmentsCache: AssignmentMap | null = null;
 
+/** 清理表情包元数据内存缓存（导入/恢复/清理数据时调用）。 */
+export function invalidateStickerCaches(): void {
+    _packsCache = null;
+    _assignmentsCache = null;
+}
+
 function clonePacks(packs: StickerPack[]): StickerPack[] {
     return packs.map((p) => ({
         ...p,
