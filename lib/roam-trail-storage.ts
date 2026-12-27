@@ -1,15 +1,54 @@
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 
 export const ROAM_TRAIL_ENTRIES_KEY = "ai_phone_roam_trail_entries_v1";
+export const ROAM_TRAIL_PREFS_KEY = "ai_phone_roam_trail_prefs_v1";
 export const HIDE_VIRTUAL_XHS_KEY = "ai_phone_hide_virtual_xhs_v1";
 export const HIDE_VIRTUAL_XHS_PARTNER_KEY = "ai_phone_hide_virtual_xhs_partner_v1";
 
 registerKvMigration(ROAM_TRAIL_ENTRIES_KEY);
+registerKvMigration(ROAM_TRAIL_PREFS_KEY);
 registerKvMigration(HIDE_VIRTUAL_XHS_KEY);
 registerKvMigration(HIDE_VIRTUAL_XHS_PARTNER_KEY);
 
 export const ROAM_TRAIL_UPDATED_EVENT = "float-roam-trail-updated";
+export const ROAM_TRAIL_PREFS_CHANGED_EVENT = "float-roam-trail-prefs-changed";
 export const DESKTOP_VISIBILITY_CHANGED_EVENT = "float-desktop-visibility-changed";
+
+export type RoamTrailPrefs = {
+    /** 绑定的专属角色 ID（空字符串表示未绑定） */
+    boundCharacterId: string;
+    /** 绑定后是否隐藏其他角色 */
+    hideOtherCharacters: boolean;
+    /** 漫游专用 API 配置 ID（空字符串表示沿用主聊天绑定模型） */
+    apiConfigIdOverride: string;
+};
+
+export function loadRoamTrailPrefs(): RoamTrailPrefs {
+    const fallback: RoamTrailPrefs = {
+        boundCharacterId: "",
+        hideOtherCharacters: true,
+        apiConfigIdOverride: "",
+    };
+    if (typeof window === "undefined") return fallback;
+    try {
+        const raw = kvGet(ROAM_TRAIL_PREFS_KEY);
+        if (!raw) return fallback;
+        const parsed = JSON.parse(raw) as Partial<RoamTrailPrefs>;
+        return {
+            boundCharacterId: typeof parsed.boundCharacterId === "string" ? parsed.boundCharacterId : "",
+            hideOtherCharacters: parsed.hideOtherCharacters !== false,
+            apiConfigIdOverride: typeof parsed.apiConfigIdOverride === "string" ? parsed.apiConfigIdOverride : "",
+        };
+    } catch {
+        return fallback;
+    }
+}
+
+export function saveRoamTrailPrefs(next: RoamTrailPrefs): void {
+    if (typeof window === "undefined") return;
+    kvSet(ROAM_TRAIL_PREFS_KEY, JSON.stringify(next));
+    window.dispatchEvent(new CustomEvent(ROAM_TRAIL_PREFS_CHANGED_EVENT));
+}
 
 export type RoamTrailPlatform = "xiaohongshu" | "weibo" | "lofter" | "tieba" | "discord" | (string & {});
 
@@ -50,6 +89,8 @@ export type RoamTrailEntry = {
     summary: string;
     /** 爱人第一人称念头 */
     thought?: string;
+    /** 这一步前爱人随口的小念叨 / 嘀咕（实时展示与回看） */
+    whisper?: string;
     /** 搜索词 / 浏览主题 */
     keyword?: string;
     /** 主动消息正文（kind === "message" 时记录） */

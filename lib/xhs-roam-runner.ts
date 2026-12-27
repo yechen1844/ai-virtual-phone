@@ -2,15 +2,23 @@ import { loadChatMessages, loadChatSessions } from "./chat-storage";
 import { buildChatPromptMessages, sendLLMRequest } from "./chat-engine";
 import { ROAM_TRAIL_USAGE_GUIDE } from "./internal-capability-storage";
 import { MacroEngine, postProcessTrim } from "./macro-engine";
-import { appendRoamTrailEntry, loadRoamTrailEntries } from "./roam-trail-storage";
+import { appendRoamTrailEntry, loadRoamTrailEntries, loadRoamTrailPrefs } from "./roam-trail-storage";
+import { loadApiConfigs } from "./settings-storage";
 import { stripStateAndInnerForPrompt } from "./prompt-sanitizer";
-import { executeToolCalls, formatToolResults, parseToolCalls } from "./tool-executor";
+import { executeToolCalls, formatToolResults, parseToolCalls, type ToolCall } from "./tool-executor";
+import { getCachedXhsLiteNote } from "./xhs-lite/client";
 import type { LLMMessage } from "./llm-prompt-assembler";
 
 export type RoamProgressEvent = {
     runId: string;
     step: number;
     status: string;
+    /** 当前这一轮的动作说明列表（例如：正在搜「祛痘」、正在点开《…》） */
+    activeActions?: string[];
+    /** 这一轮模型随口说的小念叨 / 嘀咕 */
+    whisper?: string;
+    /** 当前使用的 API 配置名 */
+    modelLabel?: string;
 };
 
 export type RoamRunResult = {
@@ -32,12 +40,65 @@ function stripThinking(text: string): string {
         .trim();
 }
 
+function extractInlineWhisper(cleaned: string): string {
+    return cleaned
+        .replace(/\[执行动作:[\s\S]*?\]/g, "")
+        .replace(/\[获取指令:[\s\S]*?\]/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+function describeToolCall(tc: ToolCall): string {
+    const args = tc.args || {};
+    switch (tc.name) {
+        case "刷小红书首页":
+            return "正在刷首页推荐";
+        case "搜索小红书": {
+            const kw = typeof args.keyword === "string" ? args.keyword.trim() : "";
+            return kw ? `正在搜「${kw}」` : "正在搜索小红书";
+        }
+        case "查看小红书笔记": {
+            const id = typeof args.noteId === "string" ? args.noteId.trim() : "";
+            const cached = id ? getCachedXhsLiteNote(id) : null;
+            return cached?.title ? `正在翻《${cached.title}》` : "正在翻看一篇笔记";
+        }
+        case "点赞小红书": {
+            const id = typeof args.noteId === "string" ? args.noteId.trim() : "";
+            const cached = id ? getCachedXhsLiteNote(id) : null;
+            return args.unlike
+                ? `正在取消点赞${cached?.title ? `《${cached.title}》` : ""}`
+                : `正在点赞${cached?.title ? `《${cached.title}》` : ""}`;
+        }
+        case "收藏小红书": {
+            const id = typeof args.noteId === "string" ? args.noteId.trim() : "";
+            const cached = id ? getCachedXhsLiteNote(id) : null;
+            return args.unfavorite
+                ? `正在取消收藏${cached?.title ? `《${cached.title}》` : ""}`
+                : `正在收藏${cached?.title ? `《${cached.title}》` : ""}`;
+        }
+        case "分享小红书笔记": {
+            const id = typeof args.noteId === "string" ? args.noteId.trim() : "";
+            const cached = id ? getCachedXhsLiteNote(id) : null;
+            return `准备把${cached?.title ? `《${cached.title}》` : "这篇帖子"}分享给你`;
+        }
+        case "发主动消息":
+            return "正在往聊天框发消息";
+        case "记录念头":
+            return "正在写下这次漫游的念头";
+        case "搜索轨迹":
+            return "正在翻看以前的轨迹";
+        default:
+            return `正在${tc.name}`;
+    }
+}
+
 /**
  * 以爱人为主体的一次自由漫游：
  * - 直接复用主聊天的完整预设、完整人设、完整记忆和近期对话（buildChatPromptMessages）
+ * - 可在「轨迹 → 设置」里单独切换更稳的 API 模型（不改变预设与记忆）
  * - 直接把小红书工具说明内联放进去，不需要 TA 再额外展开一次
- * - 不写死步数：每一轮都由爱人自己决定是继续刷/搜/换词/点开/赞藏/分享，还是写下念头结束
- * - 只有用户手动点「停止」或接口报错时才会中止
+ * - 实时推送当前动作、参数与爱人的随口小念叨，让用户在旁边能看见 TA 在逛什么
+ * - 不写死步数：每一轮都由爱人自己决定下一步还是写下念头结束
  */
 export async function runXhsRoamSession(options: {
     characterId: string;
@@ -46,20 +107,31 @@ export async function runXhsRoamSession(options: {
 }): Promise<RoamRunResult> {
     const runId = createRunId();
     const { characterId, signal, onProgress } = options;
-    const emit = (step: number, status: string) => onProgress?.({ runId, step, status });
 
     const session = loadChatSessions().find(s => !s.isGroup && s.contactId === characterId);
     if (!session) {
         return { ok: false, runId, error: "没找到这个角色的私聊会话，请先和 TA 开一次对话。" };
     }
 
-    emit(0, "正在准备主聊天预设与记忆…");
+    onProgress?.({ runId, step: 0, status: "正在准备主聊天预设与记忆…" });
 
     const history = loadChatMessages(session.id, 200);
     const built = await buildChatPromptMessages(session, history, {
         appId: "chat",
         appTags: ["chat", "text"],
     });
+
+    // 若用户在轨迹设置里指定了专用 API 模型，只切换 API 配置，保留全部主聊天预设/记忆/人设
+    const prefs = loadRoamTrailPrefs();
+    let effectiveConfig = built.config;
+    if (prefs.apiConfigIdOverride) {
+        const override = loadApiConfigs().find(c => c.id === prefs.apiConfigIdOverride);
+        if (override) effectiveConfig = override;
+    }
+    const modelLabel = effectiveConfig.name || effectiveConfig.defaultModel || "";
+
+    const emit = (patch: Partial<RoamProgressEvent> & { step: number; status: string }) =>
+        onProgress?.({ runId, modelLabel, ...patch });
 
     const userName = built.userIdentity?.name?.trim() || "用户";
     const charName = built.character.name || "Char";
@@ -94,10 +166,14 @@ export async function runXhsRoamSession(options: {
             }
 
             step += 1;
-            emit(step, step === 1 ? "正在想要逛点什么…" : "正在继续看…");
+            emit({
+                step,
+                status: step === 1 ? "正在想要逛点什么…" : "正在想下一步看什么…",
+            });
 
+            let reasoningSnippet = "";
             const rawReply = await sendLLMRequest(
-                built.config,
+                effectiveConfig,
                 built.preset,
                 messages,
                 built.regexes,
@@ -108,6 +184,10 @@ export async function runXhsRoamSession(options: {
                     appTags: ["chat", "text"],
                     debugSessionId: session.id,
                     signal,
+                    onReasoning: (text) => {
+                        const clean = text.replace(/\s+/g, " ").trim();
+                        if (clean) reasoningSnippet = clean;
+                    },
                 },
             );
 
@@ -120,22 +200,34 @@ export async function runXhsRoamSession(options: {
             if (cleaned) lastVisibleText = cleaned;
 
             if (toolCalls.length === 0) {
-                // 爱人不再调浏览工具，自然结束这一趟漫游
                 break;
             }
 
-            const callingLabel = toolCalls.map(tc => tc.name).join("、");
-            emit(step, `正在${callingLabel}…`);
-
-            const results = await executeToolCalls(toolCalls, {
-                appId: "chat",
-                sessionId: session.id,
-                characterId: built.character.id,
-                sourceEngine: "chat",
-                roamRunId: runId,
-                roamOrigin: "roam",
-                signal,
+            const inlineWhisper = extractInlineWhisper(cleaned);
+            const whisper = inlineWhisper || (reasoningSnippet ? reasoningSnippet.slice(0, 120) : "");
+            const activeActions = toolCalls.map(describeToolCall);
+            emit({
+                step,
+                status: activeActions.join(" · "),
+                activeActions,
+                whisper: whisper || undefined,
             });
+
+            // 仅把随口小念叨挂到这一轮的第一个工具动作上，避免同一轮多步重复出现同一句话
+            const results = [];
+            for (let i = 0; i < toolCalls.length; i++) {
+                const res = await executeToolCalls([toolCalls[i]], {
+                    appId: "chat",
+                    sessionId: session.id,
+                    characterId: built.character.id,
+                    sourceEngine: "chat",
+                    roamRunId: runId,
+                    roamOrigin: "roam",
+                    roamWhisper: i === 0 && whisper ? whisper : undefined,
+                    signal,
+                });
+                results.push(...res);
+            }
 
             if (results.some(r => r.name === "记录念头" && r.success)) {
                 wroteThought = true;
@@ -143,7 +235,6 @@ export async function runXhsRoamSession(options: {
 
             messages.push({ role: "assistant", content: rawReply });
 
-            // 若爱人已经主动调用了「记录念头」并且这一轮没有同时继续刷/搜/看详情，就自然结束这一趟
             const onlyFinished = results.every(r =>
                 r.name === "记录念头" || r.name === "分享小红书笔记" || r.name === "发主动消息",
             );
@@ -151,7 +242,6 @@ export async function runXhsRoamSession(options: {
                 break;
             }
 
-            // 如果工具报错是小红书风控/未开启/登录失效，如实停下来提示用户
             const hardFail = results.find(r =>
                 !r.success && typeof r.error === "string" && (
                     r.error.includes("406")
@@ -171,7 +261,6 @@ export async function runXhsRoamSession(options: {
             });
         }
 
-        // 若爱人没单独调「记录念头」但直接输出了文字念头，帮 TA 原样存进本次漫游卡片
         if (!wroteThought) {
             const plainThought = lastVisibleText.replace(/\[执行动作:[\s\S]*?\]/g, "").trim();
             if (plainThought) {

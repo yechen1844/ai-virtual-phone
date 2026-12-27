@@ -140,6 +140,7 @@ export type ToolExecutionContext = {
     sourceEngine?: "chat" | "group_chat" | "custom_app";
     roamRunId?: string;
     roamOrigin?: RoamTrailOrigin;
+    roamWhisper?: string;
     signal?: AbortSignal;
     onShortcutCommandCreated?: (command: {
         id: string;
@@ -5715,6 +5716,7 @@ async function executeRoamTrailTool(call: ToolCall, context?: ToolExecutionConte
     const charId = context?.characterId || "";
     const runId = context?.roamRunId;
     const origin: RoamTrailOrigin = context?.roamOrigin || (runId ? "roam" : "chat");
+    const whisper = context?.roamWhisper?.trim() || undefined;
     const args = call.args || {};
 
     if (call.name === "搜索轨迹") {
@@ -5795,6 +5797,7 @@ async function executeRoamTrailTool(call: ToolCall, context?: ToolExecutionConte
                 kind: "browse",
                 runId,
                 origin,
+                whisper,
                 summary: `刷了小红书首页（看到 ${res.notes.length} 篇）`,
                 notes: res.notes.map(toNoteRef),
             });
@@ -5815,6 +5818,7 @@ async function executeRoamTrailTool(call: ToolCall, context?: ToolExecutionConte
                 kind: "search",
                 runId,
                 origin,
+                whisper,
                 keyword,
                 summary: `搜了「${keyword}」（找到 ${res.notes.length} 篇）`,
                 notes: res.notes.map(toNoteRef),
@@ -5836,6 +5840,7 @@ async function executeRoamTrailTool(call: ToolCall, context?: ToolExecutionConte
                 kind: "detail",
                 runId,
                 origin,
+                whisper,
                 summary: `点开了《${n.title}》`,
                 notes: [toNoteRef(n)],
             });
@@ -5876,6 +5881,7 @@ async function executeRoamTrailTool(call: ToolCall, context?: ToolExecutionConte
                 kind: "like",
                 runId,
                 origin,
+                whisper,
                 summary: unlike ? `取消点赞《${cached?.title || noteId}》` : `点赞了《${cached?.title || noteId}》`,
                 notes: cached ? [toNoteRef(cached)] : [{ noteId, title: noteId }],
             });
@@ -5897,6 +5903,7 @@ async function executeRoamTrailTool(call: ToolCall, context?: ToolExecutionConte
                 kind: "favorite",
                 runId,
                 origin,
+                whisper,
                 summary: unfavorite ? `取消收藏《${cached?.title || noteId}》` : `收藏了《${cached?.title || noteId}》`,
                 notes: cached ? [toNoteRef(cached)] : [{ noteId, title: noteId }],
             });
@@ -5955,6 +5962,7 @@ async function executeRoamTrailTool(call: ToolCall, context?: ToolExecutionConte
                 kind: "share",
                 runId,
                 origin,
+                whisper,
                 summary: `分享了《${note.title}》到聊天框`,
                 notes: [toNoteRef(note)],
                 messageText: comment || undefined,
