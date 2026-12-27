@@ -413,11 +413,26 @@ export function getUnreadMomentsNotifications(): { authorName: string; content: 
     const results: { authorName: string; content: string; type: "comment" | "reply" | "like"; createdAt: string }[] = [];
 
     const chars = loadCharacters();
+    const charNameById = new Map(chars.map(ch => [ch.id, ch.name]));
     const resolveAuthorName = (c: { authorType: string; authorId: string; authorName?: string }) => {
         if (c.authorName) return c.authorName;
-        if (c.authorType === "character") return chars.find(ch => ch.id === c.authorId)?.name || c.authorId;
+        if (c.authorType === "character") return charNameById.get(c.authorId) || c.authorId;
         return c.authorId;
     };
+
+    // Index comments by postId in one O(C) pass instead of filtering/sorting all comments per post
+    const commentsByPostId = new Map<string, MomentComment[]>();
+    for (const c of loadAllMomentComments()) {
+        if (c.authorType === "user") continue;
+        const ts = new Date(c.createdAt).getTime();
+        if (ts <= lastSeen) continue;
+        let list = commentsByPostId.get(c.postId);
+        if (!list) {
+            list = [];
+            commentsByPostId.set(c.postId, list);
+        }
+        list.push(c);
+    }
 
     for (const post of posts) {
         // Likes on user's posts
@@ -431,12 +446,9 @@ export function getUnreadMomentsNotifications(): { authorName: string; content: 
         }
 
         // Comments and replies
-        const comments = loadMomentComments(post.id);
+        const comments = commentsByPostId.get(post.id);
+        if (!comments) continue;
         for (const c of comments) {
-            if (c.authorType === "user") continue;
-            const ts = new Date(c.createdAt).getTime();
-            if (ts <= lastSeen) continue;
-
             const name = resolveAuthorName(c);
 
             // Comment on user's post

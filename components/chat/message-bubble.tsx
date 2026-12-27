@@ -1310,12 +1310,20 @@ function ImageBubble({
             setRefExpired(false);
             return;
         }
+        let cancelled = false;
         let revokeUrl = "";
         loadMediaObjectUrl(rawUrl).then(objUrl => {
+            if (cancelled) {
+                if (objUrl) URL.revokeObjectURL(objUrl);
+                return;
+            }
             if (objUrl) { setResolvedUrl(objUrl); revokeUrl = objUrl; }
             else setRefExpired(true);
         });
-        return () => { if (revokeUrl) URL.revokeObjectURL(revokeUrl); };
+        return () => {
+            cancelled = true;
+            if (revokeUrl) URL.revokeObjectURL(revokeUrl);
+        };
     }, [rawUrl]);
 
     const openPromptEditor = useCallback(() => {
@@ -1580,15 +1588,26 @@ function PokeBubble({ msg, charName, userName }: { msg: ChatMessage; charName?: 
 
 // ── Sticker ─────────────────────────────
 
-// In-memory cache: assetId/name → resolved URL (survives re-renders, cleared on page reload)
+// In-memory cache: assetId/name → resolved URL (survives re-renders, bounded LRU-ish cap)
+const MAX_STICKER_URL_CACHE_ENTRIES = 500;
 const _stickerUrlCache = new Map<string, string>();
+
+function setStickerUrlCache(key: string, url: string): void {
+    if (_stickerUrlCache.has(key)) _stickerUrlCache.delete(key);
+    _stickerUrlCache.set(key, url);
+    while (_stickerUrlCache.size > MAX_STICKER_URL_CACHE_ENTRIES) {
+        const oldest = _stickerUrlCache.keys().next().value;
+        if (oldest === undefined) break;
+        _stickerUrlCache.delete(oldest);
+    }
+}
 
 /** Pre-populate sticker cache for a character. Call before rendering messages. */
 export async function prewarmStickerCache(characterId: string): Promise<void> {
     const { resolveCustomStickerMap } = await import("@/lib/custom-sticker-storage");
     const map = await resolveCustomStickerMap(characterId);
     for (const [name, url] of Object.entries(map)) {
-        _stickerUrlCache.set(`${characterId}:${name}`, url);
+        setStickerUrlCache(`${characterId}:${name}`, url);
     }
 }
 
@@ -1602,28 +1621,35 @@ function StickerBubble({ msg, characterId }: { msg: ChatMessage; characterId?: s
     const [resolvedUrl, setResolvedUrl] = useState<string | null>(cachedUrl || null);
 
     useEffect(() => {
-        if (resolvedUrl || d?.stickerUrl || !label || !characterId) return;
+        if (d?.stickerUrl) {
+            setResolvedUrl(d.stickerUrl);
+            return;
+        }
+        const cached = _stickerUrlCache.get(cacheKey);
+        if (cached) {
+            setResolvedUrl(cached);
+            return;
+        }
+        setResolvedUrl(null);
+        if (!label || !characterId) return;
         const custom = findCustomStickerByName(characterId, label);
         if (!custom) return;
         if (custom.externalUrl) {
-            _stickerUrlCache.set(cacheKey, custom.externalUrl);
+            setStickerUrlCache(cacheKey, custom.externalUrl);
             setResolvedUrl(custom.externalUrl);
             return;
         }
         if (!custom.assetId) return;
-        // Check cache
-        const cached = _stickerUrlCache.get(cacheKey);
-        if (cached) { setResolvedUrl(cached); return; }
         // Only hit IndexedDB once, then cache
         let cancelled = false;
         resolveCustomStickerUrl(custom.assetId).then(url => {
             if (!cancelled && url) {
-                _stickerUrlCache.set(cacheKey, url);
+                setStickerUrlCache(cacheKey, url);
                 setResolvedUrl(url);
             }
         });
         return () => { cancelled = true; };
-    }, [label, characterId, d?.stickerUrl]);
+    }, [cacheKey, label, characterId, d?.stickerUrl]);
 
     const imgUrl = d?.stickerUrl || resolvedUrl;
     if (imgUrl) {
@@ -2002,12 +2028,20 @@ function MediaFileBubble({
             setExpired(false);
             return;
         }
+        let cancelled = false;
         let revokeUrl = "";
         loadMediaObjectUrl(rawUrl).then(objUrl => {
+            if (cancelled) {
+                if (objUrl) URL.revokeObjectURL(objUrl);
+                return;
+            }
             if (objUrl) { setResolvedUrl(objUrl); revokeUrl = objUrl; }
             else setExpired(true);
         });
-        return () => { if (revokeUrl) URL.revokeObjectURL(revokeUrl); };
+        return () => {
+            cancelled = true;
+            if (revokeUrl) URL.revokeObjectURL(revokeUrl);
+        };
     }, [rawUrl]);
 
     const togglePlay = useCallback((e: React.MouseEvent) => {

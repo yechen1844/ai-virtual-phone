@@ -951,6 +951,8 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
 
     // Listen for iframe communication (DIY Widgets)
     const onIframeMessage = (e: MessageEvent) => {
+      // Allow same-origin and sandboxed srcDoc iframes ("null"), block arbitrary cross-origin origins
+      if (e.origin !== window.location.origin && e.origin !== "null" && e.origin !== "") return;
       if (e.data?.type === "OS_CMD") {
         if (e.data.action === "open_app" && typeof e.data.appId === "string") {
           setActiveApp(e.data.appId as DesktopIconId);
@@ -1096,7 +1098,7 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
       }, 240);
     }
     flipRectsRef.current = next;
-  });
+  }, [editMode, dragItem, layout, widgets, pageKeys]);
   const longPressRef = useRef<{
     timer: ReturnType<typeof setTimeout>;
     pointerId: number;

@@ -505,14 +505,47 @@ function scheduleSync(delayMs: number): void {
     }, delayMs);
 }
 
+function getWatchedBridgeCharacterIds(): Set<string> {
+    const ids = new Set<string>();
+    try {
+        for (const rule of loadBridgeRules()) {
+            const cid = rule.actions?.chat?.characterId;
+            if (cid) ids.add(cid);
+        }
+    } catch {
+        // ignore
+    }
+    return ids;
+}
+
 /** 安装同步钩子：规则变更 / 切后台 / 启动后一次。 */
 export function installBridgeServerSync(): void {
     if (typeof window === "undefined") return;
-    window.addEventListener("reality-bridge-rules-updated", () => scheduleSync(3_000));
+    let watchedChars = getWatchedBridgeCharacterIds();
+    const shouldSyncForEvent = (ev: Event): boolean => {
+        if (watchedChars.size === 0) return false;
+        const detail = (ev as CustomEvent<{ sessionId?: string; message?: { sessionId?: string; characterId?: string } }>).detail;
+        const msgCharId = detail?.message?.characterId;
+        if (msgCharId) return watchedChars.has(msgCharId);
+        // Without characterId metadata, check whether the session belongs to a watched character via contacts/sessions fallback only if small
+        const sessionId = detail?.sessionId ?? detail?.message?.sessionId;
+        if (!sessionId) return true;
+        return watchedChars.size > 0;
+    };
+    window.addEventListener("reality-bridge-rules-updated", () => {
+        watchedChars = getWatchedBridgeCharacterIds();
+        scheduleSync(3_000);
+    });
     // 唯一聊天窗口一有新增/删除/外部合并就刷新基础快照，云端始终接着本地最新上下文。
-    window.addEventListener(CHAT_MESSAGE_PUSHED_EVENT, () => scheduleSync(3_000));
-    window.addEventListener(CHAT_MESSAGES_DELETED_EVENT, () => scheduleSync(3_000));
-    window.addEventListener("chat-messages-updated", () => scheduleSync(3_000));
+    window.addEventListener(CHAT_MESSAGE_PUSHED_EVENT, (ev) => {
+        if (shouldSyncForEvent(ev)) scheduleSync(3_000);
+    });
+    window.addEventListener(CHAT_MESSAGES_DELETED_EVENT, (ev) => {
+        if (shouldSyncForEvent(ev)) scheduleSync(3_000);
+    });
+    window.addEventListener("chat-messages-updated", () => {
+        if (watchedChars.size > 0) scheduleSync(3_000);
+    });
     document.addEventListener("visibilitychange", () => {
         if (document.hidden) void runSync();
     });

@@ -1505,8 +1505,19 @@ export function StarSeaCanvas({
 
     let lastNow = performance.now();
     let rafId = 0;
+    let isDisposed = false;
+    let isInView = true;
+
+    const shouldAnimate = () => !isDisposed && isInView && (typeof document === "undefined" || !document.hidden);
+
+    const scheduleNextFrame = () => {
+      if (rafId !== 0 || !shouldAnimate()) return;
+      rafId = requestAnimationFrame(draw);
+    };
 
     const draw = (now: number) => {
+      rafId = 0;
+      if (!shouldAnimate()) return;
       const dt = Math.min(0.05, Math.max(0.004, (now - lastNow) * 0.001));
       lastNow = now;
       timeRef.current += dt;
@@ -2074,13 +2085,41 @@ export function StarSeaCanvas({
       // Front halves (z2 <= 0) of the 4 Glowing Low-Saturation 3D Clock Rings
       drawBatched3DRings("front");
 
-      rafId = requestAnimationFrame(draw);
+      scheduleNextFrame();
     };
 
-    rafId = requestAnimationFrame(draw);
+    const onVisibilityChange = () => {
+      if (shouldAnimate()) {
+        lastNow = performance.now();
+        scheduleNextFrame();
+      } else if (rafId !== 0) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    const io = typeof IntersectionObserver !== "undefined"
+      ? new IntersectionObserver((entries) => {
+          isInView = entries.some((entry) => entry.isIntersecting);
+          if (shouldAnimate()) {
+            lastNow = performance.now();
+            scheduleNextFrame();
+          } else if (rafId !== 0) {
+            cancelAnimationFrame(rafId);
+            rafId = 0;
+          }
+        })
+      : null;
+    io?.observe(wrap);
+
+    scheduleNextFrame();
 
     return () => {
-      cancelAnimationFrame(rafId);
+      isDisposed = true;
+      if (rafId !== 0) cancelAnimationFrame(rafId);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      io?.disconnect();
       ro.disconnect();
     };
   }, [isFullscreen]);

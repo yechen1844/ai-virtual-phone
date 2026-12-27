@@ -338,12 +338,18 @@ export async function cleanChatXiaohongshuShareImage(message: ChatMessage, nowIs
 }
 
 async function runChatImageMaintenance(result: MediaMaintenanceResult, nowMs: number, nowIso: string): Promise<void> {
-  const messages = await chatDb.messages.toArray().catch(() => []);
-  for (const message of messages) {
+  // Stream via .each() and collect only matching media candidates instead of loading all text messages via .toArray()
+  const candidates: Array<{ message: ChatMessage; isXiaohongshuShareImage: boolean }> = [];
+  await chatDb.messages.each((message) => {
     const isRegularImage = isChatImageMessage(message);
     const isXiaohongshuShareImage = isChatXiaohongshuShareImage(message);
-    if (!isRegularImage && !isXiaohongshuShareImage) continue;
-    if (isRegularImage && !message.mediaUrl && !message.mediaData?.imageGenerationMediaRef) continue;
+    if (!isRegularImage && !isXiaohongshuShareImage) return;
+    if (isRegularImage && !message.mediaUrl && !message.mediaData?.imageGenerationMediaRef) return;
+    if (!isOlderThan(message.createdAt, COMPRESS_AFTER_MS, nowMs)) return;
+    candidates.push({ message, isXiaohongshuShareImage });
+  }).catch(() => undefined);
+
+  for (const { message, isXiaohongshuShareImage } of candidates) {
     if (isOlderThan(message.createdAt, CLEAN_AFTER_MS, nowMs)) {
       result.freedBytes += isXiaohongshuShareImage
         ? await cleanChatXiaohongshuShareImage(message, nowIso).catch(() => 0)
@@ -351,7 +357,7 @@ async function runChatImageMaintenance(result: MediaMaintenanceResult, nowMs: nu
       result.chatImagesCleaned += 1;
       continue;
     }
-    if (!message.mediaData?.mediaCompressedAt && isOlderThan(message.createdAt, COMPRESS_AFTER_MS, nowMs)) {
+    if (!message.mediaData?.mediaCompressedAt) {
       const compacted = isXiaohongshuShareImage
         ? await compactChatXiaohongshuShareImage(message, nowIso).catch(() => ({ changed: false, freedBytes: 0 }))
         : await compactChatImage(message, nowIso).catch(() => ({ changed: false, freedBytes: 0 }));
