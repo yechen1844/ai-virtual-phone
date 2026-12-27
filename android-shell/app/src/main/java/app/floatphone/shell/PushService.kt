@@ -9,7 +9,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.util.Log
 import android.webkit.CookieManager
 import android.media.session.MediaSession
@@ -55,9 +57,11 @@ class PushService : Service() {
             else context.startService(intent)
         }
 
-        /** 切换无音频省电模式时，实时同步撤销或恢复 PushService 的媒体会话 */
+        /** 切换无音频省电模式时，切回主线程实时同步撤销或恢复 PushService 的媒体会话 */
         fun applyKeepAliveMode() {
-            instance?.syncMediaSessionForMode()
+            Handler(Looper.getMainLooper()).post {
+                instance?.syncMediaSessionForMode()
+            }
         }
     }
 

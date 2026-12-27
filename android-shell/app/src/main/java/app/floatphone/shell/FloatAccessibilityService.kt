@@ -9,6 +9,7 @@ import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.PowerManager
 import android.util.Base64
@@ -81,8 +82,11 @@ class FloatAccessibilityService : AccessibilityService() {
 
     private val screenshotExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var lastTextUpdateAt = 0L
-    private var pendingTextUpdate = false
+    private val workerThread = HandlerThread("float-a11y-worker").apply { start() }
+    private val workerHandler = Handler(workerThread.looper)
+    @Volatile private var lastTextUpdateAt = 0L
+    @Volatile private var pendingTextUpdate = false
+    @Volatile private var pendingSyncPackage = false
 
     private val labelCache = ConcurrentHashMap<String, String>()
     private val floatingSinceMap = ConcurrentHashMap<String, Long>()
@@ -118,6 +122,8 @@ class FloatAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         clearState()
+        workerThread.quitSafely()
+        screenshotExecutor.shutdown()
         super.onDestroy()
     }
 
@@ -140,6 +146,9 @@ class FloatAccessibilityService : AccessibilityService() {
         floatingScreenText = ""
         floatingSinceMap.clear()
         mainHandler.removeCallbacksAndMessages(null)
+        workerHandler.removeCallbacksAndMessages(null)
+        pendingTextUpdate = false
+        pendingSyncPackage = false
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -147,6 +156,15 @@ class FloatAccessibilityService : AccessibilityService() {
         // 息屏/锁屏期间不接受"当前应用"更新：锁屏界面、通知栏事件不能当成用户正在用的 App
         if (!isScreenUsable()) return
         val pkg = event.packageName?.toString()?.trim().orEmpty()
+        val eventType = event.eventType
+
+        // Float 在前台且上方没有任何悬浮小屏时，忽略内容变化事件，避免滑动 Float 自己时每 450ms 扫窗口树卡主线程且费电
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+            MainActivity.isActivityForeground &&
+            floatingApps.isEmpty()
+        ) {
+            return
+        }
 
         // 绝不让 Float 自身悬浮窗覆盖 currentPackage
         if (pkg.isNotEmpty() && pkg != packageName && shouldTrackPackage(pkg)) {
@@ -159,12 +177,21 @@ class FloatAccessibilityService : AccessibilityService() {
             }
             checkAppGate(pkg)
         }
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
-            event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        if (eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
+            eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
         ) {
-            syncActivePackageNow()
+            scheduleSyncActivePackage()
         }
         scheduleScreenTextRefresh()
+    }
+
+    private fun scheduleSyncActivePackage() {
+        if (pendingSyncPackage) return
+        pendingSyncPackage = true
+        workerHandler.postDelayed({
+            pendingSyncPackage = false
+            syncActivePackageNow()
+        }, 100L)
     }
 
     /** 过滤系统输入法、系统弹窗、权限框等短暂包名，避免频繁抖动重置计时 */
@@ -415,15 +442,17 @@ class FloatAccessibilityService : AccessibilityService() {
             floatingScreenText = ""
             return
         }
+        if (MainActivity.isActivityForeground && floatingApps.isEmpty()) {
+            return
+        }
         val now = System.currentTimeMillis()
-        if (now - lastTextUpdateAt >= 450L) {
-            refreshScreenTextNow()
-        } else if (!pendingTextUpdate) {
+        val delay = (450L - (now - lastTextUpdateAt)).coerceAtLeast(0L)
+        if (!pendingTextUpdate) {
             pendingTextUpdate = true
-            mainHandler.postDelayed({
+            workerHandler.postDelayed({
                 pendingTextUpdate = false
                 refreshScreenTextNow()
-            }, 450L)
+            }, delay)
         }
     }
 

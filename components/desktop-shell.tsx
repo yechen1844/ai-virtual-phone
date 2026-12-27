@@ -2527,17 +2527,31 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
     swipeRef.current.pointerId = null;
   }
 
-  // 安卓：长按激活拖拽后若不松手继续移动，浏览器会把这串触摸判定为滚动手势
-  // 并发出 pointercancel（表现为"拖到一半弹回去，必须松手重按"）。touch-action
-  // 在触摸开始时已快照，事后改无效——唯一可靠的办法是在拖拽激活期间用
-  // non-passive touchmove 阻止默认行为，浏览器就无法启动滚动接管。iOS 不受影响。
-  useEffect(() => {
+  // 安卓：仅在拖拽激活期间才挂 non-passive touchmove 阻止默认滚动接管；
+  // 之前永久挂在 document 上，会导致全站每一次手指滑动都必须等主线程 JS 判断完才能滚动，
+  // 是「各种地方滑动都会卡住」的直接原因。
+  const detachDragTouchGuardRef = useRef<(() => void) | null>(null);
+  const attachDragTouchGuard = useCallback(() => {
+    if (detachDragTouchGuardRef.current) return;
     const blockScrollWhileDragging = (event: TouchEvent) => {
       if (editDragRef.current?.active && event.cancelable) event.preventDefault();
     };
     document.addEventListener("touchmove", blockScrollWhileDragging, { passive: false });
-    return () => document.removeEventListener("touchmove", blockScrollWhileDragging);
+    detachDragTouchGuardRef.current = () => {
+      document.removeEventListener("touchmove", blockScrollWhileDragging);
+      detachDragTouchGuardRef.current = null;
+    };
   }, []);
+  useEffect(() => {
+    return () => {
+      detachDragTouchGuardRef.current?.();
+    };
+  }, []);
+  useEffect(() => {
+    if (!editMode && !editDragRef.current?.active) {
+      detachDragTouchGuardRef.current?.();
+    }
+  }, [editMode]);
 
   function activateDrag(e: React.PointerEvent) {
     activateDragAt(e.pointerId, e.clientX, e.clientY);
@@ -2550,6 +2564,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
     if (!drag) return;
     drag.active = true;
     drag.pending = false;
+    attachDragTouchGuard();
     // Clone element for ghost
     const ghost = ghostRef.current;
     if (ghost) {
@@ -3108,6 +3123,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
     const shellLeft = drag.shellLeft;
     const shellTop = drag.shellTop;
     editDragRef.current = null;
+    detachDragTouchGuardRef.current?.();
     setDropTarget(null);
 
     const ghost = ghostRef.current;
