@@ -36,10 +36,6 @@ object NativeWakeAlarmScheduler {
     }
 
     fun scheduleNext(ctx: Context) {
-        if (KeepAliveService.instance == null) {
-            cancel(ctx)
-            return
-        }
         val nextAt = findEarliestPendingFireAt(ctx)
         if (nextAt <= 0L) {
             cancel(ctx)

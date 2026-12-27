@@ -166,17 +166,7 @@ class KeepAliveService : Service() {
         // 否则会立刻停掉网页端轮询并要求切回前台
         isAppForeground = MainActivity.isActivityForeground
         createChannel()
-        initMediaSession()
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(
-                NOTIF_ID,
-                buildNotif("Float 身旁陪伴中"),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
-            )
-        } else {
-            startForeground(NOTIF_ID, buildNotif("Float 身旁陪伴中"))
-        }
-        startSilenceLoop()
+        applyKeepAliveModeInternal()
         ensureStepSensorRegistered()
 
         petOverlay = FloatPetOverlay(
@@ -211,6 +201,47 @@ class KeepAliveService : Service() {
         heartbeatHandler.postDelayed(heartbeatTask, 15_000L)
         // 启动即按当前 bundle 排一次系统闹钟，保证息屏休眠时也能准点唤醒
         NativeWakeAlarmScheduler.scheduleNext(this)
+    }
+
+    private fun startForegroundForMode(noAudio: Boolean) {
+        val text = if (noAudio) "Float 后台陪伴中（无音频省电）" else "Float 身旁陪伴中"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val fgsType = if (noAudio) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                } else {
+                    0
+                }
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            }
+            if (fgsType != 0) {
+                startForeground(NOTIF_ID, buildNotif(text), fgsType)
+            } else {
+                startForeground(NOTIF_ID, buildNotif(text))
+            }
+        } else {
+            startForeground(NOTIF_ID, buildNotif(text))
+        }
+    }
+
+    /** 切换音频保活 / 无音频闹钟省电模式 */
+    fun applyKeepAliveMode() {
+        heartbeatHandler.post { applyKeepAliveModeInternal() }
+    }
+
+    private fun applyKeepAliveModeInternal() {
+        val noAudio = FloatCompanionStore.isNoAudioKeepAlive(this)
+        if (noAudio) {
+            stopSilenceAudioAndMediaSession()
+            runCatching { startForegroundForMode(noAudio = true) }
+            NativeWakeAlarmScheduler.scheduleNext(this)
+            heartbeatHandler.postDelayed({ releaseWakeLockIfIdle() }, 600L)
+        } else {
+            initMediaSession()
+            runCatching { startForegroundForMode(noAudio = false) }
+            if (player == null) startSilenceLoop()
+        }
     }
 
     private fun stopSilenceAudioAndMediaSession() {
@@ -262,6 +293,7 @@ class KeepAliveService : Service() {
 
     /** 用户从系统“最近任务”划掉 Float 后台时，干脆清理悬浮窗并停止保活服务，不留幽灵球 */
     override fun onTaskRemoved(rootIntent: Intent?) {
+        NativeWakeAlarmScheduler.cancel(this)
         petOverlay?.hideAllPetUi()
         petOverlay?.hideAppGateOverlay()
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -270,7 +302,8 @@ class KeepAliveService : Service() {
     }
 
     override fun onDestroy() {
-        NativeWakeAlarmScheduler.cancel(this)
+        // 系统低内存回收服务时保留已排好的闹钟，以便到点仍能拉起发主动消息；
+        // 主动关闭服务走 KeepAliveService.stop() / onTaskRemoved() 时才会 cancel。
         releaseWakeLockIfIdle()
         heartbeatHandler.removeCallbacksAndMessages(null)
         if (stepSensorRegistered) {

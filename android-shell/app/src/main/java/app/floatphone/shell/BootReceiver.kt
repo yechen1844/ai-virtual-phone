@@ -9,6 +9,7 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
             runCatching { PushService.start(context) }
+            runCatching { NativeWakeAlarmScheduler.scheduleNext(context) }
         }
     }
 }
