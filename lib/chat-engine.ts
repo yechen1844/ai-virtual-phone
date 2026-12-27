@@ -457,6 +457,8 @@ export type ChatPromptBuildOptions = {
     skipMemoryRerank?: boolean;
     /** 后台预构建原生请求包等非真实交互场景置 true：跳过记忆电压回升的 IndexedDB 读写 */
     skipMemoryBoost?: boolean;
+    /** 串行群聊等由外层统一计数的场景置 true：跳过单聊 countChatActivity，避免双计与污染单聊游标 */
+    skipMemoryActivity?: boolean;
     /** 后台预构建原生请求包时置 true：跳过 embedding 向量召回，只保留核心/近期固定记忆 */
     skipMemoryVectorRecall?: boolean;
     /** 同一轮多处构建提示词时共享记忆召回结果（key → bundle），复用已算好的向量召回、避免重复请求 embedding */
@@ -1368,6 +1370,7 @@ export async function sendLLMToolStreamRequest(
                 }
             }
         }
+        buffer += decoder.decode();
 
         if (buffer.trim()) {
             if (rawResponse.length < 65_536) rawResponse += buffer.trim();
@@ -1417,7 +1420,7 @@ export async function sendLLMToolStreamRequest(
         if (error instanceof DOMException && error.name === "AbortError") {
             if (options?.signal?.aborted) throw error;
             if (timedOut) {
-                throw new ChatEngineError("AI 原生动作流式回复超时（500秒），请重试。");
+                throw new ChatEngineError("AI 原生动作流式回复超时（700秒），请重试。");
             }
             throw new ChatEngineError("原生动作流式连接意外中断，请重试。");
         }
@@ -2458,7 +2461,7 @@ export type OfflineChatCompletionResult = ParsedOfflineResponse & {
 export async function generateOfflineChatCompletion(
     session: ChatSession,
     history: ChatMessage[],
-    options?: { signal?: AbortSignal; onStreamDelta?: (delta: string) => void },
+    options?: { signal?: AbortSignal; onStreamDelta?: (delta: string) => void; skipMemoryActivity?: boolean },
 ): Promise<OfflineChatCompletionResult> {
     const { llmMessages, character, config, preset, regexes, userIdentity } = await buildChatPromptMessages(
         session,
@@ -2535,7 +2538,7 @@ export async function generateOfflineChatCompletion(
     }
 
     // Memory: record activity（线下/离线生成路径也要计数，否则主聊天走线下模式时不计数）
-    if ((parsed.content && parsed.content.trim()) || (parsed.summary && parsed.summary.trim())) {
+    if (!options?.skipMemoryActivity && ((parsed.content && parsed.content.trim()) || (parsed.summary && parsed.summary.trim()))) {
         const offParts: ChatCompletionPart[] = parsed.content && parsed.content.trim()
             ? [{ text: parsed.content }]
             : [];
@@ -2585,7 +2588,7 @@ async function generateNativeChatCompletion(
     const requestMessages: LlmRequestMessage[] = toLlmRequestMessages(llmMessages);
     const parts: ChatCompletionPart[] = [];
     const meta = { characterName: character.name, userName: userIdentity?.name };
-    const actionContext = { characterId: session.contactId, sessionId: session.id, sourceEngine: "chat" as const, signal: options?.signal };
+    const actionContext = { characterId: character.id, sessionId: session.id, sourceEngine: "chat" as const, signal: options?.signal };
     const expandableSourceKeys = new Set(enabledTools.filter(tool => !isNativeSingleTool(tool)).map(nativeToolSourceKey));
 
     const maxToolRounds = getMaxToolRounds();
@@ -2704,7 +2707,7 @@ async function generateNativeChatCompletion(
                 realResults = await executeToolCalls(textCalls, {
                     appId: options?.appId ?? "chat",
                     sessionId: session.id,
-                    characterId: session.contactId,
+                    characterId: character.id,
                     sourceEngine: "chat",
                     signal: options?.signal,
                 });
@@ -2847,7 +2850,7 @@ async function generateNativeChatCompletion(
     }
 
     // Memory: record activity（原生工具协议路径也要计数，否则主聊天被漏掉）
-    if (history) {
+    if (history && !options?.skipMemoryActivity) {
         countChatActivity(character.id, character.name, history, parts);
     }
 
@@ -2887,7 +2890,7 @@ export async function generateChatCompletion(
     // ── Tool calling loop with real-time callbacks ──
     const parts: ChatCompletionPart[] = [];
     const meta = { characterName: character.name, userName: userIdentity?.name };
-    const actionContext = { characterId: session.contactId, sessionId: session.id, sourceEngine: "chat" as const, signal: options?.signal };
+    const actionContext = { characterId: character.id, sessionId: session.id, sourceEngine: "chat" as const, signal: options?.signal };
 
     const maxToolRounds = getMaxToolRounds();
     const onlineThinking = {
@@ -2992,8 +2995,9 @@ export async function generateChatCompletion(
             return llmMessages.length;
         };
 
-        // Handle [获取指令:xxx] — local parameter schema lookup
+        // Handle [获取指令:xxx] — local parameter schema lookup (insert assistant turn once per round)
         if (toolFetches.length > 0) {
+            const schemaContents: string[] = [];
             for (const fetch of toolFetches) {
                 throwIfAborted(options?.signal);
                 const actorName = fetch.actor || character.name;
@@ -3011,16 +3015,19 @@ export async function generateChatCompletion(
                     })
                     : `以下是你获取指令的返回结果：\n动作类别「${fetch.name}」未找到，请检查名称。`;
 
-                // Persist to history + inject into messages
                 throwIfAborted(options?.signal);
                 callbacks?.onToolResult?.(schemaContent);
-                const idx = findInsertIdx();
-                llmMessages.splice(idx, 0,
-                    { role: "assistant", content: assistantForToolContext, _debugMeta: { _fromHistory: true } },
-                    { role: "user", content: schemaContent, _debugMeta: { _fromHistory: true } },
-                );
+                schemaContents.push(schemaContent);
             }
-            continue; // Next round — LLM will now call the tool with params
+            const idx = findInsertIdx();
+            llmMessages.splice(idx, 0,
+                { role: "assistant", content: assistantForToolContext, _debugMeta: { _fromHistory: true } },
+                { role: "user", content: schemaContents.join("\n\n"), _debugMeta: { _fromHistory: true } },
+            );
+            // Only jump immediately to next round if there are no executable calls in this same turn
+            if (toolCalls.length === 0) {
+                continue;
+            }
         }
 
         // Handle [执行动作:xxx({...})] — execute calls
@@ -3034,7 +3041,7 @@ export async function generateChatCompletion(
                 results = await executeToolCalls(toolCalls, {
                     appId: options?.appId ?? "chat",
                     sessionId: session.id,
-                    characterId: session.contactId,
+                    characterId: character.id,
                     sourceEngine: "chat",
                     signal: options?.signal,
                 });
@@ -3149,7 +3156,9 @@ export async function generateChatCompletion(
     }
 
     // Memory: record activity (complex memory ring buffer or float counter + summarization)
-    countChatActivity(character.id, character.name, history, parts);
+    if (!options?.skipMemoryActivity) {
+        countChatActivity(character.id, character.name, history, parts);
+    }
 
     return { parts };
 }

@@ -1053,6 +1053,8 @@ async function generateGroupChatSerialCompletion(
                 groupBackground,
                 // 状态栏按该角色自己单聊会话的配置（自定义状态栏逐角色各用各的）
                 statusRegionSessionId: resolveCharacterSingleSessionId(member.id),
+                // 串行群聊由外层 scheduleGroupMemorySummarization 统一计数，避免双计与污染单聊游标
+                skipMemoryActivity: true,
                 signal: options?.signal,
             }, adapter);
         } catch (err) {
@@ -1281,7 +1283,7 @@ export async function generateGroupChatCompletion(
                     const tool = findEnabledToolForSchema(fetch.name, "group_chat", {
                         characterName: actorName,
                         userName,
-                    });
+                    }, actor.characterId);
                     schemaContent = tool
                         ? formatToolSchema(tool, {
                             characterName: actorName,

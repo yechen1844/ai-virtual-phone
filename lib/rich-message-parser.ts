@@ -519,8 +519,10 @@ function findBuiltInRichCandidate(segment: string): RichPatternCandidate | null 
     };
 }
 
-function findCustomAppRichCandidate(segment: string): RichPatternCandidate | null {
-    const directives = loadCustomAppChatDirectives();
+function findCustomAppRichCandidate(
+    segment: string,
+    directives: ReturnType<typeof loadCustomAppChatDirectives>,
+): RichPatternCandidate | null {
     if (directives.length === 0) return null;
     const bySyntaxHead = new Map(directives.map(item => [getCustomAppDirectiveSyntaxHead(item.syntax), item]));
     const bracketPattern = /\[([^\]\n：:]{1,24})([：:][^\]\n]*)?\]/g;
@@ -593,14 +595,18 @@ function parseNumericStateLines(text: string): StateValue[] {
  * If found, splits into before-text + media + recurse(after-text).
  * If not found, pushes as plain text.
  */
-function parseSegment(segment: string, parts: ParsedMessagePart[]) {
+function parseSegment(
+    segment: string,
+    parts: ParsedMessagePart[],
+    customDirectives: ReturnType<typeof loadCustomAppChatDirectives>,
+) {
     // Pick the rich marker that appears EARLIEST in the text, not the first
     // pattern that happens to match. Otherwise, when an earlier-in-text marker
     // (e.g. [表情包:x]) belongs to a pattern listed after a later-in-text marker
     // (e.g. [...拍了拍...]), the earlier marker lands in the un-parsed `before`
     // chunk and leaks as literal text. Ties keep list order (priority).
     const builtIn = findBuiltInRichCandidate(segment);
-    const customApp = findCustomAppRichCandidate(segment);
+    const customApp = findCustomAppRichCandidate(segment, customDirectives);
     const best = customApp && (!builtIn || customApp.index < builtIn.index) ? customApp : builtIn;
 
     if (best) {
@@ -610,7 +616,7 @@ function parseSegment(segment: string, parts: ParsedMessagePart[]) {
         // `before` is guaranteed marker-free (we chose the earliest marker).
         if (before) parts.push({ content: before });
         parts.push(best.build());
-        if (after) parseSegment(after, parts);
+        if (after) parseSegment(after, parts, customDirectives);
         return;
     }
 
@@ -687,10 +693,11 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
     // 3. Split by double newlines (placeholders still in place)
     const segments = stickerMerged.split(/\n\n+/).map(s => s.trim()).filter(Boolean);
 
-    // 4. Parse each segment
+    // 4. Parse each segment (cache custom directives once per message instead of per recursive call)
+    const customDirectives = loadCustomAppChatDirectives();
     const parts: ParsedMessagePart[] = [];
     for (const seg of segments) {
-        parseSegment(seg, parts);
+        parseSegment(seg, parts, customDirectives);
     }
 
     // 5. Restore HTML block placeholders and keep unknown bracket protocols as plain text.
@@ -700,7 +707,7 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
     //    monologue (which then has nowhere to attach). Stripping here makes such a
     //    part empty → filtered out → inner monologue lands on the first real reply.
     const cleaned = parts.map(p => {
-        if (p.mediaType) return p;
+        if (p.mediaType) return { ...p, content: restore(p.content) };
         const display = stripTextToolDirectives(restore(p.content));
         return { ...p, content: display };
     }).filter(p => p.mediaType || !isInvisibleOrWhitespaceOnly(p.content));

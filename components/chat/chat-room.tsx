@@ -1978,14 +1978,16 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
         const charIds = session.isGroup && session.participantIds
             ? session.participantIds
             : [session.contactId];
-        Promise.all(charIds.map(id => prewarmStickerCache(id))).then(() => {
-            if (cancelled) return;
-            setStickerReady(true);
-            needsInitialScrollRef.current = true;
-            prevMsgCountRef.current = 0;
-            visibleMessagesRef.current = msgs;
-            setMessages(msgs);
-        });
+        Promise.all(charIds.map(id => prewarmStickerCache(id)))
+            .catch(() => undefined)
+            .finally(() => {
+                if (cancelled) return;
+                setStickerReady(true);
+                needsInitialScrollRef.current = true;
+                prevMsgCountRef.current = 0;
+                visibleMessagesRef.current = msgs;
+                setMessages(msgs);
+            });
 
         // If a background generation is still in progress, show loading indicator.
         // Old or expired locks are cleared so the room cannot stay frozen forever.

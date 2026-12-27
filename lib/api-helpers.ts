@@ -229,11 +229,15 @@ export async function simpleLLMCall(
             const anthropicMessages = messages
                 .filter(m => m.role !== "system")
                 .map(m => ({ role: m.role === "assistant" ? "assistant" : "user", content: toAnthropicContent(m.content) }));
-            const systemMsg = messages.find(m => m.role === "system");
+            const systemText = messages
+                .filter(m => m.role === "system")
+                .map(m => summarizeContentForLog(m.content))
+                .filter(Boolean)
+                .join("\n\n");
             body = JSON.stringify({
                 model: config.defaultModel,
                 messages: anthropicMessages,
-                ...(systemMsg ? { system: summarizeContentForLog(systemMsg.content) } : {}),
+                ...(systemText ? { system: systemText } : {}),
                 temperature,
                 // Anthropic requires max_tokens. Keep this helper aligned with
                 // the main chat engine instead of silently capping output low.
@@ -561,10 +565,34 @@ export function extractLLMContent(
 
     // OpenAI-compatible (most providers, proxies, relays)
     const openai = d?.choices?.[0]?.message?.content;
-    if (openai) raw = String(openai).trim();
+    if (typeof openai === "string" && openai.trim()) {
+        raw = openai.trim();
+    } else if (Array.isArray(openai)) {
+        const joined = openai
+            .map((part: unknown) => {
+                if (typeof part === "string") return part;
+                if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
+                    return (part as { text: string }).text;
+                }
+                return "";
+            })
+            .filter(Boolean)
+            .join("\n")
+            .trim();
+        if (joined) raw = joined;
+    }
 
-    // Anthropic Messages API
-    if (!raw) { const anthropic = d?.content?.[0]?.text; if (anthropic) raw = String(anthropic).trim(); }
+    // Anthropic Messages API (skip thinking/non-text blocks when extended thinking is enabled)
+    if (!raw && Array.isArray(d?.content)) {
+        const textBlock = d.content.find(
+            (b: unknown) => b && typeof b === "object" && (b as { type?: unknown }).type === "text" && typeof (b as { text?: unknown }).text === "string",
+        ) as { text: string } | undefined;
+        const fallbackBlock = d.content.find(
+            (b: unknown) => b && typeof b === "object" && (b as { type?: unknown }).type !== "thinking" && typeof (b as { text?: unknown }).text === "string",
+        ) as { text: string } | undefined;
+        const anthropicText = textBlock?.text ?? fallbackBlock?.text;
+        if (anthropicText && anthropicText.trim()) raw = anthropicText.trim();
+    }
 
     // Google Gemini
     if (!raw) raw = extractGeminiVisibleText(d?.candidates?.[0]?.content?.parts);

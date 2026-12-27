@@ -6,6 +6,7 @@ import {
     determineBaseUrl,
     isNativeAnthropicApi,
     isNativeGoogleApi,
+    openCodeUsesAnthropicProtocol,
     stripHallucinatedTimestamps,
 } from "./api-helpers";
 import { resolveEnabledGenerationParameters } from "./generation-parameters";
@@ -88,14 +89,14 @@ export type LlmDebugMessage = {
 
 export function nativeToolProtocolForConfig(config: ApiConfig): NativeToolProtocol | null {
     if (config.enableNativeTools === false) return null;
-    if (isNativeAnthropicApi(config)) return "anthropic";
+    if (isNativeAnthropicApi(config) || openCodeUsesAnthropicProtocol(config)) return "anthropic";
     if (isNativeGoogleApi(config)) return "gemini";
     return "openai-compatible";
 }
 
 export function providerKindForConfig(config: ApiConfig, options?: { nativeToolProtocol?: NativeToolProtocol | null }): LlmProviderKind {
     if (options?.nativeToolProtocol) return options.nativeToolProtocol;
-    if (isNativeAnthropicApi(config)) return "anthropic";
+    if (isNativeAnthropicApi(config) || openCodeUsesAnthropicProtocol(config)) return "anthropic";
     if (isNativeGoogleApi(config)) return "gemini";
     return "openai-compatible";
 }
@@ -1085,7 +1086,7 @@ function parseGeminiResponse(data: unknown): LlmParsedResponse {
             const call: LlmToolCall = {
                 id: `gemini_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
                 name: String(item.functionCall.name ?? ""),
-                args: objectArgs(item.functionCall.args),
+                args: item.functionCall.args == null ? {} : objectArgs(item.functionCall.args),
             };
             // Gemini 2.5+ 把 thoughtSignature 放在和 functionCall 同一个 part 里，必须保留，下一轮请求时回传
             if (item.thoughtSignature) call.thoughtSignature = item.thoughtSignature;
@@ -1188,9 +1189,9 @@ function parseGeminiStreamDelta(data: unknown): LlmStreamDelta {
         if (item.functionCall) {
             const delta: LlmToolCallDelta = {
                 index: toolCallDeltas.length,
-                id: `gemini_${Date.now()}_${toolCallDeltas.length}`,
+                id: `gemini_${Date.now()}_${toolCallDeltas.length}_${Math.random().toString(36).slice(2, 6)}`,
                 name: String(item.functionCall.name ?? ""),
-                args: objectArgs(item.functionCall.args),
+                args: item.functionCall.args == null ? {} : objectArgs(item.functionCall.args),
             };
             if (item.thoughtSignature) delta.thoughtSignature = item.thoughtSignature;
             toolCallDeltas.push(delta);
