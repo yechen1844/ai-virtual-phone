@@ -43,6 +43,8 @@ export type XhsLiteNoteSummary = {
     collectedCount?: string;
     commentCount?: string;
     coverUrl?: string;
+    /** 笔记详情页全部配图 URL（用于点开详情时给支持视觉的模型看图） */
+    imageUrls?: string[];
     noteType: "post" | "video";
     tags?: string[];
     platform?: "xhs" | "rednote";
@@ -107,6 +109,49 @@ export function buildXhsNoteUrl(noteId: string, xsecToken = "", platform: "xhs" 
     const host = platform === "rednote" ? "https://www.rednote.com" : "https://www.xiaohongshu.com";
     const base = `${host}/discovery/item/${encodeURIComponent(cleanId)}`;
     return xsecToken ? `${base}?xsec_token=${encodeURIComponent(xsecToken)}&xsec_source=pc_feed` : base;
+}
+
+/** 唤起手机端小红书 App 并直达对应笔记的 URL Scheme */
+export function buildXhsAppDeepLink(noteId: string): string {
+    const cleanId = noteId.trim();
+    if (!cleanId) return "";
+    return `xhsdiscover://item/${encodeURIComponent(cleanId)}`;
+}
+
+/** 通过本地代理把小红书配图转成 data URL，供视觉模型直接查看 */
+export async function fetchXhsImageAsDataUrl(imageUrl: string): Promise<string | null> {
+    const clean = imageUrl.trim();
+    if (!clean) return null;
+    try {
+        const base = resolveXhsLiteEndpointBase();
+        const resp = await fetch(`${base}/image?url=${encodeURIComponent(clean)}`);
+        if (!resp.ok) return null;
+        const blob = await resp.blob();
+        if (!blob.type.startsWith("image/")) return null;
+        return await new Promise<string | null>((resolve) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : null);
+            reader.onerror = () => resolve(null);
+            reader.readAsDataURL(blob);
+        });
+    } catch {
+        return null;
+    }
+}
+
+function extractImageUrlsFromList(rawList: unknown): string[] {
+    if (!Array.isArray(rawList)) return [];
+    const urls: string[] = [];
+    for (const item of rawList) {
+        if (!item || typeof item !== "object") continue;
+        const obj = item as Record<string, unknown>;
+        const infoList = Array.isArray(obj.info_list) ? (obj.info_list as Array<{ url?: string }>) : [];
+        const raw = String(obj.url_default || obj.url_pre || obj.url || infoList[0]?.url || "").trim();
+        if (!raw) continue;
+        const normalized = raw.replace(/^http:\/\//i, "https://");
+        if (!urls.includes(normalized)) urls.push(normalized);
+    }
+    return urls;
 }
 
 export function loadXhsLiteCircuit(): CircuitRecord | null {
@@ -399,6 +444,7 @@ export async function getXhsLiteDetail(noteId: string, explicitXsecToken?: strin
         const commentsList = Array.isArray(commentsObj.list) ? commentsObj.list : [];
         const comments = commentsList.map(normalizeCommentNode).filter((x): x is XhsLiteCommentItem => Boolean(x));
         const tags = Array.isArray(noteRaw.tags) ? noteRaw.tags.map((t) => String(t).trim()).filter(Boolean) : cached?.tags;
+        const imageUrls = extractImageUrlsFromList(noteRaw.image_list);
         const note: XhsLiteNoteSummary = {
             noteId: noteId.trim(),
             xsecToken: String(noteRaw.xsec_token || xsecToken || ""),
@@ -409,7 +455,8 @@ export async function getXhsLiteDetail(noteId: string, explicitXsecToken?: strin
             likes: String(interact.liked_count ?? cached?.likes ?? "0"),
             collectedCount: interact.collected_count != null ? String(interact.collected_count) : cached?.collectedCount,
             commentCount: interact.comment_count != null ? String(interact.comment_count) : cached?.commentCount,
-            coverUrl: String(noteRaw.cover_url || cached?.coverUrl || "").trim() || undefined,
+            coverUrl: String(noteRaw.cover_url || imageUrls[0] || cached?.coverUrl || "").trim() || undefined,
+            imageUrls: imageUrls.length ? imageUrls : (cached?.imageUrls || (cached?.coverUrl ? [cached.coverUrl] : undefined)),
             noteType: String(noteRaw.type || "").toLowerCase().includes("video") ? "video" : (cached?.noteType || "post"),
             tags,
             platform,

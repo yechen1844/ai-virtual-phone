@@ -55,6 +55,7 @@ import {
 } from "@/lib/roam-trail-storage";
 import {
     XHS_LITE_CONFIG_CHANGED_EVENT,
+    buildXhsAppDeepLink,
     checkXhsLiteLogin,
     clearXhsLiteCircuit,
     loadXhsLiteCircuit,
@@ -190,16 +191,29 @@ function StepList({ steps }: { steps: RoamTrailEntry[] }) {
                                                     {note.author || "小红书用户"}{note.likes ? ` · ${note.likes}赞` : ""}
                                                 </div>
                                             </div>
-                                            {note.noteUrl && (
-                                                <a
-                                                    href={note.noteUrl}
-                                                    target="_blank"
-                                                    rel="noreferrer noopener"
-                                                    className="shrink-0 rounded-lg px-2 py-1 text-[10.5px] font-medium"
-                                                    style={{ backgroundColor: JOURNAL.roseBg, color: JOURNAL.roseDeep }}
-                                                >
-                                                    原帖
-                                                </a>
+                                            {(note.noteId || note.noteUrl) && (
+                                                <div className="flex shrink-0 flex-col items-end gap-1">
+                                                    {note.noteId && (
+                                                        <a
+                                                            href={buildXhsAppDeepLink(note.noteId)}
+                                                            className="rounded-lg px-2 py-0.5 text-[10.5px] font-medium"
+                                                            style={{ backgroundColor: JOURNAL.roseBg, color: JOURNAL.roseDeep }}
+                                                        >
+                                                            App
+                                                        </a>
+                                                    )}
+                                                    {note.noteUrl && (
+                                                        <a
+                                                            href={note.noteUrl}
+                                                            target="_blank"
+                                                            rel="noreferrer noopener"
+                                                            className="px-1 text-[10px]"
+                                                            style={{ color: JOURNAL.inkFaint }}
+                                                        >
+                                                            网页
+                                                        </a>
+                                                    )}
+                                                </div>
                                             )}
                                         </div>
                                     ))}

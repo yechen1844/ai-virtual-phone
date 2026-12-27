@@ -6,8 +6,8 @@ import { appendRoamTrailEntry, loadRoamTrailEntries, loadRoamTrailPrefs } from "
 import { loadApiConfigs } from "./settings-storage";
 import { stripStateAndInnerForPrompt } from "./prompt-sanitizer";
 import { executeToolCalls, formatToolResults, parseToolCalls, type ToolCall } from "./tool-executor";
-import { getCachedXhsLiteNote } from "./xhs-lite/client";
-import type { LLMMessage } from "./llm-prompt-assembler";
+import { fetchXhsImageAsDataUrl, getCachedXhsLiteNote } from "./xhs-lite/client";
+import type { LLMContentPart, LLMMessage } from "./llm-prompt-assembler";
 
 export type RoamProgressEvent = {
     runId: string;
@@ -142,7 +142,7 @@ export async function runXhsRoamSession(options: {
         `<xhs_roam_scene>`,
         `${userName}现在在忙，你现在有机会可以看看${userName}的世界，顺着自己的想法逛逛吧。`,
         `可以看看首页，也可以随意搜索些感兴趣的，就像自己正常刷手机一样。`,
-        `逛完后，调用「记录念头」把这次漫游后的念头写进漫游轨迹里；如果看到想说的，也可以直接调用「分享小红书笔记」把帖子分享到聊天框，或者调用「发主动消息」去聊天页面发消息给${userName}。`,
+        `逛完后，调用「记录念头」把这次漫游后的念头写进漫游轨迹里；如果看到想说的，也可以同时调用「分享小红书笔记」把帖子分享到聊天框、调用「发主动消息」去聊天页面发消息给${userName}。`,
         ``,
         ROAM_TRAIL_USAGE_GUIDE,
         ``,
@@ -255,9 +255,28 @@ export async function runXhsRoamSession(options: {
                 return { ok: false, runId, error: hardFail.error };
             }
 
+            const formattedText = formatToolResults(results);
+            const imageUrls = effectiveConfig.enableImageRecognition === true
+                ? results
+                    .filter(r => r.name === "查看小红书笔记" && r.success && r.mediaAttachments?.length)
+                    .flatMap(r => (r.mediaAttachments || []).filter(att => att.type === "image" && att.url).map(att => att.url))
+                : [];
+            if (imageUrls.length > 0) {
+                emit({ step, status: `正在加载笔记配图（${imageUrls.length} 张）…` });
+                const dataUrls = (await Promise.all(imageUrls.map(url => fetchXhsImageAsDataUrl(url))))
+                    .filter((u): u is string => Boolean(u));
+                if (dataUrls.length > 0) {
+                    const parts: LLMContentPart[] = [
+                        { type: "text", text: formattedText },
+                        ...dataUrls.map(url => ({ type: "image_url" as const, image_url: { url, detail: "auto" as const } })),
+                    ];
+                    messages.push({ role: "user", content: parts });
+                    continue;
+                }
+            }
             messages.push({
                 role: "user",
-                content: formatToolResults(results),
+                content: formattedText,
             });
         }
 

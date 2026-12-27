@@ -318,28 +318,27 @@ export function loadRoamTrailProjectionEntries(
     const cards = groupRoamTrailRuns(entries).reverse(); // 升序进时间线
     return cards.map((card) => {
         const platformLabel = getRoamPlatformLabel(card.platform);
-        const stepLines: string[] = [];
+        const lines: string[] = [`在${platformLabel}漫游：`];
         for (const step of card.steps) {
             if (step.kind === "thought") continue;
-            const seg: string[] = [step.summary.trim()];
-            if (step.notes?.length) {
-                const titles = step.notes.map((n) => `《${n.title}》`).join("、");
-                seg.push(titles);
+            if (step.kind === "search" || step.kind === "browse") {
+                const titles = (step.notes || []).map((n) => `《${n.title}》`).join("");
+                lines.push(`- ${step.summary.trim()}${titles ? `：${titles}` : ""}`);
+            } else if (step.kind === "message" && step.messageText?.trim()) {
+                lines.push(`- ${step.summary.trim()}：“${step.messageText.trim()}”`);
+            } else {
+                lines.push(`- ${step.summary.trim()}`);
             }
-            if (step.kind === "message" && step.messageText?.trim()) {
-                seg.push(`内容：“${step.messageText.trim()}”`);
-            }
-            stepLines.push(seg.filter(Boolean).join(" "));
         }
         const thoughtTexts = card.thoughts.map((t) => t.thought?.trim()).filter(Boolean);
-        const parts: string[] = [`在${platformLabel}漫游`];
-        if (stepLines.length > 0) parts.push(`过程：${stepLines.join(" → ")}`);
-        if (thoughtTexts.length > 0) parts.push(`念头：“${thoughtTexts.join(" / ")}”`);
+        if (thoughtTexts.length > 0) {
+            lines.push(`当时的念头：“${thoughtTexts.join(" / ")}”`);
+        }
         return {
             id: `trail_proj_${card.runKey}`,
             timestamp: card.endedAt,
             platform: card.platform,
-            content: parts.join("；"),
+            content: lines.join("\n"),
         };
     });
 }

@@ -2332,6 +2332,9 @@ function XiaohongshuShareBubble({ msg }: { msg: ChatMessage }) {
 
     const displayCoverUrl = !coverFailed ? (imageUrl || data?.xiaohongshuCoverUrl || "") : "";
     const noteUrl = data?.xiaohongshuNoteUrl;
+    const appDeepLink = data?.xiaohongshuNoteId
+        ? `xhsdiscover://item/${encodeURIComponent(data.xiaohongshuNoteId)}`
+        : "";
 
     return (
         <div className="chat-xhs-share-card">
@@ -2366,24 +2369,42 @@ function XiaohongshuShareBubble({ msg }: { msg: ChatMessage }) {
                     {tags.slice(0, 3).map(tag => <span key={tag}>#{tag}</span>)}
                 </div>
             ) : null}
-            {noteUrl ? (
-                <a
-                    href={noteUrl}
-                    target="_blank"
-                    rel="noreferrer noopener"
-                    onClick={(e) => e.stopPropagation()}
-                    style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 4,
-                        marginTop: 6,
-                        fontSize: 11,
-                        color: "var(--c-icon-rose, #e11d48)",
-                        textDecoration: "none",
-                    }}
-                >
-                    打开原帖 ↗
-                </a>
+            {(appDeepLink || noteUrl) ? (
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 10, marginTop: 6, fontSize: 11 }}>
+                    {appDeepLink ? (
+                        <a
+                            href={appDeepLink}
+                            onClick={(e) => e.stopPropagation()}
+                            style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 3,
+                                color: "var(--c-icon-rose, #e11d48)",
+                                fontWeight: 500,
+                                textDecoration: "none",
+                            }}
+                        >
+                            在 App 打开 ↗
+                        </a>
+                    ) : null}
+                    {noteUrl ? (
+                        <a
+                            href={noteUrl}
+                            target="_blank"
+                            rel="noreferrer noopener"
+                            onClick={(e) => e.stopPropagation()}
+                            style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 2,
+                                color: "var(--c-text-muted, #6b7280)",
+                                textDecoration: "none",
+                            }}
+                        >
+                            网页
+                        </a>
+                    ) : null}
+                </div>
             ) : null}
         </div>
     );

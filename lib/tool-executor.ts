@@ -5864,7 +5864,18 @@ async function executeRoamTrailTool(call: ToolCall, context?: ToolExecutionConte
             lines.push("", "（评论区暂不可用，正文正常。）");
         }
         if (n.noteUrl) lines.push("", `原帖链接：${n.noteUrl}`);
-        return { name: call.name, success: true, data: lines.join("\n") };
+        const imageUrls = n.imageUrls?.length ? n.imageUrls : (n.coverUrl ? [n.coverUrl] : []);
+        if (imageUrls.length > 0) {
+            lines.push(`（本篇共有 ${imageUrls.length} 张配图，若当前模型支持看图，系统会一并附在下方给你查看。）`);
+        }
+        return {
+            name: call.name,
+            success: true,
+            data: lines.join("\n"),
+            mediaAttachments: imageUrls.length > 0
+                ? imageUrls.map((url, idx) => ({ type: "image" as const, url, title: `${n.title} 图${idx + 1}` }))
+                : undefined,
+        };
     }
 
     if (call.name === "点赞小红书") {
@@ -5933,7 +5944,7 @@ async function executeRoamTrailTool(call: ToolCall, context?: ToolExecutionConte
         pushChatMessage({
             sessionId: targetSessionId,
             role: "assistant",
-            content: comment || `分享了一条小红书笔记：《${note.title}》`,
+            content: `分享了一条小红书笔记：《${note.title}》`,
             senderCharacterId: charId || undefined,
             mediaType: "xiaohongshu_note_share",
             mediaData: {
@@ -5955,6 +5966,14 @@ async function executeRoamTrailTool(call: ToolCall, context?: ToolExecutionConte
                 xiaohongshuIsReal: true,
             },
         });
+        if (comment) {
+            pushChatMessage({
+                sessionId: targetSessionId,
+                role: "assistant",
+                content: comment,
+                senderCharacterId: charId || undefined,
+            });
+        }
         if (charId) {
             appendRoamTrailEntry({
                 characterId: charId,
@@ -5968,7 +5987,13 @@ async function executeRoamTrailTool(call: ToolCall, context?: ToolExecutionConte
                 messageText: comment || undefined,
             });
         }
-        return { name: call.name, success: true, data: `已把《${note.title}》分享到聊天框。` };
+        return {
+            name: call.name,
+            success: true,
+            data: comment
+                ? `已把《${note.title}》分享到聊天框，并紧接着发送了：「${comment}」`
+                : `已把《${note.title}》分享到聊天框。`,
+        };
     }
 
     return { name: call.name, success: false, error: `未知的小红书动作：${call.name}` };
