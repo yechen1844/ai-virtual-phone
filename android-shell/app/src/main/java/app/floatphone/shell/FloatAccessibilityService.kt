@@ -523,7 +523,13 @@ class FloatAccessibilityService : AccessibilityService() {
             curCount++
         }
         for (i in 0 until node.childCount) {
-            curCount = collectNodeText(node.getChild(i), sb, depth + 1, curCount, maxChars)
+            val child = node.getChild(i) ?: continue
+            try {
+                curCount = collectNodeText(child, sb, depth + 1, curCount, maxChars)
+            } finally {
+                @Suppress("DEPRECATION")
+                runCatching { child.recycle() }
+            }
             if (curCount > 140 || sb.length >= maxChars) break
         }
         return curCount

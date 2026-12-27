@@ -1453,18 +1453,24 @@ export function startWeixinCloudRealtimeSync(): () => void {
     }
     uploadInFlight = true;
     const items = Array.from(uploadQueue.values());
-    uploadQueue.clear();
+    let idx = 0;
     try {
-      for (const message of items) {
-        if (deletedLocalMessageIds.has(message.id)) continue;
+      for (; idx < items.length; idx += 1) {
+        const message = items[idx];
+        if (deletedLocalMessageIds.has(message.id)) {
+          uploadQueue.delete(message.id);
+          continue;
+        }
         await syncLocalWeixinCloudMessageToCloud(message);
+        // Only remove after cloud upload succeeds so failures don't silently drop unsent messages
+        uploadQueue.delete(message.id);
       }
     } catch (err) {
       console.warn("[WeixinCloudSync] local upload failed:", err);
       emitWeixinSyncToast(`微信消息上传云端失败：${err instanceof Error ? err.message : String(err)}`, { id: "weixin-upload", throttleMs: 30_000, duration: 4000 });
     } finally {
       uploadInFlight = false;
-      if (uploadQueue.size > 0) scheduleUploadFlush();
+      if (uploadQueue.size > 0 && idx === items.length) scheduleUploadFlush();
     }
   };
 

@@ -43,10 +43,24 @@ object NativeLlmHttpBridge {
         @Volatile var error: String = ""
         @Volatile var call: Call? = null
         @Volatile var lastNotifyAt: Long = 0L
+        @Volatile var finishedAt: Long = 0L
         val chunks = ConcurrentLinkedQueue<String>()
     }
 
     private val states = ConcurrentHashMap<String, RequestState>()
+    private const val STALE_FINISHED_TTL_MS = 5 * 60_000L
+
+    private fun pruneStaleStates() {
+        val now = System.currentTimeMillis()
+        val it = states.entries.iterator()
+        while (it.hasNext()) {
+            val e = it.next()
+            val st = e.value
+            if (st.done && st.finishedAt > 0L && now - st.finishedAt > STALE_FINISHED_TTL_MS) {
+                it.remove()
+            }
+        }
+    }
 
     fun start(
         requestId: String,
@@ -57,9 +71,14 @@ object NativeLlmHttpBridge {
         stream: Boolean,
     ): Boolean {
         if (requestId.isBlank() || url.isBlank()) return false
+        pruneStaleStates()
         val upperMethod = method.ifBlank { "POST" }.uppercase()
         val state = RequestState()
-        states[requestId] = state
+        states.put(requestId, state)?.let { prev ->
+            prev.aborted = true
+            prev.done = true
+            runCatching { prev.call?.cancel() }
+        }
 
         val reqBuilder = runCatching { Request.Builder().url(url) }.getOrNull() ?: run {
             states.remove(requestId)
@@ -72,6 +91,7 @@ object NativeLlmHttpBridge {
             val it = headersObj.keys()
             while (it.hasNext()) {
                 val k = it.next()
+                if (headersObj.isNull(k)) continue
                 val v = headersObj.optString(k, "")
                 if (k.equals("Content-Type", ignoreCase = true) && v.isNotBlank()) {
                     explicitContentType = v
@@ -127,6 +147,7 @@ object NativeLlmHttpBridge {
                         }
                     }
                     state.done = true
+                    state.finishedAt = System.currentTimeMillis()
                     notifyWebView(requestId, force = true)
                 }
             } catch (e: Exception) {
@@ -134,6 +155,7 @@ object NativeLlmHttpBridge {
                     state.error = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
                 }
                 state.done = true
+                state.finishedAt = System.currentTimeMillis()
                 notifyWebView(requestId, force = true)
             }
         }

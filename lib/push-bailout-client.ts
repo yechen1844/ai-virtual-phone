@@ -419,6 +419,8 @@ function buildQuietWindowMeta(): { startMin: number; endMin: number; tzOffsetMin
     };
 }
 
+const idleCleanupTimers = new Map<string, number>();
+
 /** 冷场重连兜底：按「用户最后一条消息 + 间隔」预约服务端触发；
  *  服务端触发一次后会自动排下一发（连发上限内），用户回复后客户端重挂新周期。 */
 export async function armIdleReconnectBailout(rule: IdleReconnectRule): Promise<BailoutArmResult> {
@@ -503,8 +505,14 @@ export async function armIdleReconnectBailout(rule: IdleReconnectRule): Promise<
         void cancelBailoutPrefix(`idle:${rule.id}:`, triggerKey);
         // 服务端是"生成完才插入下一轮续排任务"——上面的清理可能赶在插入前跑完，
         // 旧链尾巴漏网就会和新链并存多发一轮。延迟再扫一次兜住这个竞态；
-        // 新链首发至少在 30 秒后才会生成续排任务，10 秒时点不会误伤。
-        window.setTimeout(() => void cancelBailoutPrefix(`idle:${rule.id}:`, triggerKey), 10_000);
+        // 用 per-rule timer 覆盖，避免 10 秒内重挂的新单被上一轮旧定时器误删。
+        const prevTimer = idleCleanupTimers.get(rule.id);
+        if (prevTimer !== undefined) window.clearTimeout(prevTimer);
+        const timerId = window.setTimeout(() => {
+            if (idleCleanupTimers.get(rule.id) === timerId) idleCleanupTimers.delete(rule.id);
+            void cancelBailoutPrefix(`idle:${rule.id}:`, triggerKey);
+        }, 10_000);
+        idleCleanupTimers.set(rule.id, timerId);
         return { ok: true };
     } catch (err) {
         console.warn("[PushBailout] idle reconnect arm failed:", err);

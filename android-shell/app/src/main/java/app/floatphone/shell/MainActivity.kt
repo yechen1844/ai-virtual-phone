@@ -252,7 +252,6 @@ class MainActivity : AppCompatActivity() {
 
         // 冷启动带深链（如来电接听）直接加载目标；否则加载首页
         webView.loadUrl(consumeOpenUrl(intent) ?: SITE_URL)
-        ensurePushService()
     }
 
     /** singleTask：App 已在运行时（如全屏来电页接听）通过 onNewIntent 送达深链 */
@@ -374,6 +373,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         CookieManager.getInstance().flush()
+        if (webViewRef === webView) webViewRef = null
         webView.destroy()
         super.onDestroy()
     }
@@ -434,14 +434,21 @@ class MainActivity : AppCompatActivity() {
                     // Android 9 及以下：直接写公共下载目录（Manifest 已带 WRITE_EXTERNAL_STORAGE）
                     outFile.writeBytes(bytes)
                 }
-                Toast.makeText(this@MainActivity, "已保存到「下载」目录：$safeName", Toast.LENGTH_LONG).show()
-                runCatching {
-                    this@MainActivity.sendBroadcast(Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, Uri.fromFile(outFile)))
+                runOnUiThread {
+                    Toast.makeText(this@MainActivity, "已保存到「下载」目录：$safeName", Toast.LENGTH_LONG).show()
+                }
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                    runCatching {
+                        @Suppress("DEPRECATION")
+                        this@MainActivity.sendBroadcast(Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, Uri.fromFile(outFile)))
+                    }
                 }
             } catch (e: Exception) {
-                try {
-                    Toast.makeText(this@MainActivity, "下载失败：${e.message}", Toast.LENGTH_LONG).show()
-                } catch (_: Exception) { /* 忽略 */ }
+                runOnUiThread {
+                    try {
+                        Toast.makeText(this@MainActivity, "下载失败：${e.message}", Toast.LENGTH_LONG).show()
+                    } catch (_: Exception) { /* 忽略 */ }
+                }
             }
         }
 

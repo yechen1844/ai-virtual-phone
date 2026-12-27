@@ -67,6 +67,7 @@ class KeepAliveService : Service() {
 
         private val wakeLockLock = Any()
         private var wakeLock: PowerManager.WakeLock? = null
+        private val activeAlertTaskCount = java.util.concurrent.atomic.AtomicInteger(0)
 
         /** 闹钟到点/短时交接用：只唤醒 CPU 45 秒，够拉起服务并进入请求流程 */
         fun acquireWakeHandoff(c: Context, timeoutMs: Long = 45_000L) {
@@ -94,7 +95,11 @@ class KeepAliveService : Service() {
 
         fun releaseWakeLockIfIdle() {
             synchronized(wakeLockLock) {
-                if (activePetChatCount.get() > 0 || instance?.firingTimedWakeIds?.isNotEmpty() == true) return
+                if (
+                    activePetChatCount.get() > 0 ||
+                    activeAlertTaskCount.get() > 0 ||
+                    instance?.firingTimedWakeIds?.isNotEmpty() == true
+                ) return
                 runCatching {
                     if (wakeLock?.isHeld == true) wakeLock?.release()
                 }
@@ -103,7 +108,9 @@ class KeepAliveService : Service() {
         }
 
         fun hasActiveBgTask(): Boolean =
-            activePetChatCount.get() > 0 || instance?.firingTimedWakeIds?.isNotEmpty() == true
+            activePetChatCount.get() > 0 ||
+                activeAlertTaskCount.get() > 0 ||
+                instance?.firingTimedWakeIds?.isNotEmpty() == true
 
         fun isTaskFiring(id: String): Boolean =
             instance?.firingTimedWakeIds?.contains(id) == true
@@ -132,6 +139,7 @@ class KeepAliveService : Service() {
     private val firingTimedWakeIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     private val completedBgTaskIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     private val networkExecutor = Executors.newSingleThreadExecutor()
+    private val petChatExecutor = Executors.newSingleThreadExecutor()
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(700, TimeUnit.SECONDS)
@@ -278,6 +286,8 @@ class KeepAliveService : Service() {
         petOverlay = null
 
         stopSilenceAudioAndMediaSession()
+        runCatching { networkExecutor.shutdown() }
+        runCatching { petChatExecutor.shutdown() }
         instance = null
         super.onDestroy()
     }
@@ -497,7 +507,7 @@ class KeepAliveService : Service() {
 
         // 计入「桌宠直聊生成中」：本轮回复落账之前，Web 端不得抢跑合流/重编 nativeBgBundle
         activePetChatCount.incrementAndGet()
-        networkExecutor.execute {
+        petChatExecutor.execute {
             try {
                 val imageDataUrl = if (includeScreen && allowVision) captureScreenForPetSync() else ""
                 val screenshotPath = if (imageDataUrl.isNotBlank()) FloatCompanionStore.savePetScreenshotFile(this, imageDataUrl) else ""
@@ -838,8 +848,10 @@ class KeepAliveService : Service() {
         val charName = specWrapper.optString("charName").ifBlank { "Char" }
         val userName = specWrapper.optString("userName").ifBlank { "你" }
 
+        activeAlertTaskCount.incrementAndGet()
         acquireTaskWakeLock(this)
         networkExecutor.execute {
+            try {
             val priorPendingTurns = if (sessionId.isNotBlank()) {
                 FloatCompanionStore.getPendingNativeTurns(this, sessionId)
             } else {
@@ -895,6 +907,10 @@ class KeepAliveService : Service() {
                 stripTexts = prefs.stripTexts,
                 outputRegexRules = prefs.outputRegexRules,
             )
+            } finally {
+                activeAlertTaskCount.decrementAndGet()
+                releaseWakeLockIfIdle()
+            }
         }
     }
 
@@ -995,8 +1011,10 @@ class KeepAliveService : Service() {
             val allowVision = specWrapper.optBoolean("allowVision", false) ||
                 runCatching { JSONObject(FloatCompanionStore.getPetConfigJson(this)).optBoolean("allowVision", false) }.getOrDefault(false)
 
+            activeAlertTaskCount.incrementAndGet()
             acquireTaskWakeLock(this)
             networkExecutor.execute {
+                try {
                 // 先在切回前快照挂起的桌宠增量对话与屏幕画面，避免 bringTargetToFront 触发合流后把 pendingTurns 清空导致本次召回漏历史
                 val priorPendingTurns = if (sessionId.isNotBlank()) {
                     FloatCompanionStore.getPendingNativeTurns(this, sessionId)
@@ -1080,6 +1098,10 @@ class KeepAliveService : Service() {
                             null,
                         )
                     }, 350L)
+                }
+                } finally {
+                    activeAlertTaskCount.decrementAndGet()
+                    releaseWakeLockIfIdle()
                 }
             }
             return
@@ -1269,13 +1291,14 @@ class KeepAliveService : Service() {
                                     outputRegexRules = prefs.outputRegexRules,
                                 )
                             }
-                        } else if (!ok) {
-                            // 记录真实错误而不是静默吞掉，方便回小手机查看原因
+                        } else {
+                            // 覆盖 !ok 以及 ok && 正文完全为空（防止每 15 秒无限重试烧额度与耗电）
+                            val errMsg = if (!ok) replyOrErr else "模型返回空正文，已跳过重试避免循环消耗"
                             completedBgTaskIds.add(id)
                             FloatCompanionStore.markCompletedBgTask(this, id)
                             FloatCompanionStore.appendDeliveredWake(
                                 this, id, sessionId, characterId, "",
-                                kind = kind, ruleId = ruleId, errorText = replyOrErr,
+                                kind = kind, ruleId = ruleId, errorText = errMsg,
                             )
                         }
                     } finally {
@@ -1374,12 +1397,14 @@ class KeepAliveService : Service() {
                         stripTexts = prefs.stripTexts,
                         outputRegexRules = prefs.outputRegexRules,
                     )
-                } else if (!ok) {
+                } else {
+                    val errMsg = if (!ok) replyOrErr else "模型返回空正文，已跳过重试避免循环消耗"
+                    completedBgTaskIds.add(proId)
                     FloatCompanionStore.markCompletedBgTask(this, proId)
                     FloatCompanionStore.setLastNativeProactiveAt(this, System.currentTimeMillis())
                     FloatCompanionStore.appendDeliveredWake(
                         this, proId, sessionId, characterId, "",
-                        kind = "pet_proactive", errorText = replyOrErr,
+                        kind = "pet_proactive", errorText = errMsg,
                     )
                 }
             } finally {

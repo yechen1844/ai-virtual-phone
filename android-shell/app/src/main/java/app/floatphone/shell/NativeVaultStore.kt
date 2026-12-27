@@ -140,7 +140,7 @@ object NativeVaultStore {
             w.gzip.flush()
             runCatching { w.fos.fd.sync() }
             w.writer.close()
-            if (w.targetFile.exists()) w.targetFile.delete()
+            // POSIX rename() atomically replaces targetFile when on the same filesystem
             val moved = w.tmpFile.renameTo(w.targetFile)
             if (!moved) {
                 w.tmpFile.copyTo(w.targetFile, overwrite = true)
@@ -186,7 +186,7 @@ object NativeVaultStore {
             w.bos.flush()
             runCatching { w.fos.fd.sync() }
             w.bos.close()
-            if (w.targetFile.exists()) w.targetFile.delete()
+            // POSIX rename() atomically replaces targetFile when on the same filesystem
             val moved = w.tmpFile.renameTo(w.targetFile)
             if (!moved) {
                 w.tmpFile.copyTo(w.targetFile, overwrite = true)

@@ -411,6 +411,7 @@ object FloatCompanionStore {
         return until > System.currentTimeMillis()
     }
 
+    @Synchronized
     fun lockApp(ctx: Context, packageName: String, minutes: Int, reason: String = ""): Boolean {
         if (isProtectedPackage(ctx, packageName)) return false
         val now = System.currentTimeMillis()
@@ -432,12 +433,14 @@ object FloatCompanionStore {
         return true
     }
 
+    @Synchronized
     fun unlockApp(ctx: Context, packageName: String) {
         val locks = getAppLocks(ctx)
         locks.remove(packageName)
         prefs(ctx).edit().putString(KEY_APP_LOCKS_JSON, locks.toString()).apply()
     }
 
+    @Synchronized
     fun unlockAllApps(ctx: Context): Int {
         val locks = getAppLocks(ctx)
         val count = locks.length()
@@ -514,7 +517,15 @@ object FloatCompanionStore {
         return info
     }
 
-    // ── 今日步数基线持久化（硬件 TYPE_STEP_COUNTER 累计值按自然日换算） ──
+    // ── 今日步数基线持久化（硬件 TYPE_STEP_COUNTER 累计值按自然日换算，内存高频更新 + 节流落盘省电） ──
+    @Volatile private var memStepDay: String = ""
+    @Volatile private var memStepBaseline: Int = 0
+    @Volatile private var memStepLastRaw: Int = 0
+    @Volatile private var memStepCarryOffset: Int = 0
+    @Volatile private var lastStepPersistAtMs: Long = 0L
+    @Volatile private var lastStepPersistedRaw: Int = -1
+    private const val STEP_PERSIST_MIN_DELTA = 10
+    private const val STEP_PERSIST_MIN_INTERVAL_MS = 30_000L
 
     private fun todayDateKey(): String =
         SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
@@ -524,8 +535,21 @@ object FloatCompanionStore {
         if (rawCumulativeSteps < 0) return getTodayRecordedSteps(ctx)
         val sp = prefs(ctx)
         val today = todayDateKey()
-        val savedDay = sp.getString(KEY_STEP_DAY, "") ?: ""
-        if (savedDay != today) {
+        val now = System.currentTimeMillis()
+        if (memStepDay.isEmpty()) {
+            memStepDay = sp.getString(KEY_STEP_DAY, "") ?: ""
+            memStepBaseline = sp.getInt(KEY_STEP_BASELINE, rawCumulativeSteps)
+            memStepLastRaw = sp.getInt(KEY_STEP_LAST_RAW, rawCumulativeSteps)
+            memStepCarryOffset = sp.getInt(KEY_STEP_CARRY_OFFSET, 0)
+            lastStepPersistedRaw = memStepLastRaw
+        }
+        if (memStepDay != today) {
+            memStepDay = today
+            memStepBaseline = rawCumulativeSteps
+            memStepLastRaw = rawCumulativeSteps
+            memStepCarryOffset = 0
+            lastStepPersistedRaw = rawCumulativeSteps
+            lastStepPersistAtMs = now
             sp.edit()
                 .putString(KEY_STEP_DAY, today)
                 .putInt(KEY_STEP_BASELINE, rawCumulativeSteps)
@@ -534,29 +558,44 @@ object FloatCompanionStore {
                 .apply()
             return 0
         }
-        var baseline = sp.getInt(KEY_STEP_BASELINE, rawCumulativeSteps)
-        val lastRaw = sp.getInt(KEY_STEP_LAST_RAW, rawCumulativeSteps)
-        var carryOffset = sp.getInt(KEY_STEP_CARRY_OFFSET, 0)
-        if (rawCumulativeSteps < lastRaw) {
-            carryOffset += (lastRaw - baseline).coerceAtLeast(0)
-            baseline = rawCumulativeSteps
+        var rolledBack = false
+        if (rawCumulativeSteps < memStepLastRaw) {
+            memStepCarryOffset += (memStepLastRaw - memStepBaseline).coerceAtLeast(0)
+            memStepBaseline = rawCumulativeSteps
+            rolledBack = true
         }
-        sp.edit()
-            .putInt(KEY_STEP_BASELINE, baseline)
-            .putInt(KEY_STEP_LAST_RAW, rawCumulativeSteps)
-            .putInt(KEY_STEP_CARRY_OFFSET, carryOffset)
-            .apply()
-        return carryOffset + (rawCumulativeSteps - baseline).coerceAtLeast(0)
+        memStepLastRaw = rawCumulativeSteps
+        if (
+            rolledBack ||
+            Math.abs(rawCumulativeSteps - lastStepPersistedRaw) >= STEP_PERSIST_MIN_DELTA ||
+            now - lastStepPersistAtMs >= STEP_PERSIST_MIN_INTERVAL_MS
+        ) {
+            lastStepPersistedRaw = rawCumulativeSteps
+            lastStepPersistAtMs = now
+            sp.edit()
+                .putInt(KEY_STEP_BASELINE, memStepBaseline)
+                .putInt(KEY_STEP_LAST_RAW, memStepLastRaw)
+                .putInt(KEY_STEP_CARRY_OFFSET, memStepCarryOffset)
+                .apply()
+        }
+        return memStepCarryOffset + (memStepLastRaw - memStepBaseline).coerceAtLeast(0)
     }
 
     @Synchronized
     fun getTodayRecordedSteps(ctx: Context): Int {
-        val sp = prefs(ctx)
         val today = todayDateKey()
+        if (memStepDay == today) {
+            return memStepCarryOffset + (memStepLastRaw - memStepBaseline).coerceAtLeast(0)
+        }
+        val sp = prefs(ctx)
         if (sp.getString(KEY_STEP_DAY, "") != today) return 0
         val baseline = sp.getInt(KEY_STEP_BASELINE, 0)
         val lastRaw = sp.getInt(KEY_STEP_LAST_RAW, baseline)
         val carryOffset = sp.getInt(KEY_STEP_CARRY_OFFSET, 0)
+        memStepDay = today
+        memStepBaseline = baseline
+        memStepLastRaw = lastRaw
+        memStepCarryOffset = carryOffset
         return carryOffset + (lastRaw - baseline).coerceAtLeast(0)
     }
 
@@ -839,13 +878,63 @@ object FloatCompanionStore {
         prefs(ctx).edit().putString(KEY_MAIN_CHAT_TAIL_TURNS_JSON, kept.toString()).apply()
     }
 
+    @Volatile private var cachedBgBundleJson: String? = null
+    private val bgBundleWriteLock = Any()
+    private val bgBundleFileName = "native_bg_bundle.json"
+
+    private fun bgBundleFile(ctx: Context): File = File(ctx.filesDir, bgBundleFileName)
+
     fun saveNativeBgBundleJson(ctx: Context, json: String) {
+        // 拆出 SharedPreferences 独立文件存储，避免步数/状态等小键写入时反复重写整个大 XML（省电且防 ANR）
         // 不在此处按 builtAt 盲清 pendingNativeTurns；待合流队列只由 reconcileNativeDeliveredWakes 在吸收完 deliveredWakes 后按 maxDeliveredAt 精确清理
-        prefs(ctx).edit().putString(KEY_BG_BUNDLE_JSON, json).apply()
+        val payload = json.ifBlank { "{}" }
+        synchronized(bgBundleWriteLock) {
+            cachedBgBundleJson = payload
+            runCatching {
+                val target = bgBundleFile(ctx)
+                val tmp = File(ctx.filesDir, "$bgBundleFileName.tmp")
+                tmp.writeText(payload, Charsets.UTF_8)
+                if (!tmp.renameTo(target)) {
+                    tmp.copyTo(target, overwrite = true)
+                    tmp.delete()
+                }
+                val sp = prefs(ctx)
+                if (sp.contains(KEY_BG_BUNDLE_JSON)) {
+                    sp.edit().remove(KEY_BG_BUNDLE_JSON).apply()
+                }
+            }.onFailure {
+                // 文件写入异常时回退旧 SharedPreferences 保证不丢包
+                prefs(ctx).edit().putString(KEY_BG_BUNDLE_JSON, payload).apply()
+            }
+        }
     }
 
     fun getNativeBgBundle(ctx: Context): JSONObject {
-        val raw = prefs(ctx).getString(KEY_BG_BUNDLE_JSON, "{}") ?: "{}"
+        val raw = cachedBgBundleJson ?: synchronized(bgBundleWriteLock) {
+            cachedBgBundleJson ?: run {
+                val f = bgBundleFile(ctx)
+                val loaded = if (f.exists() && f.isFile) {
+                    runCatching { f.readText(Charsets.UTF_8) }.getOrNull()
+                } else {
+                    // 一次性平滑迁移旧 SharedPreferences 中的 bundle 到独立文件
+                    val legacy = prefs(ctx).getString(KEY_BG_BUNDLE_JSON, null)
+                    if (!legacy.isNullOrBlank()) {
+                        runCatching {
+                            val tmp = File(ctx.filesDir, "$bgBundleFileName.tmp")
+                            tmp.writeText(legacy, Charsets.UTF_8)
+                            if (!tmp.renameTo(f)) {
+                                tmp.copyTo(f, overwrite = true)
+                                tmp.delete()
+                            }
+                            prefs(ctx).edit().remove(KEY_BG_BUNDLE_JSON).apply()
+                        }
+                    }
+                    legacy
+                } ?: "{}"
+                cachedBgBundleJson = loaded
+                loaded
+            }
+        }
         return runCatching { JSONObject(raw) }.getOrElse { JSONObject() }
     }
 
