@@ -210,6 +210,10 @@ export type ChatMessage = {
         xiaohongshuImages?: string[];             // 全部配图 data URL（发送后三轮内注入视觉，不进聊天 UI）
         xiaohongshuHotComments?: { nickname: string; content: string; likedCount?: number | string }[]; // 首屏热评
         xiaohongshuStats?: string;                // 互动数据描述（赞/藏/评）
+        xiaohongshuNoteId?: string;               // 真实小红书笔记 ID
+        xiaohongshuNoteUrl?: string;              // 真实小红书原帖链接
+        xiaohongshuCoverUrl?: string;             // 真实小红书封面外链（no-referrer 加载）
+        xiaohongshuIsReal?: boolean;              // 是否来自真实小红书漫游
         // ── 转发卡片（多选转发聊天记录）──
         forwardFrom?: string;                     // 来源描述，如「我 与 张三」「群聊『三人行』」
         forwardCount?: number;                    // 转发的消息条数

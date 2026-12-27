@@ -27,6 +27,8 @@ import { FloatCompanionApp } from "@/components/float-companion-app";
 import { REALITY_BRIDGE_APP_EVENT_NAME, REALITY_BRIDGE_DATA_EVENT } from "@/lib/reality-bridge/types";
 import { DiaryApp } from "@/components/diary/diary-app";
 import { XiaohongshuApp } from "@/components/xiaohongshu/xiaohongshu-app";
+import { RoamTrailApp } from "@/components/roam-trail/roam-trail-app";
+import { DESKTOP_VISIBILITY_CHANGED_EVENT, isVirtualXhsHidden } from "@/lib/roam-trail-storage";
 import { StoryApp } from "@/components/story/story-app";
 import { VnApp } from "@/components/vn/vn-app";
 import ReadingApp from "@/components/reading/reading-app";
@@ -908,11 +910,22 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
   const [dwellingMounted, setDwellingMounted] = useState(false);
   const [xiaohongshuMounted, setXiaohongshuMounted] = useState(false);
   const [xiaohongshuBusy, setXiaohongshuBusy] = useState(false);
+  const [roamTrailMounted, setRoamTrailMounted] = useState(false);
+  const [roamTrailBusy, setRoamTrailBusy] = useState(false);
+  const [hideVirtualXhsIcon, setHideVirtualXhsIcon] = useState(false);
   const [shoppingMounted, setShoppingMounted] = useState(false);
   const [shoppingBusy, setShoppingBusy] = useState(false);
   if (activeApp === "dwelling" && !dwellingMounted) setDwellingMounted(true);
   if (activeApp === "xiaohongshu" && !xiaohongshuMounted) setXiaohongshuMounted(true);
+  if (activeApp === "roam_trail" && !roamTrailMounted) setRoamTrailMounted(true);
   if (activeApp === "shopping" && !shoppingMounted) setShoppingMounted(true);
+
+  useEffect(() => {
+    const syncVisibility = () => setHideVirtualXhsIcon(isVirtualXhsHidden());
+    syncVisibility();
+    window.addEventListener(DESKTOP_VISIBILITY_CHANGED_EVENT, syncVisibility);
+    return () => window.removeEventListener(DESKTOP_VISIBILITY_CHANGED_EVENT, syncVisibility);
+  }, []);
   const [widgets, setWidgets] = useState<WidgetInstance[]>([]);
   const [incomingCall, setIncomingCall] = useState<{
     sessionId: string; type: "voice" | "video"; charName: string; charAvatar: string | null; isGroup?: boolean;
@@ -3811,6 +3824,15 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
     setXiaohongshuMounted(false);
   }, [xiaohongshuBusy]);
 
+  const handleCloseRoamTrail = useCallback(() => {
+    setActiveApp(null);
+    if (roamTrailBusy) {
+      setNotice("漫游仍在后台进行，逛完会记入轨迹。");
+      return;
+    }
+    setRoamTrailMounted(false);
+  }, [roamTrailBusy]);
+
   const handleCloseShopping = useCallback((isBusy?: boolean) => {
     const shouldKeepMounted = isBusy ?? shoppingBusy;
     setActiveApp(null);
@@ -4009,7 +4031,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
       return <DiaryApp onClose={() => setActiveApp(null)} onNotice={setNotice} />;
     }
 
-    if (activeApp === "xiaohongshu") {
+    if (activeApp === "xiaohongshu" || activeApp === "roam_trail") {
       return null;
     }
 
@@ -4573,6 +4595,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
                                   </button>
                                 );
                               }
+                              if (iconId === "xiaohongshu" && hideVirtualXhsIcon) return null;
                               const icon = getDesktopIconMeta(iconId);
                               if (!icon) return null;
                               const customApp = icon.customApp;
@@ -4650,7 +4673,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
                   </>
                 ) : (
                   <>
-                    <section className="phone-app-pane" style={activeApp === "dwelling" || activeApp === "xiaohongshu" || activeApp === "shopping" ? { display: "none" } : undefined}>
+                    <section className="phone-app-pane" style={activeApp === "dwelling" || activeApp === "xiaohongshu" || activeApp === "roam_trail" || activeApp === "shopping" ? { display: "none" } : undefined}>
                       {renderAppBody()}
                     </section>
                     {/* DwellingApp stays mounted while generating — auto-unmounts when idle */}
@@ -4678,6 +4701,16 @@ html,body{margin:0;padding:0;width:100%;height:100%;background:#121110;color:rgb
                           setXiaohongshuMounted(false);
                         }
                       }}
+                    />
+                  </section>
+                )}
+                {roamTrailMounted && (
+                  <section className="phone-app-pane" style={activeApp !== "roam_trail" ? { display: "none" } : undefined}>
+                    <RoamTrailApp
+                      onClose={handleCloseRoamTrail}
+                      onNotice={setNotice}
+                      visible={activeApp === "roam_trail"}
+                      onBusyChange={setRoamTrailBusy}
                     />
                   </section>
                 )}

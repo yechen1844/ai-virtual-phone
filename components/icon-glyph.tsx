@@ -43,6 +43,7 @@ import {
   mdiStorefrontOutline,
   mdiSprout,
   mdiFilmstrip,
+  mdiFootPrint,
 } from "@mdi/js";
 
 type IconGlyphProps = {
@@ -61,6 +62,7 @@ const MDI_PATHS: Record<IconId, string> = {
   game: mdiGamepadVariant,
   appmarket: mdiPackageVariant,
   xiaohongshu: mdiPackageVariant,
+  roam_trail: mdiFootPrint,
   checkphone: mdiCellphone,
   shopping: mdiShopping,
   calendar: mdiCalendarMonth,

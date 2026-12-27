@@ -12,6 +12,7 @@ const PROMPT_EVENT_LABEL_PATTERN = [
   "小游戏",
   "便签墙",
   "小红书",
+  "轨迹",
   "访谈",
   "共创",
   "小剧场",

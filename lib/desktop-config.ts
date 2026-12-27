@@ -10,6 +10,7 @@ export type IconId =
   | "game"
   | "appmarket"
   | "xiaohongshu"
+  | "roam_trail"
   | "dwelling"
   | "checkphone"
   | "shopping"
@@ -65,6 +66,7 @@ export const PAGE_2_DEFAULT: IconId[] = [
   "game",
   "appmarket",
   "xiaohongshu",
+  "roam_trail",
   "dwelling",
   "story",
   "vnmode",
@@ -90,6 +92,12 @@ export const ICONS: Record<IconId, IconMeta> = {
   xiaohongshu: {
     id: "xiaohongshu",
     label: "\u5C0F\u7EA2\u4E66",
+    tone: "var(--c-icon-rose)",
+    placeholder: false
+  },
+  roam_trail: {
+    id: "roam_trail",
+    label: "轨迹",
     tone: "var(--c-icon-rose)",
     placeholder: false
   },

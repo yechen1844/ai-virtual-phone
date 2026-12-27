@@ -23,7 +23,25 @@ import {
 } from "./tool-storage";
 import { executeCustomAppToolCall } from "./custom-app-tool-runtime";
 import { characterWorkspace, agentComputerRequest, isAgentComputerConfigured } from "./agent-computer";
-import { AGENT_COMPUTER_CAPABILITY_ID, CALENDAR_MANAGEMENT_CAPABILITY_ID, LOCAL_DATA_LIBRARY_CAPABILITY_ID, MEMORY_WRITE_CAPABILITY_ID, MUSIC_CONTROL_CAPABILITY_ID, NOTE_WALL_CAPABILITY_ID, PHONE_GUARDIAN_CAPABILITY_ID, REALITY_BRIDGE_CAPABILITY_ID, SCHEDULE_NOTE_CAPABILITY_ID, SEND_FILE_CAPABILITY_ID, TIMED_WAKE_CAPABILITY_ID, TOOLBOX_MANAGEMENT_CAPABILITY_ID, getInternalCapability } from "./internal-capability-storage";
+import { AGENT_COMPUTER_CAPABILITY_ID, CALENDAR_MANAGEMENT_CAPABILITY_ID, LOCAL_DATA_LIBRARY_CAPABILITY_ID, MEMORY_WRITE_CAPABILITY_ID, MUSIC_CONTROL_CAPABILITY_ID, NOTE_WALL_CAPABILITY_ID, PHONE_GUARDIAN_CAPABILITY_ID, REALITY_BRIDGE_CAPABILITY_ID, ROAM_TRAIL_CAPABILITY_ID, SCHEDULE_NOTE_CAPABILITY_ID, SEND_FILE_CAPABILITY_ID, TIMED_WAKE_CAPABILITY_ID, TOOLBOX_MANAGEMENT_CAPABILITY_ID, getInternalCapability } from "./internal-capability-storage";
+import { loadChatSessions, pushChatMessage } from "./chat-storage";
+import {
+    appendRoamTrailEntry,
+    getRoamPlatformLabel,
+    searchRoamTrailEntries,
+    type RoamTrailNoteRef,
+    type RoamTrailOrigin,
+} from "./roam-trail-storage";
+import {
+    favoriteXhsLiteNote,
+    getCachedXhsLiteNote,
+    getXhsLiteDetail,
+    likeXhsLiteNote,
+    listXhsLiteFeeds,
+    loadXhsLiteConfig,
+    searchXhsLiteNotes,
+    type XhsLiteNoteSummary,
+} from "./xhs-lite/client";
 import { appendCompanionLog, getActiveAppLocks, getInstalledApps, getRealPhoneState, getTodayAppUsage, getTodaySteps, inspectRealApp, isFloatCompanionNativeAvailable, loadCompanionRules, setPhoneAlarm, takeRealPhoneScreenshot } from "./float-companion";
 import {
     DEFAULT_STATE_EXPIRE_MINUTES,
@@ -120,6 +138,8 @@ export type ToolExecutionContext = {
     sessionId?: string;
     characterId?: string;
     sourceEngine?: "chat" | "group_chat" | "custom_app";
+    roamRunId?: string;
+    roamOrigin?: RoamTrailOrigin;
     signal?: AbortSignal;
     onShortcutCommandCreated?: (command: {
         id: string;
@@ -819,6 +839,7 @@ async function executeInternalTool(call: ToolCall, context?: ToolExecutionContex
     if (call.name === "稍后主动联系" || call.name === "设置定时醒来") return executeTimedWakeTool(call, context);
     if (isScheduleNoteToolName(call.name)) return executeScheduleNoteTool(call, context);
     if (isPhoneGuardianToolName(call.name)) return executePhoneGuardianTool(call, context);
+    if (isRoamTrailToolName(call.name)) return executeRoamTrailTool(call, context);
 
     if (call.name !== "写入记忆") return null;
 
@@ -5631,6 +5652,318 @@ async function executePhoneGuardianTool(call: ToolCall, _context?: ToolExecution
     }
 
     return { name: call.name, success: false, error: `未知的身旁陪伴动作：${call.name}` };
+}
+
+// ── RoamTrail / Real Xiaohongshu (小红书漫游) ─────────────────────
+
+const ROAM_TRAIL_TOOL_NAMES = new Set([
+    "刷小红书首页",
+    "搜索小红书",
+    "查看小红书笔记",
+    "点赞小红书",
+    "收藏小红书",
+    "分享小红书笔记",
+    "发主动消息",
+    "记录念头",
+    "搜索轨迹",
+]);
+
+export function isRoamTrailToolName(name: string): boolean {
+    return ROAM_TRAIL_TOOL_NAMES.has(name);
+}
+
+function toNoteRef(note: XhsLiteNoteSummary): RoamTrailNoteRef {
+    return {
+        noteId: note.noteId,
+        title: note.title,
+        author: note.author,
+        desc: note.desc,
+        likes: note.likes,
+        coverUrl: note.coverUrl,
+        noteUrl: note.noteUrl,
+        xsecToken: note.xsecToken,
+        tags: note.tags,
+    };
+}
+
+function formatXhsNoteList(notes: XhsLiteNoteSummary[]): string {
+    if (notes.length === 0) return "没有拿到笔记结果。";
+    return notes.map((n, idx) => {
+        const typeLabel = n.noteType === "video" ? "视频" : "图文";
+        const snippet = n.desc ? ` — ${n.desc.replace(/\s+/g, " ")}` : "";
+        return `${idx + 1}. 《${n.title}》 [${typeLabel}] (noteId: ${n.noteId}) 作者：${n.author} | 赞：${n.likes}${snippet}`;
+    }).join("\n");
+}
+
+function resolveDirectChatSessionId(context?: ToolExecutionContext): string | null {
+    if (context?.sessionId) {
+        const match = loadChatSessions().find(s => s.id === context.sessionId);
+        if (match) return match.id;
+    }
+    if (context?.characterId) {
+        const direct = loadChatSessions().find(s => !s.isGroup && s.contactId === context.characterId);
+        if (direct) return direct.id;
+    }
+    return null;
+}
+
+async function executeRoamTrailTool(call: ToolCall, context?: ToolExecutionContext): Promise<ToolResult> {
+    const capability = getInternalCapability(ROAM_TRAIL_CAPABILITY_ID);
+    if (!capability || !capability.enabled || capability.mode === "off") {
+        return { name: call.name, success: false, error: "「小红书」能力未启用（工具箱 → 内置能力）" };
+    }
+    const charId = context?.characterId || "";
+    const runId = context?.roamRunId;
+    const origin: RoamTrailOrigin = context?.roamOrigin || (runId ? "roam" : "chat");
+    const args = call.args || {};
+
+    if (call.name === "搜索轨迹") {
+        if (!charId) return { name: call.name, success: false, error: "缺少角色信息，无法检索轨迹。" };
+        const keyword = typeof args.keyword === "string" ? args.keyword.trim() : undefined;
+        const onlyThoughts = args.onlyThoughts === true;
+        const entries = searchRoamTrailEntries(charId, { keyword, onlyThoughts });
+        if (entries.length === 0) {
+            return { name: call.name, success: true, data: "暂时没有找到匹配的漫游轨迹。" };
+        }
+        const lines = entries.map(e => {
+            const timeStr = new Date(e.createdAtMs || Date.parse(e.createdAt)).toLocaleString("zh-CN", { hour12: false });
+            const base = `[${timeStr} · ${getRoamPlatformLabel(e.platform)}] ${e.summary}`;
+            const extraThought = e.thought ? ` | 念头：“${e.thought}”` : "";
+            const extraNotes = e.notes?.length ? ` | 笔记：${e.notes.map(n => `《${n.title}》(${n.noteId})`).join("、")}` : "";
+            return base + extraThought + extraNotes;
+        });
+        return { name: call.name, success: true, data: lines.join("\n") };
+    }
+
+    if (call.name === "记录念头") {
+        const thought = typeof args.thought === "string" ? args.thought.trim() : "";
+        if (!thought) return { name: call.name, success: false, error: "请提供念头内容（thought）。" };
+        if (!charId) return { name: call.name, success: false, error: "缺少角色信息，无法写入轨迹。" };
+        const summary = typeof args.summary === "string" && args.summary.trim()
+            ? args.summary.trim()
+            : "记录了这次漫游后的念头";
+        appendRoamTrailEntry({
+            characterId: charId,
+            platform: "xiaohongshu",
+            kind: "thought",
+            runId,
+            origin,
+            summary,
+            thought,
+        });
+        return { name: call.name, success: true, data: `已把念头写进漫游轨迹：「${thought}」` };
+    }
+
+    if (call.name === "发主动消息") {
+        const content = typeof args.content === "string" ? args.content.trim() : "";
+        if (!content) return { name: call.name, success: false, error: "消息内容不能为空（content）。" };
+        const targetSessionId = resolveDirectChatSessionId(context);
+        if (!targetSessionId) return { name: call.name, success: false, error: "没找到对应的私聊会话。" };
+        pushChatMessage({
+            sessionId: targetSessionId,
+            role: "assistant",
+            content,
+            senderCharacterId: charId || undefined,
+        });
+        if (charId) {
+            appendRoamTrailEntry({
+                characterId: charId,
+                platform: "xiaohongshu",
+                kind: "message",
+                runId,
+                origin,
+                summary: "发了一条主动消息到聊天框",
+                messageText: content,
+            });
+        }
+        return { name: call.name, success: true, data: `已发到聊天框：「${content}」` };
+    }
+
+    const cfg = loadXhsLiteConfig();
+    if (!cfg.enabled) {
+        return { name: call.name, success: false, error: "「真实小红书漫游」尚未开启，请先到桌面「轨迹」App → 设置中打开开关并配置小号 Cookie。" };
+    }
+
+    if (call.name === "刷小红书首页") {
+        const category = typeof args.category === "string" && args.category.trim() ? args.category.trim() : "homefeed_recommend";
+        const res = await listXhsLiteFeeds(category);
+        if (!res.ok) return { name: call.name, success: false, error: res.error || "获取首页推荐失败" };
+        if (charId) {
+            appendRoamTrailEntry({
+                characterId: charId,
+                platform: "xiaohongshu",
+                kind: "browse",
+                runId,
+                origin,
+                summary: `刷了小红书首页（看到 ${res.notes.length} 篇）`,
+                notes: res.notes.map(toNoteRef),
+            });
+        }
+        return { name: call.name, success: true, data: formatXhsNoteList(res.notes) };
+    }
+
+    if (call.name === "搜索小红书") {
+        const keyword = typeof args.keyword === "string" ? args.keyword.trim() : "";
+        if (!keyword) return { name: call.name, success: false, error: "请提供搜索关键词（keyword）。" };
+        const sort = args.sort === "time" || args.sort === "hot" ? args.sort : "general";
+        const res = await searchXhsLiteNotes(keyword, sort);
+        if (!res.ok) return { name: call.name, success: false, error: res.error || "搜索小红书失败" };
+        if (charId) {
+            appendRoamTrailEntry({
+                characterId: charId,
+                platform: "xiaohongshu",
+                kind: "search",
+                runId,
+                origin,
+                keyword,
+                summary: `搜了「${keyword}」（找到 ${res.notes.length} 篇）`,
+                notes: res.notes.map(toNoteRef),
+            });
+        }
+        return { name: call.name, success: true, data: formatXhsNoteList(res.notes) };
+    }
+
+    if (call.name === "查看小红书笔记") {
+        const noteId = typeof args.noteId === "string" ? args.noteId.trim() : "";
+        if (!noteId) return { name: call.name, success: false, error: "请提供 noteId。" };
+        const res = await getXhsLiteDetail(noteId);
+        if (!res.ok || !res.note) return { name: call.name, success: false, error: res.error || "读取笔记详情失败" };
+        const n = res.note;
+        if (charId) {
+            appendRoamTrailEntry({
+                characterId: charId,
+                platform: "xiaohongshu",
+                kind: "detail",
+                runId,
+                origin,
+                summary: `点开了《${n.title}》`,
+                notes: [toNoteRef(n)],
+            });
+        }
+        const lines: string[] = [
+            `标题：《${n.title}》`,
+            `作者：${n.author}`,
+            `类型：${n.noteType === "video" ? "视频" : "图文"} | 赞：${n.likes}${n.collectedCount ? ` | 藏：${n.collectedCount}` : ""}${n.commentCount ? ` | 评：${n.commentCount}` : ""}`,
+        ];
+        if (n.tags?.length) lines.push(`标签：${n.tags.map(t => `#${t}`).join(" ")}`);
+        if (n.desc) lines.push("", "正文：", n.desc);
+        if (n.comments?.length) {
+            lines.push("", "评论：");
+            for (const c of n.comments) {
+                lines.push(`- ${c.authorName}（${c.likes}赞）：${c.content}`);
+                for (const sub of c.replies || []) {
+                    lines.push(`  ↳ ${sub.authorName}：${sub.content}`);
+                }
+            }
+        } else if (res.commentsUnavailable) {
+            lines.push("", "（评论区暂不可用，正文正常。）");
+        }
+        if (n.noteUrl) lines.push("", `原帖链接：${n.noteUrl}`);
+        return { name: call.name, success: true, data: lines.join("\n") };
+    }
+
+    if (call.name === "点赞小红书") {
+        const noteId = typeof args.noteId === "string" ? args.noteId.trim() : "";
+        if (!noteId) return { name: call.name, success: false, error: "请提供 noteId。" };
+        const unlike = args.unlike === true;
+        const res = await likeXhsLiteNote(noteId, unlike);
+        if (!res.ok) return { name: call.name, success: false, error: res.error || "点赞操作失败" };
+        const cached = getCachedXhsLiteNote(noteId);
+        if (charId) {
+            appendRoamTrailEntry({
+                characterId: charId,
+                platform: "xiaohongshu",
+                kind: "like",
+                runId,
+                origin,
+                summary: unlike ? `取消点赞《${cached?.title || noteId}》` : `点赞了《${cached?.title || noteId}》`,
+                notes: cached ? [toNoteRef(cached)] : [{ noteId, title: noteId }],
+            });
+        }
+        return { name: call.name, success: true, data: unlike ? "已取消点赞。" : "已点赞。" };
+    }
+
+    if (call.name === "收藏小红书") {
+        const noteId = typeof args.noteId === "string" ? args.noteId.trim() : "";
+        if (!noteId) return { name: call.name, success: false, error: "请提供 noteId。" };
+        const unfavorite = args.unfavorite === true;
+        const res = await favoriteXhsLiteNote(noteId, unfavorite);
+        if (!res.ok) return { name: call.name, success: false, error: res.error || "收藏操作失败" };
+        const cached = getCachedXhsLiteNote(noteId);
+        if (charId) {
+            appendRoamTrailEntry({
+                characterId: charId,
+                platform: "xiaohongshu",
+                kind: "favorite",
+                runId,
+                origin,
+                summary: unfavorite ? `取消收藏《${cached?.title || noteId}》` : `收藏了《${cached?.title || noteId}》`,
+                notes: cached ? [toNoteRef(cached)] : [{ noteId, title: noteId }],
+            });
+        }
+        return { name: call.name, success: true, data: unfavorite ? "已取消收藏。" : "已收藏。" };
+    }
+
+    if (call.name === "分享小红书笔记") {
+        const noteId = typeof args.noteId === "string" ? args.noteId.trim() : "";
+        if (!noteId) return { name: call.name, success: false, error: "请提供 noteId。" };
+        const comment = typeof args.comment === "string" ? args.comment.trim() : "";
+        const targetSessionId = resolveDirectChatSessionId(context);
+        if (!targetSessionId) return { name: call.name, success: false, error: "没找到对应的私聊会话。" };
+
+        let note = getCachedXhsLiteNote(noteId);
+        if (!note) {
+            const detail = await getXhsLiteDetail(noteId);
+            if (!detail.ok || !detail.note) {
+                return { name: call.name, success: false, error: detail.error || "没找到这篇笔记，无法分享。" };
+            }
+            note = detail.note;
+        }
+        const statsParts: string[] = [];
+        if (note.likes) statsParts.push(`${note.likes}赞`);
+        if (note.collectedCount) statsParts.push(`${note.collectedCount}藏`);
+        if (note.commentCount) statsParts.push(`${note.commentCount}评`);
+        pushChatMessage({
+            sessionId: targetSessionId,
+            role: "assistant",
+            content: comment || `分享了一条小红书笔记：《${note.title}》`,
+            senderCharacterId: charId || undefined,
+            mediaType: "xiaohongshu_note_share",
+            mediaData: {
+                xiaohongshuAuthor: note.author,
+                xiaohongshuTitle: note.title,
+                xiaohongshuBody: note.desc,
+                xiaohongshuNoteType: note.noteType,
+                xiaohongshuTags: note.tags,
+                xiaohongshuTone: "blush",
+                xiaohongshuHotComments: note.comments?.slice(0, 5).map(c => ({
+                    nickname: c.authorName,
+                    content: c.content,
+                    likedCount: c.likes,
+                })),
+                xiaohongshuStats: statsParts.join(" · ") || undefined,
+                xiaohongshuNoteId: note.noteId,
+                xiaohongshuNoteUrl: note.noteUrl,
+                xiaohongshuCoverUrl: note.coverUrl,
+                xiaohongshuIsReal: true,
+            },
+        });
+        if (charId) {
+            appendRoamTrailEntry({
+                characterId: charId,
+                platform: "xiaohongshu",
+                kind: "share",
+                runId,
+                origin,
+                summary: `分享了《${note.title}》到聊天框`,
+                notes: [toNoteRef(note)],
+                messageText: comment || undefined,
+            });
+        }
+        return { name: call.name, success: true, data: `已把《${note.title}》分享到聊天框。` };
+    }
+
+    return { name: call.name, success: false, error: `未知的小红书动作：${call.name}` };
 }
 
 // ── Format results for prompt injection ───────

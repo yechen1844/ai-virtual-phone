@@ -21,6 +21,8 @@ import { loadDiaryEntries } from "./diary-entry-storage";
 import type { DiaryEntry, DiaryEntryBlock } from "./diary-entry-types";
 import { loadNoteWallProjectionEntries } from "./notewall-memory";
 import { loadXiaohongshuProjectionEntries } from "./xiaohongshu-memory";
+import { loadRoamTrailProjectionEntries, isVirtualXhsHiddenFromPartner } from "./roam-trail-storage";
+import { loadXhsLiteConfig } from "./xhs-lite/client";
 import { formatXiaohongshuShareForPrompt } from "./chat-share";
 import { loadBlackMarketTheaterProjectionEntries } from "./black-market-storage";
 import { loadInterviewMagazineProjectionEntries } from "./interview-magazine-memory";
@@ -92,8 +94,8 @@ function extractChatMessageMediaForTimeline(
 
 export type NativeTimelineEntry = {
     id: string;
-    sourceApp: "chat" | "moments" | "story" | "vn" | "map" | "game" | "diary" | "xiaohongshu" | "interview_magazine" | "cocreate" | "checkphone" | "custom_app" | "stardew";
-    sourceDetail?: "direct" | "group" | "system" | "story" | "chat_offline" | "game" | "diary_entry" | "notewall" | "xiaohongshu" | "black_market_theater" | "interview_issue" | "interview_shared_issue" | "cocreate_project" | "checkphone" | "custom_app_event" | "stardew"; // chat sub-type: 1:1 vs group chat vs system note
+    sourceApp: "chat" | "moments" | "story" | "vn" | "map" | "game" | "diary" | "xiaohongshu" | "roam_trail" | "interview_magazine" | "cocreate" | "checkphone" | "custom_app" | "stardew";
+    sourceDetail?: "direct" | "group" | "system" | "story" | "chat_offline" | "game" | "diary_entry" | "notewall" | "xiaohongshu" | "roam_trail" | "black_market_theater" | "interview_issue" | "interview_shared_issue" | "cocreate_project" | "checkphone" | "custom_app_event" | "stardew"; // chat sub-type: 1:1 vs group chat vs system note
     authorType?: "user" | "character" | "npc"; // who authored this entry
     postAuthorType?: "user" | "character"; // for moments: who owns the parent post
     sessionId?: string;
@@ -775,19 +777,42 @@ export function loadNativeTimeline(
     }
 
     // ── Xiaohongshu projections ──
-    const xiaohongshuEntries = loadXiaohongshuProjectionEntries(characterId, {
+    const hideVirtualXhs = loadXhsLiteConfig().enabled && isVirtualXhsHiddenFromPartner();
+    if (!hideVirtualXhs) {
+        const xiaohongshuEntries = loadXiaohongshuProjectionEntries(characterId, {
+            afterTimestamp: options?.afterTimestamp,
+        });
+        for (const xiaohongshuEntry of xiaohongshuEntries) {
+            entries.push({
+                id: xiaohongshuEntry.id,
+                sourceApp: "xiaohongshu",
+                sourceDetail: "xiaohongshu",
+                authorType: "character",
+                timestamp: xiaohongshuEntry.timestamp,
+                content: formatStoredPromptEventContent(xiaohongshuEntry.content, {
+                    label: "小红书",
+                    timestamp: xiaohongshuEntry.timestamp,
+                    timeAware,
+                    timestampOptions,
+                }),
+            });
+        }
+    }
+
+    // ── Roam trail projections ──
+    const roamTrailEntries = loadRoamTrailProjectionEntries(characterId, {
         afterTimestamp: options?.afterTimestamp,
     });
-    for (const xiaohongshuEntry of xiaohongshuEntries) {
+    for (const trailEntry of roamTrailEntries) {
         entries.push({
-            id: xiaohongshuEntry.id,
-            sourceApp: "xiaohongshu",
-            sourceDetail: "xiaohongshu",
+            id: trailEntry.id,
+            sourceApp: "roam_trail",
+            sourceDetail: "roam_trail",
             authorType: "character",
-            timestamp: xiaohongshuEntry.timestamp,
-            content: formatStoredPromptEventContent(xiaohongshuEntry.content, {
-                label: "小红书",
-                timestamp: xiaohongshuEntry.timestamp,
+            timestamp: trailEntry.timestamp,
+            content: formatStoredPromptEventContent(trailEntry.content, {
+                label: "轨迹",
+                timestamp: trailEntry.timestamp,
                 timeAware,
                 timestampOptions,
             }),
@@ -908,7 +933,7 @@ export function loadNativeTimeline(
 }
 
 // Fixed order — lower = further from LLM output (appears higher in prompt)
-const FEATURE_ORDER: Record<string, number> = { map: 0, game: 0.5, moments: 1, xiaohongshu: 1.5, checkphone: 1.7, stardew: 1.8, story: 2, vn: 2, theater: 2.2, interview: 2.35, cocreate: 2.4, diary_entry: 2.45, notewall: 2.5, custom_app: 2.6, group_chat: 3, chat: 4 };
+const FEATURE_ORDER: Record<string, number> = { map: 0, game: 0.5, moments: 1, xiaohongshu: 1.5, roam_trail: 1.55, checkphone: 1.7, stardew: 1.8, story: 2, vn: 2, theater: 2.2, interview: 2.35, cocreate: 2.4, diary_entry: 2.45, notewall: 2.5, custom_app: 2.6, group_chat: 3, chat: 4 };
 // Map appId → XML tag name for the "current feature" wrapper
 const FEATURE_TAG: Record<string, string> = {
     chat: "recent_chat",
@@ -920,6 +945,7 @@ const FEATURE_TAG: Record<string, string> = {
     game: "recent_game",
     diary: "recent_notewall",
     xiaohongshu: "recent_xiaohongshu",
+    roam_trail: "recent_roam_trail",
     checkphone: "recent_checkphone",
     stardew: "recent_stardew",
     interview_magazine: "recent_interview",
@@ -1059,6 +1085,7 @@ export function filterTimelineByAllowedSources(
         if (source === "story") return rules.story !== false;
         if (source === "vn") return rules.vn !== false;
         if (source === "map") return rules.adventure !== false;
+        if (source === "xiaohongshu" && loadXhsLiteConfig().enabled && isVirtualXhsHiddenFromPartner()) return false;
         return (rules as Record<string, boolean | undefined>)[source] !== false;
     });
 }
@@ -1172,6 +1199,11 @@ export function prepareShortTermContext(
     const xiaohongshuEntries = timeline.filter(e => e.sourceApp === "xiaohongshu");
     if (xiaohongshuEntries.length > 0) {
         raw.push({ tag: "recent_xiaohongshu", order: FEATURE_ORDER.xiaohongshu, entries: xiaohongshuEntries });
+    }
+
+    const roamTrailEntries = timeline.filter(e => e.sourceApp === "roam_trail");
+    if (roamTrailEntries.length > 0) {
+        raw.push({ tag: "recent_roam_trail", order: FEATURE_ORDER.roam_trail, entries: roamTrailEntries });
     }
 
     const checkPhoneEntries = timeline.filter(e => e.sourceApp === "checkphone");
@@ -1464,6 +1496,11 @@ export function prepareGroupShortTermContext(
         raw.push({ tag: "recent_xiaohongshu", order: FEATURE_ORDER.xiaohongshu, entries: xiaohongshuEntries });
     }
 
+    const roamTrailEntries = timeline.filter(e => e.sourceApp === "roam_trail");
+    if (roamTrailEntries.length > 0) {
+        raw.push({ tag: "recent_roam_trail", order: FEATURE_ORDER.roam_trail, entries: roamTrailEntries });
+    }
+
     const checkPhoneEntries = timeline.filter(e => e.sourceApp === "checkphone");
     if (checkPhoneEntries.length > 0) {
         raw.push({ tag: "recent_checkphone", order: FEATURE_ORDER.checkphone, entries: checkPhoneEntries });
@@ -1579,6 +1616,7 @@ export function prepareGroupShortTermContext(
                         entry.sourceApp === "map" ? "recent_game" :
                             entry.sourceApp === "game" ? "recent_game" :
                                 entry.sourceApp === "xiaohongshu" ? "recent_xiaohongshu" :
+                                    entry.sourceApp === "roam_trail" ? "recent_roam_trail" :
                                     entry.sourceApp === "checkphone" ? "recent_checkphone" :
                                         entry.sourceApp === "interview_magazine" ? "recent_interview" :
                                                 entry.sourceApp === "cocreate" ? "recent_cocreate" :

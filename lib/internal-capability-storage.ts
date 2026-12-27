@@ -2,6 +2,7 @@ import type { InternalCapabilityConfig } from "./settings-types";
 import { isAgentComputerConfigured, isContainerComputer } from "./agent-computer";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 import { loadBridgeDataItems, loadBridgeShortcutActions, parseBridgeActionParameterSchema } from "./reality-bridge/storage";
+import { loadXhsLiteConfig } from "./xhs-lite/client";
 
 const INTERNAL_CAPABILITIES_KEY = "ai_phone_internal_capabilities_v1";
 registerKvMigration(INTERNAL_CAPABILITIES_KEY);
@@ -18,6 +19,7 @@ export const TIMED_WAKE_CAPABILITY_ID = "timed_wake";
 export const SCHEDULE_NOTE_CAPABILITY_ID = "schedule_note";
 export const REALITY_BRIDGE_CAPABILITY_ID = "reality_bridge_send";
 export const PHONE_GUARDIAN_CAPABILITY_ID = "phone_guardian";
+export const ROAM_TRAIL_CAPABILITY_ID = "roam_trail_xhs";
 
 export type InternalToolDefinition = {
     name: string;
@@ -1499,6 +1501,15 @@ const BUILTIN_INTERNAL_CAPABILITIES: InternalCapabilityConfig[] = [
         createdAt: 0,
         updatedAt: 0,
     },
+    {
+        id: ROAM_TRAIL_CAPABILITY_ID,
+        name: "小红书",
+        description: "真实的小红书浏览工具。当{{user}}提到小红书或你想自己看看{{user}}的世界、搜感兴趣的内容时使用：可刷首页推荐、搜索笔记、点开看正文与评论、点赞、收藏、分享真实笔记到聊天框、发主动消息、记录逛完后的念头或检索过往轨迹。",
+        enabled: true,
+        mode: "auto",
+        createdAt: 0,
+        updatedAt: 0,
+    },
 ];
 
 export function loadInternalCapabilities(): InternalCapabilityConfig[] {
@@ -1529,6 +1540,8 @@ export function getEnabledInternalCapabilities(appId?: string): InternalCapabili
         if (item.id === AGENT_COMPUTER_CAPABILITY_ID && !isAgentComputerConfigured()) return false;
         // 日程便签按角色独立，只在单聊生效（群聊一轮会生成多个角色，无法安放到具体某个人）
         if (item.id === SCHEDULE_NOTE_CAPABILITY_ID && appId !== "chat") return false;
+        // 真实小红书漫游：仅在用户开启并配置真实小红书后暴露
+        if (item.id === ROAM_TRAIL_CAPABILITY_ID && !loadXhsLiteConfig().enabled) return false;
         return true;
     });
 }
@@ -1647,6 +1660,14 @@ export function getInternalCapabilityToolDefinition(
             description: capability.description,
             parameterSchema: "{}",
             usageGuide: PHONE_GUARDIAN_USAGE_GUIDE,
+        };
+    }
+    if (capability.id === ROAM_TRAIL_CAPABILITY_ID) {
+        return {
+            name: capability.name,
+            description: capability.description,
+            parameterSchema: "{}",
+            usageGuide: ROAM_TRAIL_USAGE_GUIDE,
         };
     }
     return null;
@@ -1781,6 +1802,127 @@ const PHONE_GUARDIAN_USAGE_GUIDE = [
     '   - 示例：[执行动作:设置手机闹钟({"hour":7,"minutes":30,"label":"早起"})]',
 ].join("\n");
 
+const ROAM_TRAIL_SUBTOOLS: InternalToolDefinition[] = [
+    {
+        name: "刷小红书首页",
+        description: "浏览真实小红书首页推荐内容，返回笔记列表（noteId、标题、作者、点赞数、摘要）。",
+        parameterSchema: JSON.stringify({
+            type: "object",
+            properties: {
+                category: { type: "string", description: "可选分类，默认 homefeed_recommend" },
+            },
+        }),
+    },
+    {
+        name: "搜索小红书",
+        description: "按关键词搜索真实小红书笔记。",
+        parameterSchema: JSON.stringify({
+            type: "object",
+            properties: {
+                keyword: { type: "string", description: "搜索关键词" },
+                sort: { type: "string", enum: ["general", "time", "hot"], description: "排序：general=综合，time=最新，hot=最热" },
+            },
+            required: ["keyword"],
+        }),
+    },
+    {
+        name: "查看小红书笔记",
+        description: "点开某篇真实小红书笔记，查看完整正文、标签、互动数据与评论。",
+        parameterSchema: JSON.stringify({
+            type: "object",
+            properties: {
+                noteId: { type: "string", description: "笔记 ID（来自刷首页或搜索结果）" },
+            },
+            required: ["noteId"],
+        }),
+    },
+    {
+        name: "点赞小红书",
+        description: "给某篇真实小红书笔记点赞或取消点赞。",
+        parameterSchema: JSON.stringify({
+            type: "object",
+            properties: {
+                noteId: { type: "string", description: "笔记 ID" },
+                unlike: { type: "boolean", description: "true 表示取消点赞，默认 false" },
+            },
+            required: ["noteId"],
+        }),
+    },
+    {
+        name: "收藏小红书",
+        description: "收藏或取消收藏某篇真实小红书笔记。",
+        parameterSchema: JSON.stringify({
+            type: "object",
+            properties: {
+                noteId: { type: "string", description: "笔记 ID" },
+                unfavorite: { type: "boolean", description: "true 表示取消收藏，默认 false" },
+            },
+            required: ["noteId"],
+        }),
+    },
+    {
+        name: "分享小红书笔记",
+        description: "把看过的某篇真实小红书笔记以卡片形式分享到和{{user}}的聊天框里。",
+        parameterSchema: JSON.stringify({
+            type: "object",
+            properties: {
+                noteId: { type: "string", description: "笔记 ID" },
+                comment: { type: "string", description: "可选：顺便想对{{user}}说的一句话" },
+            },
+            required: ["noteId"],
+        }),
+    },
+    {
+        name: "发主动消息",
+        description: "逛的时候想到什么想立刻告诉{{user}}，直接往聊天页面发一条消息。",
+        parameterSchema: JSON.stringify({
+            type: "object",
+            properties: {
+                content: { type: "string", description: "要发给{{user}}的消息内容" },
+            },
+            required: ["content"],
+        }),
+    },
+    {
+        name: "记录念头",
+        description: "把这次漫游后的真实念头、感想或发现写进「漫游轨迹」里。",
+        parameterSchema: JSON.stringify({
+            type: "object",
+            properties: {
+                thought: { type: "string", description: "第一人称的真实念头" },
+                summary: { type: "string", description: "可选：简短标题" },
+            },
+            required: ["thought"],
+        }),
+    },
+    {
+        name: "搜索轨迹",
+        description: "检索自己过往逛小红书留下的记录和念头。",
+        parameterSchema: JSON.stringify({
+            type: "object",
+            properties: {
+                keyword: { type: "string", description: "可选：关键词" },
+                onlyThoughts: { type: "boolean", description: "可选：只看写过的念头" },
+            },
+        }),
+    },
+];
+
+export const ROAM_TRAIL_USAGE_GUIDE = [
+    "以下是小红书工具的可用动作：",
+    "- 刷小红书首页：浏览推荐流。示例：[执行动作:刷小红书首页({})]",
+    '- 搜索小红书：按词搜索（sort 可选 general / time / hot）。示例：[执行动作:搜索小红书({"keyword":"雨天咖啡馆","sort":"general"})]',
+    '- 查看小红书笔记：看正文、标签和评论。示例：[执行动作:查看小红书笔记({"noteId":"xxx"})]',
+    '- 点赞小红书：示例：[执行动作:点赞小红书({"noteId":"xxx"})]',
+    '- 收藏小红书：示例：[执行动作:收藏小红书({"noteId":"xxx"})]',
+    '- 分享小红书笔记：分享卡片到聊天框。示例：[执行动作:分享小红书笔记({"noteId":"xxx","comment":"看到这个想起你了"})]',
+    '- 发主动消息：直接去聊天页面发一句话给{{user}}。示例：[执行动作:发主动消息({"content":"刚刷到一个挺有意思的东西"})]',
+    '- 记录念头：把这次漫游后的念头写进漫游轨迹。示例：[执行动作:记录念头({"thought":"本来想找……结果看到……"})]',
+    '- 搜索轨迹：回看自己以前逛过的帖子和念头。示例：[执行动作:搜索轨迹({"keyword":"咖啡"})]',
+    "",
+    "提示：你完全按自己的想法来逛——想搜什么就搜什么，搜得不对可以换词重搜，想点开哪篇就点开哪篇，想赞藏或分享都可以；逛够了写下念头就行。",
+].join("\n");
+
 /* ---------- 现实桥套装：固定子工具 + 用户自定义数据项动态生成 ---------- */
 
 const REALITY_BRIDGE_READ_ALL_TOOL: InternalToolDefinition = {
@@ -1878,6 +2020,9 @@ export function getInternalCapabilitySubToolDefinition(
     if (capability.id === PHONE_GUARDIAN_CAPABILITY_ID) {
         return PHONE_GUARDIAN_SUBTOOLS.find(tool => tool.name === name) ?? null;
     }
+    if (capability.id === ROAM_TRAIL_CAPABILITY_ID) {
+        return ROAM_TRAIL_SUBTOOLS.find(tool => tool.name === name) ?? null;
+    }
     return null;
 }
 
@@ -1907,6 +2052,9 @@ export function getInternalCapabilitySubToolDefinitions(
     }
     if (capability.id === PHONE_GUARDIAN_CAPABILITY_ID) {
         return PHONE_GUARDIAN_SUBTOOLS;
+    }
+    if (capability.id === ROAM_TRAIL_CAPABILITY_ID) {
+        return ROAM_TRAIL_SUBTOOLS;
     }
     return [];
 }

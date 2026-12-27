@@ -2308,9 +2308,11 @@ function XiaohongshuShareBubble({ msg }: { msg: ChatMessage }) {
     const tags = data?.xiaohongshuTags || [];
     const coverIcon = data?.xiaohongshuCoverIcon || (data?.xiaohongshuNoteType === "video" ? "▶" : "小");
     const [imageUrl, setImageUrl] = useState<string>("");
+    const [coverFailed, setCoverFailed] = useState(false);
 
     useEffect(() => {
         let cancelled = false;
+        setCoverFailed(false);
         const assetId = data?.xiaohongshuImageAssetId;
         if (!assetId) {
             setImageUrl("");
@@ -2326,17 +2328,32 @@ function XiaohongshuShareBubble({ msg }: { msg: ChatMessage }) {
         return () => {
             cancelled = true;
         };
-    }, [data?.xiaohongshuImageAssetId]);
+    }, [data?.xiaohongshuImageAssetId, data?.xiaohongshuCoverUrl]);
+
+    const displayCoverUrl = !coverFailed ? (imageUrl || data?.xiaohongshuCoverUrl || "") : "";
+    const noteUrl = data?.xiaohongshuNoteUrl;
 
     return (
         <div className="chat-xhs-share-card">
             <div className="chat-xhs-share-head">
                 <span className="chat-xhs-share-mark">RED</span>
                 <span>{data?.xiaohongshuNoteType === "video" ? "视频帖子" : "小红书帖子"}</span>
+                {data?.xiaohongshuIsReal ? (
+                    <span style={{ marginLeft: "auto", fontSize: 10, opacity: 0.72 }}>真实</span>
+                ) : null}
             </div>
             <div className="chat-xhs-share-body">
                 <div className={`chat-xhs-share-cover chat-xhs-share-cover--${data?.xiaohongshuTone || "blush"}`}>
-                    {imageUrl ? <img src={imageUrl} alt="" /> : <span>{coverIcon}</span>}
+                    {displayCoverUrl ? (
+                        <img
+                            src={displayCoverUrl}
+                            alt=""
+                            referrerPolicy="no-referrer"
+                            onError={() => setCoverFailed(true)}
+                        />
+                    ) : (
+                        <span>{coverIcon}</span>
+                    )}
                 </div>
                 <div className="chat-xhs-share-info">
                     <div className="chat-xhs-share-title">{title}</div>
@@ -2348,6 +2365,25 @@ function XiaohongshuShareBubble({ msg }: { msg: ChatMessage }) {
                 <div className="chat-xhs-share-tags">
                     {tags.slice(0, 3).map(tag => <span key={tag}>#{tag}</span>)}
                 </div>
+            ) : null}
+            {noteUrl ? (
+                <a
+                    href={noteUrl}
+                    target="_blank"
+                    rel="noreferrer noopener"
+                    onClick={(e) => e.stopPropagation()}
+                    style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 4,
+                        marginTop: 6,
+                        fontSize: 11,
+                        color: "var(--c-icon-rose, #e11d48)",
+                        textDecoration: "none",
+                    }}
+                >
+                    打开原帖 ↗
+                </a>
             ) : null}
         </div>
     );
