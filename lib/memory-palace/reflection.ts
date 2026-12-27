@@ -7,7 +7,7 @@
 import { simpleLLMCall } from "../api-helpers";
 import { cosineSimilarity, generateEmbedding, resolveEmbeddingModel } from "../memory-embedding";
 import { resolveAuxiliaryApiConfig } from "../settings-storage";
-import { loadPalaceConfig } from "./config";
+import { acquirePalaceLockToken, loadPalaceConfig, releasePalaceLock } from "./config";
 import { buildPalaceCharacterContext, buildPalaceCoreMemoryContext } from "./context-builder";
 import {
   loadPalaceBoxes,
@@ -48,8 +48,13 @@ const VALID_LINK_TYPES = new Set<PalaceLinkType>([
 export async function runPalaceDeepReflection(
   characterId: string,
   characterName: string,
-  opts?: { recentLimit?: number },
+  opts?: { recentLimit?: number; skipLock?: boolean },
 ): Promise<{ success: boolean; error?: string; linksAdded: number; communitiesCount: number }> {
+  const lockToken = opts?.skipLock ? null : acquirePalaceLockToken(characterId, "digestion");
+  if (!opts?.skipLock && !lockToken) {
+    return { success: false, error: "已有消化或沉思任务进行中", linksAdded: 0, communitiesCount: 0 };
+  }
+  try {
   const apiConfig = resolveAuxiliaryApiConfig("complexMemoryApiConfigId");
   if (!apiConfig) {
     return { success: false, error: "未配置记忆生成 API", linksAdded: 0, communitiesCount: 0 };
@@ -242,4 +247,7 @@ export async function runPalaceDeepReflection(
   }
 
   return { success: true, linksAdded, communitiesCount };
+  } finally {
+    if (lockToken) releasePalaceLock(characterId, lockToken);
+  }
 }

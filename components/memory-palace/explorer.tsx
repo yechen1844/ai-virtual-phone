@@ -410,8 +410,13 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
   };
 
   const refreshInFlightRef = useRef(false);
+  const refreshSeqRef = useRef(0);
+  const refreshPendingRef = useRef(false);
+  const refreshDataRef = useRef<() => Promise<void>>(async () => {});
+  const characterIdRef = useRef(characterId);
   const viewModeRef = useRef(viewMode);
   const dirTabRef = useRef(dirTab);
+  characterIdRef.current = characterId;
   viewModeRef.current = viewMode;
   dirTabRef.current = dirTab;
 
@@ -440,11 +445,17 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
   }, []);
 
   const refreshData = useCallback(async () => {
-    if (!characterId || refreshInFlightRef.current) return;
+    const targetCharId = characterId;
+    if (!targetCharId) return;
+    if (refreshInFlightRef.current) {
+      refreshPendingRef.current = true;
+      return;
+    }
     refreshInFlightRef.current = true;
+    const mySeq = ++refreshSeqRef.current;
     setLoading(true);
     try {
-      setEngineMode(getCharacterMemoryMode(characterId));
+      setEngineMode(getCharacterMemoryMode(targetCharId));
       const [
         pList,
         sList,
@@ -459,19 +470,21 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
         anchList,
         snapList,
       ] = await Promise.all([
-        loadPalacePlates(characterId),
-        loadPalaceStates(characterId),
-        loadPalaceBoxes(characterId),
-        loadPalaceNodes(characterId),
-        loadPalaceTensions(characterId),
-        loadPalaceDailies(characterId),
-        loadPalaceEmotion(characterId),
-        loadPalaceCommunities(characterId),
-        loadPalaceDigestReports(characterId),
-        loadPalaceImpressions(characterId),
-        loadPalaceCalendarAnchors(characterId),
-        loadPalaceCoreSnapshots(characterId),
+        loadPalacePlates(targetCharId),
+        loadPalaceStates(targetCharId),
+        loadPalaceBoxes(targetCharId),
+        loadPalaceNodes(targetCharId),
+        loadPalaceTensions(targetCharId),
+        loadPalaceDailies(targetCharId),
+        loadPalaceEmotion(targetCharId),
+        loadPalaceCommunities(targetCharId),
+        loadPalaceDigestReports(targetCharId),
+        loadPalaceImpressions(targetCharId),
+        loadPalaceCalendarAnchors(targetCharId),
+        loadPalaceCoreSnapshots(targetCharId),
       ]);
+      // Discard stale results if character switched while loading
+      if (mySeq !== refreshSeqRef.current || characterIdRef.current !== targetCharId) return;
       const hasEmb = (v: number[] | undefined) => Array.isArray(v) && v.length > 0;
       const missingNodes = nList.filter(
         (n) => n.content.trim().length > 0 && (!hasEmb(n.contentEmbedding) || !hasEmb(n.indexEmbedding)),
@@ -497,10 +510,10 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
       setImpressions(impList);
       setCalendarAnchors(anchList);
       setSnapshots(snapList);
-      setCharRunState(loadPalaceCharacterState(characterId));
+      setCharRunState(loadPalaceCharacterState(targetCharId));
       // 仅在打开「短期与缓冲」页签时才组装跨 16 个来源的原生时间线，避免平时刷新白做开销
       if (viewModeRef.current === "directory" && dirTabRef.current === "short_term") {
-        refreshShortTermTimeline(characterId);
+        refreshShortTermTimeline(targetCharId);
       }
       setCounts({
         nodes: nList.length,
@@ -519,14 +532,19 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
         communities: missingCommunities,
         total: missingNodes + missingBoxes + missingDailies + missingCommunities,
       });
-      setReceipts(loadPalaceRecallReceipts(characterId));
-      setAudits(getPalaceFeedAudit().filter((a) => a.characterId === characterId));
-      setMigration(getPalaceMigrationState(characterId));
+      setReceipts(loadPalaceRecallReceipts(targetCharId));
+      setAudits(getPalaceFeedAudit().filter((a) => a.characterId === targetCharId));
+      setMigration(getPalaceMigrationState(targetCharId));
     } finally {
       refreshInFlightRef.current = false;
       setLoading(false);
+      if (refreshPendingRef.current) {
+        refreshPendingRef.current = false;
+        void refreshDataRef.current();
+      }
     }
   }, [characterId, refreshShortTermTimeline]);
+  refreshDataRef.current = refreshData;
 
   useEffect(() => {
     refreshData();

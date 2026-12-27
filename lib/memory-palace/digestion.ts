@@ -14,6 +14,7 @@ import { resolveAuxiliaryApiConfig } from "../settings-storage";
 import { loadSourceTimeline } from "../complex-memory/source";
 import {
   acquirePalaceLock,
+  acquirePalaceLockToken,
   getPalaceRingBuffer,
   loadPalaceCharacterState,
   loadPalaceConfig,
@@ -262,7 +263,7 @@ async function reviewPalaceTensionBatch(params: {
     for (const grp of parsed.duplicateMerges) {
       if (!grp.keepId || !Array.isArray(grp.archiveIds) || grp.archiveIds.length === 0) continue;
       const keeper = batchMap.get(grp.keepId);
-      if (!keeper) continue;
+      if (!keeper || keeper.status !== "active") continue;
       let earliestCreated = keeper.createdAt;
       const mergedEntities = new Set(keeper.relatedEntities);
       let anyArchivedInGroup = false;
@@ -270,7 +271,7 @@ async function reviewPalaceTensionBatch(params: {
       for (const dupId of grp.archiveIds) {
         if (!dupId || dupId === keeper.id) continue;
         const dup = batchMap.get(dupId);
-        if (!dup || dup.kind !== keeper.kind) continue;
+        if (!dup || dup.status !== "active" || dup.kind !== keeper.kind) continue;
         if (dup.createdAt < earliestCreated) earliestCreated = dup.createdAt;
         for (const ent of dup.relatedEntities) mergedEntities.add(ent);
         if (dup.status === "active") {
@@ -500,9 +501,11 @@ async function executeCognitiveDigestionPass(params: {
     }
 
     if (Array.isArray(parsed.tensionDecisions)) {
+      const seenTensionIds = new Set<string>();
       const updatedTensions: PalaceTensionItem[] = [];
       for (const dec of parsed.tensionDecisions) {
-        if (!dec.id || !dec.status || !ARCHIVABLE_TENSION_STATUSES.has(dec.status)) continue;
+        if (!dec.id || seenTensionIds.has(dec.id) || !dec.status || !ARCHIVABLE_TENSION_STATUSES.has(dec.status)) continue;
+        seenTensionIds.add(dec.id);
         const target = firstTensionChunk.find((t) => t.id === dec.id);
         if (target && target.status !== dec.status) {
           updatedTensions.push({ ...target, status: dec.status, updatedAt: anchorIso });
@@ -515,9 +518,11 @@ async function executeCognitiveDigestionPass(params: {
     }
 
     if (Array.isArray(parsed.stateDecisions)) {
+      const seenStateIds = new Set<string>();
       const updatedStates = [];
       for (const dec of parsed.stateDecisions) {
-        if (!dec.id || (dec.status !== "expired" && dec.status !== "suspended")) continue;
+        if (!dec.id || seenStateIds.has(dec.id) || (dec.status !== "expired" && dec.status !== "suspended")) continue;
+        seenStateIds.add(dec.id);
         const target = digestStateChunk.find((s) => s.id === dec.id);
         if (target && target.status !== dec.status) {
           updatedStates.push({ ...target, status: dec.status, updatedAt: anchorIso });
@@ -616,7 +621,8 @@ export async function runPalaceDailyAndDigestion(
   targetDate: string,
   opts?: { migrated?: boolean; skipLock?: boolean },
 ): Promise<{ success: boolean; error?: string; platesUpdated: number }> {
-  if (!opts?.skipLock && !acquirePalaceLock(characterId, "digestion")) {
+  const lockToken = opts?.skipLock ? null : acquirePalaceLockToken(characterId, "digestion");
+  if (!opts?.skipLock && !lockToken) {
     return { success: false, error: "已有消化任务进行中", platesUpdated: 0 };
   }
 
@@ -639,6 +645,7 @@ export async function runPalaceDailyAndDigestion(
 
     // 2. 当日第一人称日记（若不存在则生成）
     const existingDaily = await getPalaceDaily(characterId, targetDate);
+    let savedDailyForDigest: PalaceDaily | null = existingDaily ?? null;
     const allNodes = await loadPalaceNodes(characterId);
     const dayNodes = allNodes.filter((n) => n.date === targetDate);
     const dayTimeline = loadSourceTimeline(characterId, { date: targetDate, full: true });
@@ -729,10 +736,12 @@ export async function runPalaceDailyAndDigestion(
         contentEmbedding,
         indexEmbedding,
         migrated: opts?.migrated,
+        digested: false,
         createdAt: anchorIso,
         updatedAt: anchorIso,
       };
       await savePalaceDaily(daily);
+      savedDailyForDigest = daily;
     }
 
     // 3. 睡前认知消化：增量更新常驻门牌 + 日历锚点 + 阁楼/窗台状态机 + 报告（附当日聊天纯文本）
@@ -782,8 +791,16 @@ export async function runPalaceDailyAndDigestion(
 
     // 日常跨天消化时顺便跑一次关联沉思 + 检查是否到达新月份/季/半年/年印象节点
     if (!opts?.migrated && recentNodes.length > 0) {
-      await runPalaceDeepReflection(characterId, characterName, { recentLimit: 6 }).catch(() => {});
+      await runPalaceDeepReflection(characterId, characterName, { recentLimit: 6, skipLock: true }).catch(() => {});
       await ensurePalaceImpressionsUpToDate(characterId, characterName).catch(() => {});
+    }
+
+    if (savedDailyForDigest && savedDailyForDigest.digested === false) {
+      await savePalaceDaily({
+        ...savedDailyForDigest,
+        digested: true,
+        updatedAt: new Date().toISOString(),
+      }).catch(() => {});
     }
 
     const st = loadPalaceCharacterState(characterId);
@@ -792,7 +809,7 @@ export async function runPalaceDailyAndDigestion(
 
     return { success: true, platesUpdated };
   } finally {
-    if (!opts?.skipLock) releasePalaceLock(characterId);
+    if (lockToken) releasePalaceLock(characterId, lockToken);
   }
 }
 
@@ -810,7 +827,8 @@ export async function runPalaceStageDigestionAndReflection(
   linksAdded: number;
   communitiesCount: number;
 }> {
-  if (!acquirePalaceLock(characterId, "digestion")) {
+  const stageLockToken = acquirePalaceLockToken(characterId, "digestion");
+  if (!stageLockToken) {
     return { success: false, error: "已有消化或沉思任务进行中", platesUpdated: 0, linksAdded: 0, communitiesCount: 0 };
   }
   try {
@@ -865,7 +883,7 @@ export async function runPalaceStageDigestionAndReflection(
       };
     }
 
-    const refRes = await runPalaceDeepReflection(characterId, characterName, { recentLimit: 10 });
+    const refRes = await runPalaceDeepReflection(characterId, characterName, { recentLimit: 10, skipLock: true });
     if (refRes.success) {
       const st = loadPalaceCharacterState(characterId);
       st.digestRoundCount = 0;
@@ -880,7 +898,7 @@ export async function runPalaceStageDigestionAndReflection(
       communitiesCount: refRes.communitiesCount,
     };
   } finally {
-    releasePalaceLock(characterId);
+    releasePalaceLock(characterId, stageLockToken);
   }
 }
 
@@ -911,7 +929,7 @@ export async function maybeTriggerPalaceDaily(
     let allOk = true;
     for (const d of dates) {
       const exists = await getPalaceDaily(characterId, d);
-      if (!exists) {
+      if (!exists || exists.digested === false) {
         const res = await runPalaceDailyAndDigestion(characterId, characterName, d);
         if (!res.success) {
           allOk = false;
@@ -1677,7 +1695,8 @@ export async function runPalaceStateReplayByChat(
   archivedCount: number;
   refinedCount: number;
 }> {
-  if (!acquirePalaceLock(characterId, "digestion")) {
+  const replayLockToken = acquirePalaceLockToken(characterId, "digestion");
+  if (!replayLockToken) {
     return {
       success: false,
       error: "已有消化任务进行中，请稍后再试",
@@ -1688,6 +1707,27 @@ export async function runPalaceStateReplayByChat(
       refinedCount: 0,
     };
   }
+
+  const reviewedKey = `ai_phone_mp_state_replay_reviewed_${characterId}`;
+  const readReviewedIds = (): Set<string> => {
+    try {
+      if (typeof sessionStorage === "undefined") return new Set();
+      const raw = sessionStorage.getItem(reviewedKey);
+      const parsed = raw ? (JSON.parse(raw) as unknown) : null;
+      return new Set(Array.isArray(parsed) ? parsed.map(String) : []);
+    } catch {
+      return new Set();
+    }
+  };
+  const writeReviewedIds = (ids: Set<string>) => {
+    try {
+      if (typeof sessionStorage === "undefined") return;
+      if (ids.size === 0) sessionStorage.removeItem(reviewedKey);
+      else sessionStorage.setItem(reviewedKey, JSON.stringify(Array.from(ids)));
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   try {
     const apiConfig = resolveAuxiliaryApiConfig("complexMemoryApiConfigId");
@@ -1715,25 +1755,38 @@ export async function runPalaceStateReplayByChat(
       .filter((s) => s.status === "active")
       .sort((a, b) => a.validFrom.localeCompare(b.validFrom));
 
-    if (activeList.length === 0) {
+    const batchSize = Math.max(10, Math.min(50, opts?.batchSize ?? 35));
+    const requestedStart = Math.max(0, opts?.startBatchIndex ?? 0);
+    const reviewedIds = requestedStart === 0 ? new Set<string>() : readReviewedIds();
+    if (requestedStart === 0) writeReviewedIds(reviewedIds);
+
+    // Filter out already-reviewed active IDs so marking earlier items expired never shifts/skips unreviewed states
+    const pendingList =
+      reviewedIds.size > 0
+        ? activeList.filter((s) => !reviewedIds.has(s.id))
+        : requestedStart > 0
+          ? activeList.slice(requestedStart * batchSize)
+          : activeList;
+
+    if (pendingList.length === 0) {
+      writeReviewedIds(new Set());
       return {
         success: true,
-        doneBatches: 0,
-        totalBatches: 0,
-        nextBatchIndex: 0,
+        doneBatches: requestedStart,
+        totalBatches: requestedStart,
+        nextBatchIndex: requestedStart,
         archivedCount: 0,
         refinedCount: 0,
       };
     }
 
-    const batchSize = Math.max(10, Math.min(50, opts?.batchSize ?? 35));
     const batches: PalaceStateItem[][] = [];
-    for (let offset = 0; offset < activeList.length; offset += batchSize) {
-      batches.push(activeList.slice(offset, offset + batchSize));
+    for (let offset = 0; offset < pendingList.length; offset += batchSize) {
+      batches.push(pendingList.slice(offset, offset + batchSize));
     }
 
-    const totalBatches = batches.length;
-    const startIdx = Math.max(0, Math.min(totalBatches, opts?.startBatchIndex ?? 0));
+    const totalBatches = requestedStart + batches.length;
+    const startIdx = 0;
     const charCtx = buildPalaceCharacterContext(characterId);
     const userName = getUserName(characterId);
     const targetDate = dateString(0);
@@ -1747,12 +1800,13 @@ export async function runPalaceStateReplayByChat(
             .join("\n\n")
         : "（暂无近期日记，请结合当前日期与后续记忆判断）";
 
-    let doneBatches = startIdx;
+    let doneBatches = requestedStart;
     let archivedCount = 0;
     let remainingActive = activeList.length;
     let dirtyAny = false;
 
-    for (let i = startIdx; i < totalBatches; i++) {
+    for (let i = startIdx; i < batches.length; i++) {
+      const displayIdx = requestedStart + i;
       if (opts?.shouldStop?.()) {
         if (dirtyAny) await mirrorPalaceCoreToFloat(characterId).catch(() => {});
         return {
@@ -1760,7 +1814,7 @@ export async function runPalaceStateReplayByChat(
           stopped: true,
           doneBatches,
           totalBatches,
-          nextBatchIndex: i,
+          nextBatchIndex: displayIdx,
           archivedCount,
           refinedCount: 0,
         };
@@ -1861,10 +1915,10 @@ ${STATE_DIVISION_NOTE}
         if (dirtyAny) await mirrorPalaceCoreToFloat(characterId).catch(() => {});
         return {
           success: false,
-          error: `第 ${i + 1}/${totalBatches} 批（${rangeLabel}）暂停（未跳过）：${res.wasTruncated ? "输出疑似截断" : res.error || "API 调用失败"}`,
+          error: `第 ${displayIdx + 1}/${totalBatches} 批（${rangeLabel}）暂停（未跳过）：${res.wasTruncated ? "输出疑似截断" : res.error || "API 调用失败"}`,
           doneBatches,
           totalBatches,
-          nextBatchIndex: i,
+          nextBatchIndex: displayIdx,
           archivedCount,
           refinedCount: 0,
         };
@@ -1875,10 +1929,10 @@ ${STATE_DIVISION_NOTE}
         if (dirtyAny) await mirrorPalaceCoreToFloat(characterId).catch(() => {});
         return {
           success: false,
-          error: `第 ${i + 1}/${totalBatches} 批（${rangeLabel}）暂停（未跳过）：输出非合法 JSON`,
+          error: `第 ${displayIdx + 1}/${totalBatches} 批（${rangeLabel}）暂停（未跳过）：输出非合法 JSON`,
           doneBatches,
           totalBatches,
-          nextBatchIndex: i,
+          nextBatchIndex: displayIdx,
           archivedCount,
           refinedCount: 0,
         };
@@ -1906,14 +1960,19 @@ ${STATE_DIVISION_NOTE}
         dirtyAny = true;
       }
 
+      for (const s of batch) {
+        if (!expiredSet.has(batch.indexOf(s))) reviewedIds.add(s.id);
+      }
+      writeReviewedIds(reviewedIds);
+
       archivedCount += expiredSet.size;
       remainingActive = Math.max(0, remainingActive - expiredSet.size);
-      doneBatches = i + 1;
+      doneBatches = displayIdx + 1;
 
       await opts?.onProgress?.({
         doneBatches,
         totalBatches,
-        nextBatchIndex: i + 1,
+        nextBatchIndex: displayIdx + 1,
         currentRange: rangeLabel,
         archivedCount,
         refinedCount: 0,
@@ -1921,6 +1980,7 @@ ${STATE_DIVISION_NOTE}
       });
     }
 
+    writeReviewedIds(new Set());
     if (dirtyAny) {
       await mirrorPalaceCoreToFloat(characterId).catch(() => {});
     }
@@ -1934,7 +1994,7 @@ ${STATE_DIVISION_NOTE}
       refinedCount: 0,
     };
   } finally {
-    releasePalaceLock(characterId);
+    releasePalaceLock(characterId, replayLockToken);
   }
 }
 

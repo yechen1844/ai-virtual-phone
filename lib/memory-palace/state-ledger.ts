@@ -27,7 +27,9 @@ function entityMatches(a: string, b: string): boolean {
   const ka = normalizeEntityKey(a);
   const kb = normalizeEntityKey(b);
   if (!ka || !kb) return false;
-  return ka === kb || ka.includes(kb) || kb.includes(ka);
+  if (ka === kb) return true;
+  if (ka.length < 2 || kb.length < 2) return false;
+  return ka.includes(kb) || kb.includes(ka);
 }
 
 export async function applyPalaceStateUpdates(
@@ -37,7 +39,8 @@ export async function applyPalaceStateUpdates(
 ): Promise<PalaceStateItem[]> {
   if (!updates || updates.length === 0) return [];
   const anchorIso = opts?.anchorIso || new Date().toISOString();
-  const existing = await loadPalaceStates(characterId);
+  // Shallow-clone items so in-memory updates never mutate DB cache before save commits
+  const existing = (await loadPalaceStates(characterId)).map((item) => ({ ...item }));
   const toSave = new Map<string, PalaceStateItem>();
 
   for (const upd of updates) {

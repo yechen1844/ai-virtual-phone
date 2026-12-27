@@ -141,8 +141,11 @@ export async function applyPalaceLintFix(
     const plates = await loadPalacePlates(characterId);
     const plate = plates.find((p) => p.room === issue.targetRoom);
     if (!plate) return false;
+    const targetText = issue.targetText.trim();
     const removed = plate.entries.filter(
-      (e) => !e.locked && (e.text === issue.targetText || e.text.includes(issue.targetText!)),
+      (e) =>
+        !e.locked &&
+        (e.text === issue.targetText || (targetText.length >= 4 && e.text.includes(targetText))),
     );
     if (removed.length === 0) return false;
     await createPalaceCoreSnapshot(characterId, dateFromTimestamp(nowIso), "linter_fix");

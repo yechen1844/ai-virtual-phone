@@ -231,11 +231,13 @@ function persistStorySessionsSnapshot(sessions: StorySession[]): void {
 
 export async function hydrateStoryStorage(): Promise<void> {
   if (_hydrated || typeof window === "undefined") return;
+  let failed = false;
   const [sessions, messages, favorites] = await Promise.all([
-    storyDb.sessions.toArray().catch(() => []),
-    storyDb.messages.toArray().catch(() => []),
-    storyDb.favorites.toArray().catch(() => []),
+    storyDb.sessions.toArray().catch(() => { failed = true; return []; }),
+    storyDb.messages.toArray().catch(() => { failed = true; return []; }),
+    storyDb.favorites.toArray().catch(() => { failed = true; return []; }),
   ]);
+  if (failed) return;
   _messagesCache = messages;
   _favoritesCache = favorites;
   const normalized = normalizeStorySessions(sessions);

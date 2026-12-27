@@ -248,11 +248,17 @@ export async function scanStorageSpace(onProgress?: (detail: string) => void): P
   let xhsBytes = 0;
   let xhsCount = 0;
   for (const note of xhsState.notes) {
-    if (!note.imageAssetId) continue;
-    const bytes = themeBytesById.get(note.imageAssetId) ?? 0;
-    if (bytes <= 0) continue;
-    xhsBytes += bytes;
-    xhsCount += 1;
+    const assetIds = Array.isArray(note.imageAssetIds) && note.imageAssetIds.length > 0
+      ? note.imageAssetIds
+      : note.imageAssetId
+        ? [note.imageAssetId]
+        : [];
+    for (const assetId of assetIds) {
+      const bytes = themeBytesById.get(assetId) ?? 0;
+      if (bytes <= 0) continue;
+      xhsBytes += bytes;
+      xhsCount += 1;
+    }
   }
   stats.push(makeStat("xiaohongshu_images", xhsBytes, xhsCount));
 
@@ -342,7 +348,12 @@ async function cleanChatGenericMedia(message: ChatMessage, nowIso: string): Prom
 async function clearChatCategory(kind: ChatMediaClass, keepDays?: number): Promise<StorageClearResult> {
   const cutoff = cutoffMs(keepDays);
   const nowIso = new Date().toISOString();
-  const messages = await chatDb.messages.toArray().catch(() => [] as ChatMessage[]);
+  const messages: ChatMessage[] = [];
+  await chatDb.messages.each((message) => {
+    if (chatMediaClass(message) !== kind) return;
+    if (!isBeforeCutoff(message.createdAt, cutoff)) return;
+    messages.push(message);
+  }).catch(() => undefined);
   let cleared = 0;
   let freedBytes = 0;
   let strippedThemeAssetRefs = false;
@@ -402,12 +413,13 @@ async function clearXiaohongshuImages(keepDays?: number): Promise<StorageClearRe
   let state = loadXiaohongshuState();
   let cleared = 0;
   for (const note of state.notes) {
-    if (!note.imageAssetId) continue;
+    const hasMulti = Array.isArray(note.imageAssetIds) && note.imageAssetIds.length > 0;
+    if (!note.imageAssetId && !hasMulti) continue;
     if (!isBeforeCutoff(note.createdAt, cutoff)) continue;
     state = {
       ...state,
       notes: state.notes.map((item) => (item.id === note.id
-        ? { ...item, imageAssetId: undefined, imageCleanedAt: nowIso, updatedAt: nowIso }
+        ? { ...item, imageAssetId: undefined, imageAssetIds: undefined, imageCleanedAt: nowIso, updatedAt: nowIso }
         : item)),
     };
     cleared += 1;

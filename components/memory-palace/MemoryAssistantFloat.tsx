@@ -467,11 +467,17 @@ export function MemoryAssistantFloat() {
   const characterName = currentChar?.name || "角色";
 
   // Load history when character changes
+  const loadedHistoryCharIdRef = useRef<string>("");
+  const injectedSeqRef = useRef(0);
+  const refResolveSeqRef = useRef(0);
+
   useEffect(() => {
     if (!characterId) {
+      loadedHistoryCharIdRef.current = "";
       setMessages([]);
       return;
     }
+    loadedHistoryCharIdRef.current = characterId;
     setMessages(loadHistory(characterId));
     setLintIssues([]);
   }, [characterId]);
@@ -484,7 +490,10 @@ export function MemoryAssistantFloat() {
       if (m.referencedItems) refs.push(...m.referencedItems);
     }
     if (refs.length === 0) return;
-    void resolveAssistantItems(characterId, refs).then((resolved) => {
+    const seq = ++refResolveSeqRef.current;
+    const targetCharId = characterId;
+    void resolveAssistantItems(targetCharId, refs).then((resolved) => {
+      if (seq !== refResolveSeqRef.current) return;
       const next: Record<string, ResolvedAssistantItem> = {};
       for (const it of resolved) {
         next[`${it.kind}:${it.room || ""}:${it.id}`] = it;
@@ -495,9 +504,11 @@ export function MemoryAssistantFloat() {
 
   const loadInjected = useCallback(async () => {
     if (!characterId) return;
+    const seq = ++injectedSeqRef.current;
+    const targetCharId = characterId;
     setLoadingInjected(true);
     try {
-      const latest = loadPalaceRecallReceipts(characterId)[0] ?? null;
+      const latest = loadPalaceRecallReceipts(targetCharId)[0] ?? null;
       setReceipt(latest);
 
       const groups: Array<{ label: string; items: ResolvedAssistantItem[] }> = [];
@@ -506,33 +517,34 @@ export function MemoryAssistantFloat() {
         const [plateItems, stateItems, tensionItems, recentItems, anchorItems, impItems, dailyItems] =
           await Promise.all([
             resolveAssistantItems(
-              characterId,
+              targetCharId,
               ids.plateEntryIds.map((p) => ({ kind: "plate" as const, id: p.id, room: p.room })),
             ),
             resolveAssistantItems(
-              characterId,
+              targetCharId,
               ids.stateIds.map((id) => ({ kind: "state" as const, id })),
             ),
             resolveAssistantItems(
-              characterId,
+              targetCharId,
               ids.tensionIds.map((id) => ({ kind: "tension" as const, id })),
             ),
             resolveAssistantItems(
-              characterId,
+              targetCharId,
               ids.recentNodeIds.map((id) => ({ kind: "node" as const, id })),
             ),
             resolveAssistantItems(
-              characterId,
+              targetCharId,
               ids.anchorIds.map((id) => ({ kind: "anchor" as const, id })),
             ),
             resolveAssistantItems(
-              characterId,
+              targetCharId,
               ids.impressionIds.map((id) => ({ kind: "impression" as const, id })),
             ),
             ids.yesterdayDailyId
-              ? resolveAssistantItems(characterId, [{ kind: "daily", id: ids.yesterdayDailyId }])
+              ? resolveAssistantItems(targetCharId, [{ kind: "daily", id: ids.yesterdayDailyId }])
               : Promise.resolve([]),
           ]);
+        if (seq !== injectedSeqRef.current) return;
         if (plateItems.length > 0) groups.push({ label: `常驻门牌（${plateItems.length}）`, items: plateItems });
         if (stateItems.length > 0) groups.push({ label: `活跃时效状态（${stateItems.length}）`, items: stateItems });
         if (tensionItems.length > 0) groups.push({ label: `阁楼与窗台（${tensionItems.length}）`, items: tensionItems });
@@ -544,23 +556,24 @@ export function MemoryAssistantFloat() {
       } else {
         // 兼容旧回执：直接拉当前门牌 + 活跃状态 + 活跃牵挂
         const [plates, states, tensions] = await Promise.all([
-          loadPalacePlates(characterId),
-          loadPalaceStates(characterId),
-          loadPalaceTensions(characterId),
+          loadPalacePlates(targetCharId),
+          loadPalaceStates(targetCharId),
+          loadPalaceTensions(targetCharId),
         ]);
         const plateRefs: PalaceAssistantRef[] = [];
         plates.forEach((p) => p.entries.forEach((e) => plateRefs.push({ kind: "plate", id: e.id, room: p.room })));
         const [plateItems, stateItems, tensionItems] = await Promise.all([
-          resolveAssistantItems(characterId, plateRefs),
+          resolveAssistantItems(targetCharId, plateRefs),
           resolveAssistantItems(
-            characterId,
+            targetCharId,
             states.filter((s) => s.status === "active").slice(0, 30).map((s) => ({ kind: "state" as const, id: s.id })),
           ),
           resolveAssistantItems(
-            characterId,
+            targetCharId,
             tensions.filter((t) => t.status === "active").slice(0, 12).map((t) => ({ kind: "tension" as const, id: t.id })),
           ),
         ]);
+        if (seq !== injectedSeqRef.current) return;
         if (plateItems.length > 0) groups.push({ label: `常驻门牌（${plateItems.length}）`, items: plateItems });
         if (stateItems.length > 0) groups.push({ label: `活跃状态（${stateItems.length}）`, items: stateItems });
         if (tensionItems.length > 0) groups.push({ label: `活跃牵挂期盼（${tensionItems.length}）`, items: tensionItems });
@@ -576,7 +589,8 @@ export function MemoryAssistantFloat() {
             return null;
           })
           .filter((x): x is PalaceAssistantRef => x !== null);
-        const recalledResolved = await resolveAssistantItems(characterId, recallRefs);
+        const recalledResolved = await resolveAssistantItems(targetCharId, recallRefs);
+        if (seq !== injectedSeqRef.current) return;
         if (recalledResolved.length > 0) {
           groups.push({ label: `按需召回与归档命中（${recalledResolved.length}）`, items: recalledResolved });
         }
@@ -607,9 +621,10 @@ export function MemoryAssistantFloat() {
         content,
         timestamp: new Date().toISOString(),
       };
-      const baseHist = cid === characterId ? messages : loadHistory(cid);
+      const baseHist =
+        cid === characterId && loadedHistoryCharIdRef.current === cid ? messages : loadHistory(cid);
       const nextHist = [...baseHist, userMsg];
-      if (cid === characterId) {
+      if (cid === characterId && loadedHistoryCharIdRef.current === cid) {
         setMessages(nextHist);
         setInputText("");
       }
@@ -677,6 +692,8 @@ export function MemoryAssistantFloat() {
   useEffect(() => {
     if (!pendingAutoSendRef.current || !open || !characterId) return;
     if (pendingAutoSendRef.current.charId !== characterId) return;
+    // Wait until the history effect has loaded this character's messages
+    if (loadedHistoryCharIdRef.current !== characterId) return;
     const job = pendingAutoSendRef.current;
     pendingAutoSendRef.current = null;
     void sendMessage(job.text, job.charId);

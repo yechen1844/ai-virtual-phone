@@ -573,6 +573,8 @@ export async function applyAssistantProposal(
       (p) => (!proposal.room || p.room === proposal.room) && p.entries.some((e) => e.id === proposal.targetId),
     );
     if (!targetPlate) return { ok: false, message: "未找到对应门牌条文" };
+    const targetEntry = targetPlate.entries.find((e) => e.id === proposal.targetId);
+    if (targetEntry?.locked) return { ok: false, message: "该门牌条文已锁定，请先解锁后再修改" };
     await createPalaceCoreSnapshot(characterId, today, "manual_edit").catch(() => {});
     await savePalacePlate({
       ...targetPlate,
@@ -620,6 +622,7 @@ export async function applyAssistantProposal(
     if (!targetPlate) return { ok: false, message: "未找到对应门牌条文" };
     const entry = targetPlate.entries.find((e) => e.id === proposal.targetId);
     if (!entry) return { ok: false, message: "未找到对应门牌条文" };
+    if (entry.locked) return { ok: false, message: "该门牌条文已锁定，请先解锁后再降级归档" };
     await createPalaceCoreSnapshot(characterId, today, "manual_edit").catch(() => {});
     await savePalacePlate({
       ...targetPlate,

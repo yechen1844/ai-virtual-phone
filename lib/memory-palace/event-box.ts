@@ -260,6 +260,9 @@ export async function buildNodeLinks(
         links: [...item.node.links, { targetId: newNode.id, type: item.type, strength: item.strength }].slice(-16),
       };
       modifiedOld.push(updatedOld);
+      // 同步回填内存数组，避免同窗后续节点再次链接该旧节点时覆盖前一条反向边
+      const idx = existingNodes.findIndex((n) => n.id === updatedOld.id);
+      if (idx >= 0) existingNodes[idx] = updatedOld;
     }
   }
   if (modifiedOld.length > 0) {

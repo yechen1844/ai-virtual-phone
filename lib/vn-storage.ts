@@ -96,10 +96,12 @@ function persistVnSessionsSnapshot(sessions: VnSession[]): void {
 
 export async function hydrateVnStorage(): Promise<void> {
   if (_hydrated || typeof window === "undefined") return;
+  let failed = false;
   const [sessions, messages] = await Promise.all([
-    vnDb.sessions.toArray().catch(() => []),
-    vnDb.messages.toArray().catch(() => []),
+    vnDb.sessions.toArray().catch(() => { failed = true; return []; }),
+    vnDb.messages.toArray().catch(() => { failed = true; return []; }),
   ]);
+  if (failed) return;
   _messagesCache = messages;
   const normalized = normalizeVnSessions(sessions);
   _sessionsCache = normalized.items;

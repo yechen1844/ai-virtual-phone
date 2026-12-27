@@ -241,7 +241,12 @@ export async function loadAnnotations(bookId: string, chapterIndex: number): Pro
 export async function saveAnnotation(annotation: ReadingAnnotation): Promise<void> {
     await db.annotations.put(annotation);
     const key = annotationKey(annotation.bookId, annotation.chapterIndex);
-    const cached = _annotationsCache.get(key) || [];
+    if (!_annotationsCache.has(key)) {
+        const full = await db.annotations.where("[bookId+chapterIndex]").equals([annotation.bookId, annotation.chapterIndex]).toArray();
+        _annotationsCache.set(key, full);
+        return;
+    }
+    const cached = _annotationsCache.get(key)!.slice();
     const existingIndex = cached.findIndex((item) => item.id === annotation.id);
     if (existingIndex >= 0) cached[existingIndex] = annotation;
     else cached.push(annotation);

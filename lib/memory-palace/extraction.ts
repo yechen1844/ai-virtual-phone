@@ -15,7 +15,7 @@ import { formatTimelineEntryForSummarization, type NativeTimelineEntry } from ".
 import { loadCharacters } from "../character-storage";
 import { loadSourceTimeline } from "../complex-memory/source";
 import {
-  acquirePalaceLock,
+  acquirePalaceLockToken,
   getPalaceRingBuffer,
   loadPalaceConfig,
   releasePalaceLock,
@@ -104,7 +104,8 @@ async function applyTensionUpdates(
   embConfig?: NonNullable<ReturnType<typeof resolveAuxiliaryApiConfig>> | null,
 ): Promise<number> {
   if (!updates || updates.length === 0) return 0;
-  const existing = await loadPalaceTensions(characterId);
+  // Clone cached items before mutating statuses in-memory
+  const existing = (await loadPalaceTensions(characterId)).map((item) => ({ ...item }));
   const toSave = new Map<string, PalaceTensionItem>();
   const canEmb = Boolean(embConfig && resolveEmbeddingModel(embConfig));
 
@@ -199,8 +200,7 @@ async function applyTensionUpdates(
         const normCur = normalizeEntityKey(cur.content);
         const normUpd = normalizeEntityKey(content);
         const substrHit =
-          cur.content.includes(content) ||
-          content.includes(cur.content) ||
+          (content.length >= 3 && cur.content.length >= 3 && (cur.content.includes(content) || content.includes(cur.content))) ||
           (normCur.length >= 3 && normUpd.length >= 3 && (normCur.includes(normUpd) || normUpd.includes(normCur)));
         const kwOverlap = keywordOverlapRatio(content, cur.content);
         const entityHit =
@@ -417,6 +417,16 @@ export async function extractPalaceWindow(
     await mirrorPalaceNodeToFloat(node).catch(() => {});
   }
 
+  if (boxCompressError) {
+    return {
+      success: false,
+      error: boxCompressError,
+      nodesCount: nodesCreated,
+      statesCount: 0,
+      tensionsCount: 0,
+    };
+  }
+
   const savedStates = await applyPalaceStateUpdates(characterId, parsed.stateUpdates ?? [], {
     sourceEventId: firstNodeId,
     anchorIso,
@@ -444,16 +454,6 @@ export async function extractPalaceWindow(
     await savePalaceEmotion(nextEmotion);
   }
 
-  if (boxCompressError) {
-    return {
-      success: false,
-      error: boxCompressError,
-      nodesCount: nodesCreated,
-      statesCount: savedStates.length,
-      tensionsCount,
-    };
-  }
-
   return {
     success: true,
     nodesCount: nodesCreated,
@@ -467,7 +467,8 @@ export async function runPalaceExtraction(
   characterId: string,
   characterName: string,
 ): Promise<{ success: boolean; error?: string }> {
-  if (!acquirePalaceLock(characterId, "extract")) {
+  const lockToken = acquirePalaceLockToken(characterId, "extract");
+  if (!lockToken) {
     return { success: false, error: "已有宫殿提取任务进行中" };
   }
   try {
@@ -501,7 +502,6 @@ export async function runPalaceExtraction(
     const winSize = Math.max(12, cfg.eventWindowMaxEntries);
     const maxBatches = 10;
     let cursor = 0;
-    let pendingLeft = ring.pendingCount;
 
     for (let b = 0; b < maxBatches && cursor < processable.length; b++) {
       const remainingSlice = processable.slice(cursor);
@@ -512,16 +512,16 @@ export async function runPalaceExtraction(
         return { success: false, error: res.error };
       }
       cursor += batch.length;
-      pendingLeft = Math.max(0, pendingLeft - batch.length);
       const lastProcessed = batch[batch.length - 1];
+      const latestRing = getPalaceRingBuffer(characterId);
       updatePalaceRingBuffer(characterId, {
         watermarkEventId: lastProcessed.id,
         watermarkTimestamp: lastProcessed.timestamp,
-        pendingCount: pendingLeft,
+        pendingCount: Math.max(0, latestRing.pendingCount - batch.length),
       });
     }
     return { success: true };
   } finally {
-    releasePalaceLock(characterId);
+    releasePalaceLock(characterId, lockToken);
   }
 }

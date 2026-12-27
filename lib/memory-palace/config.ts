@@ -228,7 +228,17 @@ export function loadPalaceConfig(): PalaceConfig {
         impression: upgradePromptIfOldDefault("impression", p.prompts?.impression),
       },
     };
-    if (shouldUpgradeV1 || shouldUpgradeV4Prompts || shouldUpgradeV5Prompts || shouldUpgradeV6Prompts || shouldUpgradeV7Prompts) {
+    if (
+      shouldUpgradeV1 ||
+      shouldUpgradeV4Prompts ||
+      shouldUpgradeV5Prompts ||
+      shouldUpgradeV6Prompts ||
+      shouldUpgradeV7Prompts ||
+      shouldUpgradeV8Prompts ||
+      shouldUpgradeV9Prompts ||
+      shouldUpgradeV10Prompts ||
+      shouldUpgradeV11Prompts
+    ) {
       kvSet(CONFIG_KEY, JSON.stringify(loaded));
     }
     if (isKvHydrated()) _configCache = clonePalaceConfig(loaded);
@@ -365,23 +375,32 @@ export function updatePalaceRingBuffer(characterId: string, patch: Partial<Palac
 
 const LOCK_TTL_MS = 10 * 60 * 1000;
 
+export function acquirePalaceLockToken(
+  characterId: string,
+  kind: "extract" | "digestion" | "migration",
+): string | null {
+  const st = loadPalaceCharacterState(characterId);
+  if (st.generationLock) {
+    const elapsed = Date.now() - new Date(st.generationLock.startedAt).getTime();
+    if (elapsed < LOCK_TTL_MS) return null;
+  }
+  const token = `lock_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  st.generationLock = { kind, startedAt: new Date().toISOString(), token };
+  savePalaceCharacterState(st);
+  return token;
+}
+
 export function acquirePalaceLock(
   characterId: string,
   kind: "extract" | "digestion" | "migration",
 ): boolean {
-  const st = loadPalaceCharacterState(characterId);
-  if (st.generationLock) {
-    const elapsed = Date.now() - new Date(st.generationLock.startedAt).getTime();
-    if (elapsed < LOCK_TTL_MS) return false;
-  }
-  st.generationLock = { kind, startedAt: new Date().toISOString() };
-  savePalaceCharacterState(st);
-  return true;
+  return acquirePalaceLockToken(characterId, kind) !== null;
 }
 
-export function releasePalaceLock(characterId: string): void {
+export function releasePalaceLock(characterId: string, expectedToken?: string): void {
   const st = loadPalaceCharacterState(characterId);
   if (!st.generationLock) return;
+  if (expectedToken && st.generationLock.token && st.generationLock.token !== expectedToken) return;
   delete st.generationLock;
   savePalaceCharacterState(st);
 }

@@ -127,6 +127,8 @@ export type PalaceDaily = {
   indexEmbedding?: number[];
   sourceMaterials?: string;
   migrated?: boolean;
+  /** 步骤 3/4（睡前消化与终局状态审视）是否已完成；仅新写入且未完成时为 false，兼容历史 undefined */
+  digested?: boolean;
   createdAt: string;
   updatedAt: string;
 };
@@ -286,6 +288,7 @@ export type PalaceCharacterState = {
   generationLock?: {
     kind: "extract" | "digestion" | "migration";
     startedAt: string;
+    token?: string;
   };
 };
 
