@@ -80,7 +80,15 @@ function onUserGesture() {
     }).catch(() => {});
 }
 
+function isInAndroidShell(): boolean {
+    if (typeof window === "undefined") return false;
+    try { return !!(window as unknown as Record<string, unknown>)?.AndroidShell; } catch { return false; }
+}
+
 async function startKeepAlive() {
+    // 网页端微信机器人已暂停，或在安卓 APK 壳内（已有原生 KeepAliveService 音频保活）时，
+    // 不再重复申请屏幕常亮锁或播放第二份 48kHz 静音音频，避免双倍耗电。
+    if (WEIXIN_BRIDGE_PAUSED || isInAndroidShell()) return;
     _keepAliveWanted = true;
 
     // Wake Lock

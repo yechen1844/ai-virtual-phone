@@ -318,8 +318,12 @@ export type WeixinLocalAssistantConfig = {
   pollIntervalSeconds: number;
 };
 
+// ⏸ 临时总开关：暂停云微信自动同步（8 秒云端轮询与切回全量扫桶），节省电量与流量。
+// 不删除任何本地或云端聊天记录；以后恢复使用真微信互通时改回 false 即可。
+const WEIXIN_CLOUD_SYNC_PAUSED = true;
+
 export function loadWeixinCloudSyncConfig(): WeixinCloudSyncConfig {
-  if (typeof window === "undefined") return getDefaultWeixinCloudSyncConfig();
+  if (typeof window === "undefined" || WEIXIN_CLOUD_SYNC_PAUSED) return getDefaultWeixinCloudSyncConfig();
   try {
     const raw = kvGet(WEIXIN_CLOUD_CONFIG_KEY);
     // “微信本地助手”入口被精简后，旧的消息同步开关不再有 UI；但它的
@@ -1385,7 +1389,7 @@ export async function pullWeixinCloudMessagesFromCloud(
 }
 
 export function startWeixinCloudRealtimeSync(): () => void {
-  if (typeof window === "undefined") return () => {};
+  if (typeof window === "undefined" || WEIXIN_CLOUD_SYNC_PAUSED) return () => {};
 
   let stopped = false;
   let pullInFlight: Promise<void> | null = null;

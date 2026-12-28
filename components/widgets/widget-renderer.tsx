@@ -1131,8 +1131,32 @@ function ClockWidget() {
   const [time, setTime] = useState(() => new Date());
 
   useEffect(() => {
-    const timer = setInterval(() => setTime(new Date()), 1000);
-    return () => clearInterval(timer);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const schedule = () => {
+      if (timer) clearTimeout(timer);
+      if (document.hidden) return;
+      const now = new Date();
+      const delay = 60_000 - (now.getSeconds() * 1000 + now.getMilliseconds()) + 50;
+      timer = setTimeout(() => {
+        setTime(new Date());
+        schedule();
+      }, delay);
+    };
+    const onVis = () => {
+      if (!document.hidden) {
+        setTime(new Date());
+        schedule();
+      } else if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+    schedule();
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      if (timer) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, []);
 
   const h = String(time.getHours()).padStart(2, "0");
@@ -1169,8 +1193,32 @@ function LargeTimeWidget() {
   const [time, setTime] = useState(() => new Date());
 
   useEffect(() => {
-    const timer = setInterval(() => setTime(new Date()), 1000);
-    return () => clearInterval(timer);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const schedule = () => {
+      if (timer) clearTimeout(timer);
+      if (document.hidden) return;
+      const now = new Date();
+      const delay = 60_000 - (now.getSeconds() * 1000 + now.getMilliseconds()) + 50;
+      timer = setTimeout(() => {
+        setTime(new Date());
+        schedule();
+      }, delay);
+    };
+    const onVis = () => {
+      if (!document.hidden) {
+        setTime(new Date());
+        schedule();
+      } else if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+    schedule();
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      if (timer) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, []);
 
   const h = String(time.getHours()).padStart(2, "0");
@@ -1417,8 +1465,32 @@ function KaomojiWidget({
   const [editGreeting, setEditGreeting] = useState(customGreeting);
 
   useEffect(() => {
-    const timer = setInterval(() => setTime(new Date()), 1000);
-    return () => clearInterval(timer);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const schedule = () => {
+      if (timer) clearTimeout(timer);
+      if (document.hidden) return;
+      const now = new Date();
+      const delay = 60_000 - (now.getSeconds() * 1000 + now.getMilliseconds()) + 50;
+      timer = setTimeout(() => {
+        setTime(new Date());
+        schedule();
+      }, delay);
+    };
+    const onVis = () => {
+      if (!document.hidden) {
+        setTime(new Date());
+        schedule();
+      } else if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+    schedule();
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      if (timer) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, []);
 
   const month = String(time.getMonth() + 1).padStart(2, "0");

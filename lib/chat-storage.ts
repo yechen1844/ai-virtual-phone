@@ -2610,23 +2610,32 @@ function isBeforeStateCutoff(
     return msg.id < before.id;
 }
 
-/** Scan all direct and group chat messages for a character's latest stateValues. */
+/** Scan all direct and group chat messages backwards (O(tail)) for a character's latest stateValues. */
 export function getLatestCharacterStateValues(
     characterId: string,
     options?: { before?: Pick<ChatMessage, "createdAt" | "id"> },
 ): StateValue[] {
     if (!characterId) return [];
     const sessionsById = new Map(loadChatSessions().map(session => [session.id, session]));
-    const candidates = _loadAllMessages()
-        .filter(msg => {
-            if (!isBeforeStateCutoff(msg, options?.before)) return false;
-            return getStateOwnerCharacterId(msg, sessionsById) === characterId;
-        })
-        .sort((a, b) => {
-            const timeDiff = getMessageTimeValue(b) - getMessageTimeValue(a);
-            if (timeDiff !== 0) return timeDiff;
-            return b.id.localeCompare(a.id);
-        });
-
-    return candidates[0]?.stateValues || [];
+    const all = _loadAllMessages();
+    let best: ChatMessage | null = null;
+    let bestTime = -Infinity;
+    for (let i = all.length - 1; i >= 0; i -= 1) {
+        const msg = all[i];
+        if (getStateOwnerCharacterId(msg, sessionsById) !== characterId) continue;
+        if (!isBeforeStateCutoff(msg, options?.before)) continue;
+        const t = getMessageTimeValue(msg);
+        if (best === null) {
+            best = msg;
+            bestTime = t;
+            // _messagesCache is kept chronologically sorted; first match from tail wins unless same-timestamp tie-break
+            continue;
+        }
+        if (t < bestTime) break;
+        if (t > bestTime || msg.id.localeCompare(best.id) > 0) {
+            best = msg;
+            bestTime = t;
+        }
+    }
+    return best?.stateValues || [];
 }

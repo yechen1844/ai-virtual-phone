@@ -17,7 +17,12 @@ function ensureWorker(): Worker | null {
                 if (cb) cb();
             }
         };
-        worker.onerror = () => { worker = null; };
+        worker.onerror = () => {
+            const dead = worker;
+            worker = null;
+            try { dead?.terminate(); } catch { /* ignore */ }
+            callbacks.clear();
+        };
         return worker;
     } catch {
         return null;

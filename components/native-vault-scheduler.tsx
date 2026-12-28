@@ -16,7 +16,7 @@ import { hydrateSettingsDb } from "@/lib/settings-db";
 let nativeVaultRunning = false;
 const AUTO_CHECK_INTERVAL_MS = 30 * 60_000;
 const MIN_RUN_GAP_MS = 30 * 60_000;
-const BG_HIDE_MIN_GAP_MS = 3 * 60_000;
+const BG_HIDE_MIN_GAP_MS = 30 * 60_000;
 
 /**
  * 安卓壳全量本地保险箱后台定时维护器：

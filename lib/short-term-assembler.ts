@@ -1076,6 +1076,7 @@ export function filterTimelineByAllowedSources(
     allowed?: MemoryConfig["shortTermAllowedSources"],
 ): NativeTimelineEntry[] {
     const rules = allowed ?? loadMemoryConfig().shortTermAllowedSources ?? {};
+    const hideVirtualXhs = loadXhsLiteConfig().enabled && isVirtualXhsHiddenFromPartner();
     return entries.filter(entry => {
         const source = entry.sourceApp;
         if (source === "chat") {
@@ -1085,7 +1086,7 @@ export function filterTimelineByAllowedSources(
         if (source === "story") return rules.story !== false;
         if (source === "vn") return rules.vn !== false;
         if (source === "map") return rules.adventure !== false;
-        if (source === "xiaohongshu" && loadXhsLiteConfig().enabled && isVirtualXhsHiddenFromPartner()) return false;
+        if (source === "xiaohongshu" && hideVirtualXhs) return false;
         return (rules as Record<string, boolean | undefined>)[source] !== false;
     });
 }

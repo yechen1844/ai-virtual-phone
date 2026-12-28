@@ -162,10 +162,14 @@ function ensureSettingsControl(menu: HTMLElement, wrapper: HTMLElement, sessionI
 
 function syncAll(): void {
   const wrappers = Array.from(document.querySelectorAll<HTMLElement>(".chat-room-wrapper"));
+  if (wrappers.length === 0) return;
   wrappers.forEach((wrapper) => {
     const sessionId = getSessionId(wrapper);
     if (!sessionId) return;
-    applyReasoningVisibility(wrapper, readHidden(sessionId));
+    const hidden = readHidden(sessionId);
+    // Avoid scanning the entire message subtree when reasoning isn't hidden and nothing was previously hidden
+    if (!hidden && !wrapper.querySelector(`[${HIDDEN_ATTR}]`)) return;
+    applyReasoningVisibility(wrapper, hidden);
   });
 
   // 聊天信息页通过 portal 挂在 session wrapper 外面；用 data-settings-open 找到它对应的会话。
@@ -192,6 +196,8 @@ export function ChatReasoningVisibilityController() {
     let frame = 0;
     const scheduleSync = () => {
       if (frame) return;
+      // Fast bailout when no chat room is mounted (prevents scanning DOM on desktop / other apps)
+      if (!document.querySelector(".chat-room-wrapper")) return;
       frame = window.requestAnimationFrame(() => {
         frame = 0;
         syncAll();

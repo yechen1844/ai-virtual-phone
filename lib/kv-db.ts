@@ -22,10 +22,15 @@ let _hydrateError: unknown = null;
 
 // ── Migration registry ──
 const _fixedKeys: string[] = [];
+const _fixedKeySet = new Set<string>();
 const _dynamicPrefixes: string[] = [];
+const _writeSeq = new Map<string, number>();
 
 export function registerKvMigration(lsKey: string): void {
-    _fixedKeys.push(lsKey);
+    if (!_fixedKeySet.has(lsKey)) {
+        _fixedKeys.push(lsKey);
+        _fixedKeySet.add(lsKey);
+    }
     // If hydration already ran, this module was imported late (e.g. a lazily
     // loaded app). Migrate its key now so its localStorage data isn't stranded
     // forever — hydrateKvDb only migrates keys registered before it ran.
@@ -65,7 +70,7 @@ function matchesDynamicPrefix(key: string): boolean {
 }
 
 function isManagedLegacyKey(key: string): boolean {
-    return _fixedKeys.includes(key) || matchesDynamicPrefix(key);
+    return _fixedKeySet.has(key) || matchesDynamicPrefix(key);
 }
 
 function removeLegacyLocalStorageKey(key: string): void {
@@ -191,9 +196,13 @@ export function kvGet(key: string): string | null {
 // ── Write: update cache + fire-and-forget to IDB ──
 export function kvSet(key: string, value: string): void {
     _cache.set(key, value);
-    if (isManagedLegacyKey(key)) writeFallbackLocalStorage(key, value);
+    const managed = isManagedLegacyKey(key);
+    const seq = (_writeSeq.get(key) ?? 0) + 1;
+    _writeSeq.set(key, seq);
+    if (managed) writeFallbackLocalStorage(key, value);
     kvDb.entries.put({ key, value }).then(() => {
-        if (isManagedLegacyKey(key)) removeLegacyLocalStorageKeyIfValue(key, value);
+        // Use in-memory write seq instead of reading back up to 400KB from localStorage
+        if (managed && _writeSeq.get(key) === seq) removeLegacyLocalStorageKey(key);
     }).catch(err => {
         writeFallbackLocalStorage(key, value);
         if (!isAbortLikeError(err)) {
@@ -204,10 +213,13 @@ export function kvSet(key: string, value: string): void {
 
 export async function kvSetAsync(key: string, value: string): Promise<void> {
     _cache.set(key, value);
-    if (isManagedLegacyKey(key)) writeFallbackLocalStorage(key, value);
+    const managed = isManagedLegacyKey(key);
+    const seq = (_writeSeq.get(key) ?? 0) + 1;
+    _writeSeq.set(key, seq);
+    if (managed) writeFallbackLocalStorage(key, value);
     try {
         await kvDb.entries.put({ key, value });
-        if (isManagedLegacyKey(key)) removeLegacyLocalStorageKeyIfValue(key, value);
+        if (managed && _writeSeq.get(key) === seq) removeLegacyLocalStorageKey(key);
     } catch (err) {
         writeFallbackLocalStorage(key, value);
         if (!isAbortLikeError(err)) {

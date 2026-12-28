@@ -75,6 +75,7 @@ import {
     isNativeBackgroundGenerating,
     isNativeBackgroundTakingOver,
     isNativeKeepAliveServiceActive,
+    loadCompanionRules,
     loadPetConfig,
     recordNativeMainChatTurn,
     releaseNativeProactiveSlot,
@@ -687,18 +688,16 @@ export function pollSchedules() {
     try {
         // 未水合完成前不要轮询：此时读到的是空/旧数据，会把原生队列里的消息当成"已处理"或误判会话状态
         if (!isChatStorageHydrated()) return;
-        if (isReconcilingNativeWakes || hasNativePendingDeliveredWakes() || isNativeBackgroundGenerating()) {
-            // 原生后台（如锁屏/桌宠期间）正在生成或已触发待合流时，必须等原生完成且合流清完旧预约后再恢复 Web 轮询，避免并发重发。
-            // 注意：生成期间即使已有待合流消息也先不合流——桌宠直聊中途合流会重编 nativeBgBundle，
-            // 重编完成前发出的下一轮会读到不含当前轮回复的旧包。
-            if (hasNativePendingDeliveredWakes() && !isNativeBackgroundGenerating()) {
+        const pendingDelivered = hasNativePendingDeliveredWakes();
+        const bgGenerating = isNativeBackgroundGenerating();
+        if (isReconcilingNativeWakes || pendingDelivered || bgGenerating) {
+            if (pendingDelivered && !bgGenerating) {
                 void reconcileNativeDeliveredWakes();
             }
             return;
         }
         const now = Date.now();
         if (isNativeKeepAliveServiceActive() && ((typeof document !== "undefined" && document.hidden) || isNativeBackgroundTakingOver())) {
-            // APK 切后台或锁屏且原生保活运行时，追问/定时/日程/冷场统一交由原生接管，前端仅保留原生未接管的经期关心
             pollMenstrualPeriodCare(now);
             return;
         }
@@ -1295,8 +1294,9 @@ async function runSyncTimedWakesToNativeOnce(options?: { skipReconcile?: boolean
             }
         }
 
-        // 2. FollowUp
-        for (const f of loadAllFollowUpSchedules()) {
+        // 2. FollowUp (read schedules once and reuse for IdleReconnect)
+        const allFollowUpSchedules = loadAllFollowUpSchedules();
+        for (const f of allFollowUpSchedules) {
             if (isFollowUpDisabledForSession(f.sessionId)) continue;
             const sess = sessions.find(item => item.id === f.sessionId);
             if (!sess) continue;
@@ -1326,7 +1326,7 @@ async function runSyncTimedWakesToNativeOnce(options?: { skipReconcile?: boolean
         }
 
         // 3. IdleReconnect
-        const followUpSessionIds = new Set(loadAllFollowUpSchedules().map(item => item.sessionId));
+        const followUpSessionIds = new Set(allFollowUpSchedules.map(item => item.sessionId));
         for (const rule of loadIdleReconnectRules()) {
             if (followUpSessionIds.has(rule.sessionId)) continue;
             const sess = sessions.find(item => item.id === rule.sessionId);
@@ -1412,17 +1412,20 @@ async function runSyncTimedWakesToNativeOnce(options?: { skipReconcile?: boolean
         let petDirectChat: Record<string, unknown> | undefined;
         let indulgenceSpec: Record<string, unknown> | undefined;
         let petStickers: Record<string, { imageUrl?: string; emoji?: string }> | undefined;
-        if (petSess) {
+        const needIndulgenceSpec = Boolean((loadCompanionRules().indulgenceApps?.length ?? 0) > 0);
+        if (petSess && (petCfg.enabled || needIndulgenceSpec)) {
             try {
                 const petMsgs = loadChatMessages(petSess.id, 200);
                 const lastMsg = petMsgs[petMsgs.length - 1];
                 const lastChatActivityAt = lastMsg?.createdAt ? new Date(lastMsg.createdAt).getTime() : Date.now();
                 const needProactiveSpec = Boolean(petCfg.enabled && petCfg.proactiveEnabled !== false);
-                const petDirectSpec = await buildNativeRequestSpec(petSess, petMsgs, {
-                    appTags: ["chat", "text"],
-                    floatPetMode: true,
-                });
-                await yieldUiFrame();
+                const petDirectSpec = petCfg.enabled
+                    ? await buildNativeRequestSpec(petSess, petMsgs, {
+                        appTags: ["chat", "text"],
+                        floatPetMode: true,
+                    })
+                    : null;
+                if (petCfg.enabled) await yieldUiFrame();
                 // 桌宠主动搭话关闭时跳过编译，减少每次后台同步的主线程开销
                 const petProactiveSpec = needProactiveSpec
                     ? await buildNativeRequestSpec(petSess, petMsgs, {
@@ -1431,11 +1434,13 @@ async function runSyncTimedWakesToNativeOnce(options?: { skipReconcile?: boolean
                     })
                     : null;
                 if (needProactiveSpec) await yieldUiFrame();
-                const indulgenceRequestSpec = await buildNativeRequestSpec(petSess, petMsgs, {
-                    appTags: ["chat", "text", "indulgence_wake"],
-                    floatPetMode: true,
-                });
-                await yieldUiFrame();
+                const indulgenceRequestSpec = needIndulgenceSpec
+                    ? await buildNativeRequestSpec(petSess, petMsgs, {
+                        appTags: ["chat", "text", "indulgence_wake"],
+                        floatPetMode: true,
+                    })
+                    : null;
+                if (needIndulgenceSpec) await yieldUiFrame();
                 const cName = charNameOf(petSess.contactId);
                 const uName = resolveUserIdentity(petSess.contactId, "chat")?.name?.trim() || "你";
                 if (petProactiveSpec) {
@@ -1451,23 +1456,29 @@ async function runSyncTimedWakesToNativeOnce(options?: { skipReconcile?: boolean
                         requestSpec: petProactiveSpec,
                     };
                 }
-                petDirectChat = {
-                    sessionId: petSess.id,
-                    characterId: petSess.contactId,
-                    charName: cName,
-                    userName: uName,
-                    allowVision: Boolean(petCfg.allowVision),
-                    requestSpec: petDirectSpec,
-                };
-                indulgenceSpec = {
-                    sessionId: petSess.id,
-                    characterId: petSess.contactId,
-                    charName: cName,
-                    userName: uName,
-                    allowVision: Boolean(petCfg.allowVision),
-                    requestSpec: indulgenceRequestSpec,
-                };
-                petStickers = await buildPetStickersMap(petSess.contactId);
+                if (petDirectSpec) {
+                    petDirectChat = {
+                        sessionId: petSess.id,
+                        characterId: petSess.contactId,
+                        charName: cName,
+                        userName: uName,
+                        allowVision: Boolean(petCfg.allowVision),
+                        requestSpec: petDirectSpec,
+                    };
+                }
+                if (indulgenceRequestSpec) {
+                    indulgenceSpec = {
+                        sessionId: petSess.id,
+                        characterId: petSess.contactId,
+                        charName: cName,
+                        userName: uName,
+                        allowVision: Boolean(petCfg.allowVision),
+                        requestSpec: indulgenceRequestSpec,
+                    };
+                }
+                if (petCfg.enabled || needIndulgenceSpec) {
+                    petStickers = await buildPetStickersMap(petSess.contactId);
+                }
             } catch (err) {
                 console.warn("[FloatCompanion] build PetProactive spec failed:", err);
             }
@@ -1844,11 +1855,15 @@ function pollIdleReconnect(now: number) {
     if (now - lastIdleReconnectPollAt < IDLE_RECONNECT_POLL_INTERVAL_MS) return;
     lastIdleReconnectPollAt = now;
 
-    for (const rule of loadIdleReconnectRules()) {
+    const rules = loadIdleReconnectRules();
+    if (rules.length === 0) return;
+    const followUpSessionIds = new Set(loadAllFollowUpSchedules().map(sched => sched.sessionId));
+
+    for (const rule of rules) {
         if (idleReconnectFiringSet.has(rule.id)) continue;
         if (firingSet.has(rule.sessionId)) continue;
         // 追问链正在管这个会话时不叠加打扰
-        if (loadAllFollowUpSchedules().some(sched => sched.sessionId === rule.sessionId)) continue;
+        if (followUpSessionIds.has(rule.sessionId)) continue;
 
         let messages = loadChatMessages(rule.sessionId, 80);
         let lastUser = [...messages].reverse().find(m => m.role === "user");
@@ -2511,14 +2526,31 @@ function blobToDataUrl(blob: Blob): Promise<string> {
     });
 }
 
+const MAX_PET_IMAGE_CACHE = 32;
+const petImageDataUrlCache = new Map<string, string>();
+let lastSyncedPetHistorySig = "";
+
 async function resolvePetImageUrl(rawUrl: string): Promise<string> {
     const u = (rawUrl || "").trim();
     if (!u) return "";
     if (isMediaStoreRef(u)) {
+        const cached = petImageDataUrlCache.get(u);
+        if (cached) {
+            petImageDataUrlCache.delete(u);
+            petImageDataUrlCache.set(u, cached);
+            return cached;
+        }
         try {
             const entry = await loadMediaBlob(u);
             if (entry?.blob && entry.blob.size <= 3.5 * 1024 * 1024) {
-                return await blobToDataUrl(entry.blob);
+                const dataUrl = await blobToDataUrl(entry.blob);
+                petImageDataUrlCache.set(u, dataUrl);
+                while (petImageDataUrlCache.size > MAX_PET_IMAGE_CACHE) {
+                    const oldest = petImageDataUrlCache.keys().next().value;
+                    if (oldest === undefined) break;
+                    petImageDataUrlCache.delete(oldest);
+                }
+                return dataUrl;
             }
         } catch {
             return "";
@@ -2641,6 +2673,8 @@ export async function syncPetHistoryToNative(): Promise<void> {
                 && m.mediaType !== "tool_notice"
             )
             .slice(-16);
+        const sig = `${session.id}|${recent.map(m => `${m.id}:${m.content?.length ?? 0}:${m.mediaUrl || ""}`).join(",")}`;
+        if (sig === lastSyncedPetHistorySig) return;
         const bubbles: PetBubbleItem[] = [];
         for (const msg of recent) {
             const item = await buildMessageBubbleForPet(msg, session.contactId);
@@ -2648,6 +2682,7 @@ export async function syncPetHistoryToNative(): Promise<void> {
             if (item) bubbles.push(item);
         }
         if (mySeq !== petHistorySyncSeq) return;
+        lastSyncedPetHistorySig = sig;
         window.FloatCompanion?.syncPetHistoryJson(JSON.stringify(bubbles));
     } catch (e) {
         console.warn("[FloatPet] syncPetHistoryToNative failed:", e);

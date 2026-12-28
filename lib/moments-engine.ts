@@ -116,9 +116,10 @@ function pollScheduledPosts() {
     const contacts = loadChatContacts();
     // 用户关掉自动发帖的角色：跳过调度（评论/点赞/手动立即发帖不受此开关影响）
     const disabledIds = new Set(loadMomentsConfig().autoPostDisabledCharacterIds);
+    const scheduleByCharId = new Map(loadAIMomentSchedule().map(s => [s.characterId, s]));
     for (const contact of contacts) {
         if (disabledIds.has(contact.characterId)) continue;
-        const schedule = getOrCreateSchedule(contact.characterId);
+        const schedule = scheduleByCharId.get(contact.characterId) ?? getOrCreateSchedule(contact.characterId);
         if (schedule.nextPostAfter <= now) {
             isGenerating = true;
             triggerAIPost(contact.characterId)
