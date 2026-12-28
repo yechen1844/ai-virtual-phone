@@ -29,6 +29,12 @@ export type RoamRunResult = {
     thought?: string;
 };
 
+const activeRoamCharacterIds = new Set<string>();
+
+export function isXhsRoamRunning(characterId: string): boolean {
+    return activeRoamCharacterIds.has(characterId);
+}
+
 function createRunId(): string {
     return `roam_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 }
@@ -102,16 +108,24 @@ function describeToolCall(tc: ToolCall): string {
  */
 export async function runXhsRoamSession(options: {
     characterId: string;
+    hint?: string;
     signal?: AbortSignal;
     onProgress?: (event: RoamProgressEvent) => void;
 }): Promise<RoamRunResult> {
     const runId = createRunId();
-    const { characterId, signal, onProgress } = options;
+    const { characterId, hint, signal, onProgress } = options;
+
+    if (activeRoamCharacterIds.has(characterId)) {
+        return { ok: false, runId, error: "当前已经有一趟漫游正在进行中，逛完会自动记进轨迹。" };
+    }
 
     const session = loadChatSessions().find(s => !s.isGroup && s.contactId === characterId);
     if (!session) {
         return { ok: false, runId, error: "没找到这个角色的私聊会话，请先和 TA 开一次对话。" };
     }
+
+    activeRoamCharacterIds.add(characterId);
+    try {
 
     onProgress?.({ runId, step: 0, status: "正在准备主聊天预设与记忆…" });
 
@@ -138,9 +152,11 @@ export async function runXhsRoamSession(options: {
     const macro = new MacroEngine(charName, userName);
     const expand = (text: string) => postProcessTrim(macro.expand(text));
 
+    const cleanHint = hint?.trim();
     const sceneInstruction = expand([
         `<xhs_roam_scene>`,
         `${userName}现在在忙，你现在有机会可以看看${userName}的世界，顺着自己的想法逛逛吧。`,
+        ...(cleanHint ? [`这次出发前，你心里念着：“${cleanHint}”。`] : []),
         `可以看看首页，也可以随意搜索些感兴趣的，就像自己正常刷手机一样。`,
         `逛完后，调用「记录念头」把这次漫游后的念头写进漫游轨迹里；如果看到想说的，也可以同时调用「分享小红书笔记」把帖子分享到聊天框、调用「发主动消息」去聊天页面发消息给${userName}。`,
         ``,
@@ -315,5 +331,8 @@ export async function runXhsRoamSession(options: {
             runId,
             error: err instanceof Error ? err.message : String(err),
         };
+    }
+    } finally {
+        activeRoamCharacterIds.delete(characterId);
     }
 }

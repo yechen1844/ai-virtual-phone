@@ -23,7 +23,7 @@ import {
 } from "./tool-storage";
 import { executeCustomAppToolCall } from "./custom-app-tool-runtime";
 import { characterWorkspace, agentComputerRequest, isAgentComputerConfigured } from "./agent-computer";
-import { AGENT_COMPUTER_CAPABILITY_ID, CALENDAR_MANAGEMENT_CAPABILITY_ID, LOCAL_DATA_LIBRARY_CAPABILITY_ID, MEMORY_WRITE_CAPABILITY_ID, MUSIC_CONTROL_CAPABILITY_ID, NOTE_WALL_CAPABILITY_ID, PHONE_GUARDIAN_CAPABILITY_ID, REALITY_BRIDGE_CAPABILITY_ID, ROAM_TRAIL_CAPABILITY_ID, SCHEDULE_NOTE_CAPABILITY_ID, SEND_FILE_CAPABILITY_ID, TIMED_WAKE_CAPABILITY_ID, TOOLBOX_MANAGEMENT_CAPABILITY_ID, getInternalCapability } from "./internal-capability-storage";
+import { AGENT_COMPUTER_CAPABILITY_ID, CALENDAR_MANAGEMENT_CAPABILITY_ID, LOCAL_DATA_LIBRARY_CAPABILITY_ID, MEMORY_WRITE_CAPABILITY_ID, MUSIC_CONTROL_CAPABILITY_ID, NOTE_WALL_CAPABILITY_ID, PHONE_GUARDIAN_CAPABILITY_ID, REALITY_BRIDGE_CAPABILITY_ID, ROAM_AUTONOMOUS_CAPABILITY_ID, ROAM_TRAIL_CAPABILITY_ID, SCHEDULE_NOTE_CAPABILITY_ID, SEND_FILE_CAPABILITY_ID, TIMED_WAKE_CAPABILITY_ID, TOOLBOX_MANAGEMENT_CAPABILITY_ID, getInternalCapability } from "./internal-capability-storage";
 import { loadChatSessions, pushChatMessage } from "./chat-storage";
 import {
     appendRoamTrailEntry,
@@ -849,6 +849,7 @@ async function executeInternalTool(call: ToolCall, context?: ToolExecutionContex
     if (isScheduleNoteToolName(call.name)) return executeScheduleNoteTool(call, context);
     if (isPhoneGuardianToolName(call.name)) return executePhoneGuardianTool(call, context);
     if (isRoamTrailToolName(call.name)) return executeRoamTrailTool(call, context);
+    if (call.name === "开始漫游") return executeRoamAutonomousTool(call, context);
 
     if (call.name !== "写入记忆") return null;
 
@@ -6012,6 +6013,43 @@ async function executeRoamTrailTool(call: ToolCall, context?: ToolExecutionConte
     }
 
     return { name: call.name, success: false, error: `未知的小红书动作：${call.name}` };
+}
+
+// ── RoamAutonomous (自主漫游) ─────────────────────
+
+async function executeRoamAutonomousTool(call: ToolCall, context?: ToolExecutionContext): Promise<ToolResult> {
+    const capability = getInternalCapability(ROAM_AUTONOMOUS_CAPABILITY_ID);
+    if (!capability || !capability.enabled || capability.mode === "off") {
+        return { name: call.name, success: false, error: "「自主漫游」能力未启用（工具箱 → 内置能力）" };
+    }
+    const cfg = loadXhsLiteConfig();
+    if (!cfg.enabled || !cfg.cookie.trim()) {
+        return { name: call.name, success: false, error: "真实小红书尚未开启或未配置小号 Cookie（桌面「轨迹」App → 偏好设置）。" };
+    }
+    const charId = context?.characterId || "";
+    if (!charId) {
+        return { name: call.name, success: false, error: "缺少角色信息，无法开启自主漫游。" };
+    }
+    const hint = typeof call.args?.hint === "string" ? call.args.hint.trim() : undefined;
+    const { isXhsRoamRunning, runXhsRoamSession } = await import("./xhs-roam-runner");
+    if (isXhsRoamRunning(charId)) {
+        return {
+            name: call.name,
+            success: true,
+            data: "你当前已经有一趟漫游正在进行中啦，逛完会自动记进「漫游轨迹」。",
+        };
+    }
+    void runXhsRoamSession({ characterId: charId, hint }).catch((err) => {
+        console.warn("[RoamAutonomous] background roam failed:", err);
+    });
+    return {
+        name: call.name,
+        success: true,
+        userNotice: hint ? `已出发去漫游：${hint}` : "已出发去小红书漫游",
+        data: hint
+            ? `已为你开启一次后台自主漫游（心里念着：“${hint}”）。不阻塞当前对话；逛完会把念头写进「漫游轨迹」，你也可以在漫游里顺手分享帖子或发主动消息。`
+            : "已为你开启一次后台自主漫游。不阻塞当前对话；逛完会把念头写进「漫游轨迹」，你也可以在漫游里顺手分享帖子或发主动消息。",
+    };
 }
 
 // ── Format results for prompt injection ───────

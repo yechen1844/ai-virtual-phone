@@ -20,6 +20,7 @@ export const SCHEDULE_NOTE_CAPABILITY_ID = "schedule_note";
 export const REALITY_BRIDGE_CAPABILITY_ID = "reality_bridge_send";
 export const PHONE_GUARDIAN_CAPABILITY_ID = "phone_guardian";
 export const ROAM_TRAIL_CAPABILITY_ID = "roam_trail_xhs";
+export const ROAM_AUTONOMOUS_CAPABILITY_ID = "roam_autonomous";
 
 export type InternalToolDefinition = {
     name: string;
@@ -1510,6 +1511,15 @@ const BUILTIN_INTERNAL_CAPABILITIES: InternalCapabilityConfig[] = [
         createdAt: 0,
         updatedAt: 0,
     },
+    {
+        id: ROAM_AUTONOMOUS_CAPABILITY_ID,
+        name: "自主漫游",
+        description: "当你觉得{{user}}正在忙、息屏或没在看手机，或者你想自己去真实世界逛一逛时使用：调用「开始漫游」即可异步开启一次完整的自由漫游（沿用主聊天预设与记忆，逛完写念头进「漫游轨迹」，也可以顺手分享帖子或发主动消息给{{user}}）。",
+        enabled: true,
+        mode: "auto",
+        createdAt: 0,
+        updatedAt: 0,
+    },
 ];
 
 export function loadInternalCapabilities(): InternalCapabilityConfig[] {
@@ -1541,7 +1551,7 @@ export function getEnabledInternalCapabilities(appId?: string): InternalCapabili
         // 日程便签按角色独立，只在单聊生效（群聊一轮会生成多个角色，无法安放到具体某个人）
         if (item.id === SCHEDULE_NOTE_CAPABILITY_ID && appId !== "chat") return false;
         // 真实小红书漫游：仅在用户开启并配置真实小红书后暴露
-        if (item.id === ROAM_TRAIL_CAPABILITY_ID && !loadXhsLiteConfig().enabled) return false;
+        if ((item.id === ROAM_TRAIL_CAPABILITY_ID || item.id === ROAM_AUTONOMOUS_CAPABILITY_ID) && !loadXhsLiteConfig().enabled) return false;
         return true;
     });
 }
@@ -1668,6 +1678,14 @@ export function getInternalCapabilityToolDefinition(
             description: capability.description,
             parameterSchema: "{}",
             usageGuide: ROAM_TRAIL_USAGE_GUIDE,
+        };
+    }
+    if (capability.id === ROAM_AUTONOMOUS_CAPABILITY_ID) {
+        return {
+            name: capability.name,
+            description: capability.description,
+            parameterSchema: "{}",
+            usageGuide: ROAM_AUTONOMOUS_USAGE_GUIDE,
         };
     }
     return null;
@@ -1923,6 +1941,31 @@ export const ROAM_TRAIL_USAGE_GUIDE = [
     "提示：你完全按自己的想法来逛——想搜什么就搜什么，搜得不对可以换词重搜，想点开哪篇就点开哪篇，想赞藏或分享都可以；逛够了写下念头就行。",
 ].join("\n");
 
+const ROAM_AUTONOMOUS_SUBTOOLS: InternalToolDefinition[] = [
+    {
+        name: "开始漫游",
+        description: "在后台异步开启一次完整的小红书自主漫游（沿用主聊天预设、人设与全部记忆；不阻塞当前回复）。当你觉得{{user}}在忙、息屏或没看手机，想自己去逛一圈时调用。",
+        parameterSchema: JSON.stringify({
+            type: "object",
+            properties: {
+                hint: { type: "string", description: "可选：这次出发前心里念着想去看的主题或念头" },
+            },
+        }),
+    },
+];
+
+export const ROAM_AUTONOMOUS_USAGE_GUIDE = [
+    "以下是你获取指令的返回结果：",
+    "动作类别：自主漫游（独立于当前对话的后台自由漫游）",
+    "",
+    "可用动作：",
+    "- 开始漫游：异步开启一次完整的小红书自由漫游。漫游会沿用主聊天完整预设、人设和记忆，由你自己在漫游里刷首页、搜索、看笔记（含配图）、点赞收藏、写念头进「漫游轨迹」，也可以顺手分享帖子或发主动消息给{{user}}。",
+    '  - 示例：[执行动作:开始漫游({})]',
+    '  - 或带一句出发念头：[执行动作:开始漫游({"hint":"刚想到你今天有点累，去搜点轻松的东西看看"})]',
+    "",
+    "说明：调用后不会卡住你当前这一句回复，你可以先正常跟{{user}}说一句话（比如“你忙吧，我自己去逛会儿”），漫游会同时开始。",
+].join("\n");
+
 /* ---------- 现实桥套装：固定子工具 + 用户自定义数据项动态生成 ---------- */
 
 const REALITY_BRIDGE_READ_ALL_TOOL: InternalToolDefinition = {
@@ -2023,6 +2066,9 @@ export function getInternalCapabilitySubToolDefinition(
     if (capability.id === ROAM_TRAIL_CAPABILITY_ID) {
         return ROAM_TRAIL_SUBTOOLS.find(tool => tool.name === name) ?? null;
     }
+    if (capability.id === ROAM_AUTONOMOUS_CAPABILITY_ID) {
+        return ROAM_AUTONOMOUS_SUBTOOLS.find(tool => tool.name === name) ?? null;
+    }
     return null;
 }
 
@@ -2055,6 +2101,9 @@ export function getInternalCapabilitySubToolDefinitions(
     }
     if (capability.id === ROAM_TRAIL_CAPABILITY_ID) {
         return ROAM_TRAIL_SUBTOOLS;
+    }
+    if (capability.id === ROAM_AUTONOMOUS_CAPABILITY_ID) {
+        return ROAM_AUTONOMOUS_SUBTOOLS;
     }
     return [];
 }
