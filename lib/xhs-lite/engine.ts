@@ -1080,11 +1080,22 @@ async function resolvePlatform(cookieStr: string, requestedPlatform: unknown = "
 
 async function listFeeds(
     cookieStr: string,
-    { category = "homefeed_recommend", cursorScore = "", noteIndex = 0, refreshType = 1 }: {
+    {
+        category = "homefeed_recommend",
+        cursorScore = "",
+        noteIndex = 0,
+        refreshType = 1,
+        unreadBeginNoteId = "",
+        unreadEndNoteId = "",
+        unreadNoteCount = 0,
+    }: {
         category?: string;
         cursorScore?: string;
         noteIndex?: number;
         refreshType?: number;
+        unreadBeginNoteId?: string;
+        unreadEndNoteId?: string;
+        unreadNoteCount?: number;
     } = {},
     platform: XhsBackendPlatform = "xhs",
 ) {
@@ -1095,9 +1106,9 @@ async function listFeeds(
         num: 20,
         refresh_type: refreshType,
         note_index: noteIndex,
-        unread_begin_note_id: "",
-        unread_end_note_id: "",
-        unread_note_count: 0,
+        unread_begin_note_id: unreadBeginNoteId,
+        unread_end_note_id: unreadEndNoteId,
+        unread_note_count: unreadNoteCount,
         category,
         search_key: "",
         need_num: 10,
@@ -1332,6 +1343,10 @@ export async function handleXhsLiteCommand(
                     category: typeof body.category === "string" && body.category.trim() ? body.category.trim() : "homefeed_recommend",
                     cursorScore: typeof body.cursor_score === "string" ? body.cursor_score : "",
                     noteIndex: Number(body.note_index) || 0,
+                    refreshType: Number(body.refresh_type) || 1,
+                    unreadBeginNoteId: typeof body.unread_begin_note_id === "string" ? body.unread_begin_note_id : "",
+                    unreadEndNoteId: typeof body.unread_end_note_id === "string" ? body.unread_end_note_id : "",
+                    unreadNoteCount: Number(body.unread_note_count) || 0,
                 },
                 platform,
             );

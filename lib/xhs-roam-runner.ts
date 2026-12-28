@@ -256,20 +256,27 @@ export async function runXhsRoamSession(options: {
             }
 
             const formattedText = formatToolResults(results);
-            const imageUrls = effectiveConfig.enableImageRecognition === true
+            const visionImgs = effectiveConfig.enableImageRecognition === true
                 ? results
-                    .filter(r => r.name === "查看小红书笔记" && r.success && r.mediaAttachments?.length)
-                    .flatMap(r => (r.mediaAttachments || []).filter(att => att.type === "image" && att.url).map(att => att.url))
+                    .filter(r => r.name === "查看小红书笔记" && r.success && r.visionImages?.length)
+                    .flatMap(r => r.visionImages || [])
                 : [];
-            if (imageUrls.length > 0) {
-                emit({ step, status: `正在加载笔记配图（${imageUrls.length} 张）…` });
-                const dataUrls = (await Promise.all(imageUrls.map(url => fetchXhsImageAsDataUrl(url))))
-                    .filter((u): u is string => Boolean(u));
-                if (dataUrls.length > 0) {
+            if (visionImgs.length > 0) {
+                emit({ step, status: `正在加载笔记配图（${visionImgs.length} 张）…` });
+                const resolved = (await Promise.all(
+                    visionImgs.map(async (img) => ({
+                        label: img.label,
+                        url: await fetchXhsImageAsDataUrl(img.url),
+                    })),
+                )).filter((x): x is { label: string | undefined; url: string } => Boolean(x.url));
+                if (resolved.length > 0) {
                     const parts: LLMContentPart[] = [
                         { type: "text", text: formattedText },
-                        ...dataUrls.map(url => ({ type: "image_url" as const, image_url: { url, detail: "auto" as const } })),
                     ];
+                    for (const item of resolved) {
+                        if (item.label) parts.push({ type: "text", text: `（配图：${item.label}）` });
+                        parts.push({ type: "image_url", image_url: { url: item.url, detail: "auto" } });
+                    }
                     messages.push({ role: "user", content: parts });
                     continue;
                 }

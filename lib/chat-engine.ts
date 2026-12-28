@@ -76,6 +76,7 @@ import { findEnabledToolForSchema, getEnabledTools, type EnabledTool } from "./t
 import { formatToolsForPrompt, formatToolSchema } from "./tool-prompt";
 import { parseToolCalls, parseToolFetches, executeToolCalls, formatToolResults } from "./tool-executor";
 import type { ToolCall, ToolResult } from "./tool-executor";
+import { fetchXhsImageAsDataUrl } from "./xhs-lite/client";
 import {
     getCustomStickerNames,
     getCustomStickerExample,
@@ -2842,6 +2843,26 @@ async function generateNativeChatCompletion(
                     } catch { /* skip if resolution fails */ }
                 }
             }
+            if (config.enableImageRecognition && r.visionImages?.length) {
+                for (const img of r.visionImages) {
+                    throwIfAborted(options?.signal);
+                    if (!img.url) continue;
+                    try {
+                        const dataUrl = img.source === "xhs"
+                            ? await fetchXhsImageAsDataUrl(img.url)
+                            : await resolveCompressedImageDataUrl(img.url);
+                        if (dataUrl && dataUrl.startsWith("data:image/")) {
+                            requestMessages.push({
+                                role: "user",
+                                content: [
+                                    { type: "text", text: `系统记录：这是你刚才查看的笔记配图${img.label ? `（${img.label}）` : ""}。` },
+                                    { type: "image_url", image_url: { url: dataUrl, detail: "auto" } },
+                                ],
+                            });
+                        }
+                    } catch { /* skip if resolution fails */ }
+                }
+            }
         }
 
         if (outcomes.filter(item => item.result.continueConversation !== false).length === 0) {
@@ -3095,6 +3116,26 @@ export async function generateChatCompletion(
                                     });
                                 }
                             } catch { /* skip */ }
+                        }
+                        if (r.visionImages?.length) {
+                            for (const img of r.visionImages) {
+                                throwIfAborted(options?.signal);
+                                if (!img.url) continue;
+                                try {
+                                    const dataUrl = img.source === "xhs"
+                                        ? await fetchXhsImageAsDataUrl(img.url)
+                                        : await resolveCompressedImageDataUrl(img.url);
+                                    if (dataUrl && dataUrl.startsWith("data:image/")) {
+                                        insertions.push({
+                                            role: "user",
+                                            content: [
+                                                { type: "text", text: `系统记录：这是你刚才查看的笔记配图${img.label ? `（${img.label}）` : ""}。` },
+                                                { type: "image_url", image_url: { url: dataUrl, detail: "auto" } },
+                                            ],
+                                        });
+                                    }
+                                } catch { /* skip */ }
+                            }
                         }
                     }
                 }

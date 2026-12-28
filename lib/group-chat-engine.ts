@@ -7,6 +7,7 @@ import type { ApiConfig, PresetConfig, RegexConfig } from "./settings-types";
 import { loadCharacters } from "./character-storage";
 import { buildScreenEffectPromptHint } from "./chat-screen-effects";
 import { runChatPluginTransform } from "./chat-plugin-hooks";
+import { fetchXhsImageAsDataUrl } from "./xhs-lite/client";
 import { buildChatPluginPromptFragments } from "./chat-plugin-storage";
 import {
     sendLLMRequest,
@@ -622,6 +623,22 @@ async function appendNativeMediaContext(
                 content: [
                     { type: "text", text: "系统记录：这是你刚才生成的图片。" },
                     { type: "image_url", image_url: { url: dataUrl, detail: "low" } },
+                ],
+            });
+        }
+        for (const img of result.visionImages || []) {
+            throwIfAborted(signal);
+            if (!img.url) continue;
+            const dataUrl = img.source === "xhs"
+                ? await fetchXhsImageAsDataUrl(img.url)
+                : await resolveCompressedImageDataUrl(img.url);
+            throwIfAborted(signal);
+            if (!dataUrl || !dataUrl.startsWith("data:image/")) continue;
+            requestMessages.push({
+                role: "user",
+                content: [
+                    { type: "text", text: `系统记录：这是你刚才查看的笔记配图${img.label ? `（${img.label}）` : ""}。` },
+                    { type: "image_url", image_url: { url: dataUrl, detail: "auto" } },
                 ],
             });
         }

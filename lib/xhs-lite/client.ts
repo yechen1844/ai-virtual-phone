@@ -4,11 +4,13 @@ const XHS_LITE_CONFIG_KEY = "ai_phone_xhs_lite_config_v1";
 const XHS_LITE_NOTE_CACHE_KEY = "ai_phone_xhs_lite_note_cache_v1";
 const XHS_LITE_SPIDER_STATE_KEY = "ai_phone_xhs_lite_spider_state_v1";
 const XHS_LITE_CIRCUIT_KEY = "ai_phone_xhs_lite_circuit_v1";
+const XHS_LITE_FEED_CURSOR_KEY = "ai_phone_xhs_lite_feed_cursor_v1";
 
 registerKvMigration(XHS_LITE_CONFIG_KEY);
 registerKvMigration(XHS_LITE_NOTE_CACHE_KEY);
 registerKvMigration(XHS_LITE_SPIDER_STATE_KEY);
 registerKvMigration(XHS_LITE_CIRCUIT_KEY);
+registerKvMigration(XHS_LITE_FEED_CURSOR_KEY);
 
 export const XHS_LITE_CONFIG_CHANGED_EVENT = "float-xhs-lite-config-changed";
 
@@ -202,6 +204,7 @@ export function rememberXhsLiteNotes(items: XhsLiteNoteSummary[]): void {
             ...item,
             xsecToken: item.xsecToken || prev?.xsecToken || "",
             coverUrl: item.coverUrl || prev?.coverUrl,
+            imageUrls: item.imageUrls?.length ? item.imageUrls : prev?.imageUrls,
             tags: item.tags?.length ? item.tags : prev?.tags,
             comments: item.comments?.length ? item.comments : prev?.comments,
             noteUrl: item.noteUrl || prev?.noteUrl || buildXhsNoteUrl(item.noteId, item.xsecToken || prev?.xsecToken || "", item.platform || prev?.platform || "xhs"),
@@ -355,7 +358,35 @@ function guardActiveXhsConfig(): { ok: true; config: XhsLiteConfig } | { ok: fal
     return { ok: true, config: cfg };
 }
 
-export async function listXhsLiteFeeds(category = "homefeed_recommend"): Promise<{
+type FeedCursorRecord = {
+    cursorScore: string;
+    noteIndex: number;
+    unreadBeginNoteId: string;
+    unreadEndNoteId: string;
+    unreadNoteCount: number;
+    updatedAt: number;
+};
+
+function loadFeedCursorMap(): Record<string, FeedCursorRecord> {
+    if (typeof window === "undefined") return {};
+    try {
+        const raw = kvGet(XHS_LITE_FEED_CURSOR_KEY);
+        if (!raw) return {};
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === "object" ? (parsed as Record<string, FeedCursorRecord>) : {};
+    } catch {
+        return {};
+    }
+}
+
+function saveFeedCursor(category: string, rec: FeedCursorRecord): void {
+    if (typeof window === "undefined") return;
+    const map = loadFeedCursorMap();
+    map[category] = rec;
+    kvSet(XHS_LITE_FEED_CURSOR_KEY, JSON.stringify(map));
+}
+
+export async function listXhsLiteFeeds(category = "homefeed_recommend", options?: { refresh?: boolean }): Promise<{
     ok: boolean;
     notes: XhsLiteNoteSummary[];
     error?: string;
@@ -363,7 +394,21 @@ export async function listXhsLiteFeeds(category = "homefeed_recommend"): Promise
     const guard = guardActiveXhsConfig();
     if (!guard.ok) return { ok: false, notes: [], error: guard.error };
     try {
-        const res = await callXhsLiteApi("list-feeds", { category });
+        const prev = loadFeedCursorMap()[category];
+        // 每次主动刷首页默认做一次刷新（refresh_type=3 + 携带上次游标与首尾 ID），避免一直返回冷启动旧推荐
+        const shouldRefresh = options?.refresh !== false;
+        const payload = prev && shouldRefresh
+            ? {
+                category,
+                cursor_score: prev.cursorScore || "",
+                note_index: prev.noteIndex || 0,
+                refresh_type: 3,
+                unread_begin_note_id: prev.unreadBeginNoteId || "",
+                unread_end_note_id: prev.unreadEndNoteId || "",
+                unread_note_count: prev.unreadNoteCount || 0,
+            }
+            : { category, refresh_type: 1 };
+        const res = await callXhsLiteApi("list-feeds", payload);
         if (!res.success) {
             return { ok: false, notes: [], error: String(res.error || res.msg || "获取首页推荐失败") };
         }
@@ -373,6 +418,16 @@ export async function listXhsLiteFeeds(category = "homefeed_recommend"): Promise
             .map((item) => normalizeRawFeedItem(item, platform))
             .filter((x): x is XhsLiteNoteSummary => Boolean(x));
         rememberXhsLiteNotes(notes);
+        if (notes.length > 0) {
+            saveFeedCursor(category, {
+                cursorScore: typeof res.cursor_score === "string" ? res.cursor_score : (prev?.cursorScore || ""),
+                noteIndex: (prev?.noteIndex || 0) + notes.length,
+                unreadBeginNoteId: notes[0].noteId,
+                unreadEndNoteId: notes[notes.length - 1].noteId,
+                unreadNoteCount: notes.length,
+                updatedAt: Date.now(),
+            });
+        }
         return { ok: true, notes };
     } catch (err) {
         return { ok: false, notes: [], error: err instanceof Error ? err.message : String(err) };

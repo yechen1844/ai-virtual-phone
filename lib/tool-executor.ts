@@ -168,6 +168,12 @@ export type MediaAttachment = {
     title?: string;
 };
 
+export type VisionOnlyImage = {
+    url: string;
+    label?: string;
+    source?: "xhs";
+};
+
 export type ToolResult = {
     name: string;
     success: boolean;
@@ -181,6 +187,8 @@ export type ToolResult = {
     pendingApproval?: boolean;
     pendingRequest?: MemoryWriteRequest;
     mediaAttachments?: MediaAttachment[];
+    /** 仅喂给视觉模型看、不会作为聊天图片消息发送到聊天框里的图片 */
+    visionImages?: VisionOnlyImage[];
 };
 
 import { extractBase64Blocks, storeMediaBase64, storeMediaBlob, detectMediaType, MEDIA_STORE_PROTOCOL } from "./media-cache-storage";
@@ -5767,6 +5775,9 @@ async function executeRoamTrailTool(call: ToolCall, context?: ToolExecutionConte
             content,
             senderCharacterId: charId || undefined,
         });
+        if (typeof window !== "undefined") {
+            window.dispatchEvent(new CustomEvent("chat-messages-updated", { detail: { sessionId: targetSessionId } }));
+        }
         if (charId) {
             appendRoamTrailEntry({
                 characterId: charId,
@@ -5872,8 +5883,9 @@ async function executeRoamTrailTool(call: ToolCall, context?: ToolExecutionConte
             name: call.name,
             success: true,
             data: lines.join("\n"),
-            mediaAttachments: imageUrls.length > 0
-                ? imageUrls.map((url, idx) => ({ type: "image" as const, url, title: `${n.title} 图${idx + 1}` }))
+            // 使用 visionImages 而非 mediaAttachments：只给模型看图，绝不误发到聊天框里刷屏
+            visionImages: imageUrls.length > 0
+                ? imageUrls.map((url, idx) => ({ url, label: `${n.title} 图${idx + 1}`, source: "xhs" as const }))
                 : undefined,
         };
     }
@@ -5973,6 +5985,9 @@ async function executeRoamTrailTool(call: ToolCall, context?: ToolExecutionConte
                 content: comment,
                 senderCharacterId: charId || undefined,
             });
+        }
+        if (typeof window !== "undefined") {
+            window.dispatchEvent(new CustomEvent("chat-messages-updated", { detail: { sessionId: targetSessionId } }));
         }
         if (charId) {
             appendRoamTrailEntry({
