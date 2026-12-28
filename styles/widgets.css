@@ -2229,7 +2229,7 @@ html[data-glass-busy="1"] .settings-panel {
 
 @keyframes heartSweep {
   0%, 100% { opacity: 0.35; }
-  50% { opacity: 1; filter: drop-shadow(0 0 2px rgba(255,255,255,0.8)); }
+  50% { opacity: 1; }
 }
 
 /* Global Aesthetics compatibility */

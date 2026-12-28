@@ -993,9 +993,10 @@
 }
 
 .phone-shell.app-open-shell .phone-wallpaper {
+  display: none !important;
   opacity: 0 !important;
   transition-duration: 0s !important;
-  /* hide instantly so it doesn't bleed through transparent app during fade-in */
+  /* hide instantly and release blurred compositor layer while an app is open */
 }
 
 

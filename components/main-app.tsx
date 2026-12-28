@@ -35,7 +35,6 @@ const TEXT = {
 
 const BUILTIN_FONT_URLS = [
   "/fonts/huiwen.woff2",
-  "/fonts/huiwen.woff2",
   "/fonts/special-elite.woff2",
   "/fonts/splash/instrument-serif-regular-400.woff2",
   "/fonts/splash/instrument-serif-italic-400.woff2",

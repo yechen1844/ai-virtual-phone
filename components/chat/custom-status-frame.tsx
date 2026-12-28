@@ -32,13 +32,15 @@ export function CustomStatusFrame({ html, raw }: { html: string; raw: string }) 
         const doc = buildSrcDoc(html, raw, frameId);
         const bridge = `<script>(function(){
   var frameId=${JSON.stringify(frameId)};
+  var lastH=0;
   function measure(){var b=document.body;if(!b)return ${FRAME_MIN_HEIGHT};var r=b.getBoundingClientRect();var h=r.height;
     for(var i=0;i<b.children.length;i++){var c=b.children[i].getBoundingClientRect();if(c.width||c.height)h=Math.max(h,c.bottom-r.top);}
     return Math.max(Math.ceil(h),${FRAME_MIN_HEIGHT});}
-  function send(){parent.postMessage({source:'chat-status-frame',type:'resize',id:frameId,height:measure()},'*');}
-  function sched(){requestAnimationFrame(function(){send();requestAnimationFrame(send);});}
+  function send(){var h=measure();if(h===lastH)return;lastH=h;parent.postMessage({source:'chat-status-frame',type:'resize',id:frameId,height:h},'*');}
+  function sched(){requestAnimationFrame(send);}
   window.addEventListener('load',sched);window.addEventListener('resize',sched);
-  if(window.MutationObserver)new MutationObserver(sched).observe(document.documentElement,{attributes:true,childList:true,subtree:true,characterData:true});
+  if(window.ResizeObserver&&document.body){new ResizeObserver(sched).observe(document.body);}
+  else if(window.MutationObserver){new MutationObserver(sched).observe(document.documentElement,{childList:true,subtree:true});}
   setTimeout(send,60);setTimeout(send,400);
 })();</` + `script>`;
         return /<\/body>/i.test(doc) ? doc.replace(/<\/body>/i, `${bridge}</body>`) : doc + bridge;

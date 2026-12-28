@@ -206,12 +206,10 @@
     padding: 14px 16px;
     border-radius: 20px;
     background: var(--c-music-surface);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
     border: 1px solid var(--c-music-surface-solid);
     box-shadow: 0 6px 16px var(--c-music-accent-dim);
     cursor: pointer;
-    transition: all 0.2s;
+    transition: transform 0.18s ease, background 0.2s ease;
     position: relative;
 }
 
@@ -298,6 +296,8 @@
 
 .music-wave-bar {
     width: 2.5px;
+    height: 16px;
+    transform-origin: bottom center;
     border-radius: 1px;
     background: var(--c-music-accent);
     animation: music-wave-bounce 1.2s ease-in-out infinite;
@@ -1272,11 +1272,11 @@
 
     0%,
     100% {
-        height: 4px;
+        transform: scaleY(0.25);
     }
 
     50% {
-        height: 16px;
+        transform: scaleY(1);
     }
 }
 
@@ -3004,35 +3004,35 @@
 .mp-blob {
     position: absolute;
     border-radius: 50%;
-    filter: blur(70px);
+    opacity: 0.72;
     transition: background 0.8s ease;
     display: block;
 }
 
 .mp-blob-1 {
-    width: 340px;
-    height: 340px;
-    left: -90px;
-    top: 30px;
-    background: var(--mp-c1, rgba(88, 116, 196, 0.55));
+    width: 440px;
+    height: 440px;
+    left: -140px;
+    top: -20px;
+    background: radial-gradient(circle, var(--mp-c1, rgba(88, 116, 196, 0.55)) 0%, transparent 68%);
     animation: mp-drift-a 18s ease-in-out infinite alternate;
 }
 
 .mp-blob-2 {
-    width: 300px;
-    height: 300px;
-    right: -80px;
-    top: 290px;
-    background: var(--mp-c2, rgba(122, 96, 202, 0.42));
+    width: 400px;
+    height: 400px;
+    right: -130px;
+    top: 240px;
+    background: radial-gradient(circle, var(--mp-c2, rgba(122, 96, 202, 0.42)) 0%, transparent 68%);
     animation: mp-drift-b 22s ease-in-out infinite alternate;
 }
 
 .mp-blob-3 {
-    width: 280px;
-    height: 280px;
-    left: 40px;
-    bottom: -90px;
-    background: var(--mp-c3, rgba(66, 134, 160, 0.38));
+    width: 380px;
+    height: 380px;
+    left: -10px;
+    bottom: -140px;
+    background: radial-gradient(circle, var(--mp-c3, rgba(66, 134, 160, 0.38)) 0%, transparent 68%);
     animation: mp-drift-a 26s ease-in-out infinite alternate-reverse;
 }
 

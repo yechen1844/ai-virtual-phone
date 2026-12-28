@@ -2360,16 +2360,13 @@
   gap: 12px;
   width: 100%;
   border: 1px solid rgba(255, 255, 255, 0.24);
-  background: rgba(255, 255, 255, 0.14);
-  backdrop-filter: blur(16px) saturate(120%);
-  -webkit-backdrop-filter: blur(16px) saturate(120%);
+  background: rgba(255, 255, 255, 0.2);
   text-align: left;
   padding: 14px 16px;
   border-radius: 20px;
   cursor: pointer;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22), inset 0 1px 1px rgba(255, 255, 255, 0.12);
   transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1), background 0.2s, box-shadow 0.2s;
-  animation: cpSafariBackdropFix 0.1s ease-out forwards;
 }
 
 .cp-message-thread-card::before {
@@ -2581,9 +2578,7 @@
   padding: 5px 12px;
   border-radius: 12px;
   position: relative;
-  backdrop-filter: blur(20px) saturate(120%);
-  -webkit-backdrop-filter: blur(20px) saturate(120%);
-  animation: cpSafariBackdropFix 0.1s ease-out forwards;
+  background: rgba(255, 255, 255, 0.22);
 }
 
 .cp-message-bubble::before {
@@ -2616,9 +2611,6 @@
     radial-gradient(circle at 15% 30%, rgba(255, 255, 255, 0.6) 1.2px, transparent 2px),
     radial-gradient(circle at 90% 25%, rgba(255, 255, 255, 0.8) 1.5px, transparent 2px);
   background-size: 150px 150px;
-  background-attachment: fixed;
-  filter: blur(0.8px);
-  /* less blur to ensure heavy density feels like textured frost not just white haze */
   z-index: 1;
 }
 
@@ -2642,7 +2634,7 @@
   pointer-events: none;
   z-index: 4;
   line-height: 1;
-  filter: drop-shadow(0 2px 6px rgba(255, 255, 255, 0.3));
+  text-shadow: 0 2px 6px rgba(255, 255, 255, 0.3);
 }
 
 .cp-message-bubble--incoming .cp-message-snowflake {

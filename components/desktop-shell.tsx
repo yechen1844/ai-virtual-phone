@@ -1922,6 +1922,11 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
 
   useEffect(() => {
     if (!desktopReady) return;
+    // 0.01px blur pass toggle is only needed for legacy iOS WebKit; skip on Android/desktop to avoid invalidating GPU blur textures twice
+    const isIosWebKit =
+      typeof navigator !== "undefined" &&
+      /iP(hone|ad|od)/i.test(navigator.userAgent);
+    if (!isIosWebKit) return;
 
     let frameOne = 0;
     let frameTwo = 0;
