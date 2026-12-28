@@ -116,11 +116,30 @@ object FloatCompanionStore {
         return ((System.currentTimeMillis() - since) / 1000L).coerceAtLeast(0L)
     }
 
+    @Volatile private var cachedRulesRaw: String? = null
+    @Volatile private var cachedPrivacyPackages: Set<String> = emptySet()
+    @Volatile private var cachedAppLocksRaw: String? = null
+    @Volatile private var cachedEmergencyBypassRaw: String? = null
+    @Volatile private var cachedCompletedBgTaskIds: MutableSet<String>? = null
+    private const val MAX_DELIVERED_WAKES = 100
+
     fun getRulesJson(ctx: Context): String =
-        prefs(ctx).getString(KEY_RULES_JSON, "{}") ?: "{}"
+        cachedRulesRaw ?: (prefs(ctx).getString(KEY_RULES_JSON, "{}") ?: "{}").also { cachedRulesRaw = it }
 
     fun saveRulesJson(ctx: Context, json: String) {
+        cachedRulesRaw = json
+        cachedPrivacyPackages = parsePrivacyPackages(json)
         prefs(ctx).edit().putString(KEY_RULES_JSON, json).apply()
+    }
+
+    private fun parsePrivacyPackages(json: String): Set<String> {
+        val arr = runCatching { JSONObject(json) }.getOrNull()?.optJSONArray("privacyPackages") ?: return emptySet()
+        val set = HashSet<String>(arr.length())
+        for (i in 0 until arr.length()) {
+            val s = arr.optString(i)
+            if (s.isNotBlank()) set.add(s)
+        }
+        return set
     }
 
     fun getPetConfigJson(ctx: Context): String =
@@ -134,14 +153,13 @@ object FloatCompanionStore {
         return runCatching { JSONObject(getRulesJson(ctx)) }.getOrElse { JSONObject() }
     }
 
-    /** 检查某包名是否在“隐私免读名单”内 */
+    /** 检查某包名是否在“隐私免读名单”内（走内存集合缓存，避免主线程反复 JSON.parse） */
     fun isPrivacyPackage(ctx: Context, pkg: String): Boolean {
         if (pkg.isBlank()) return false
-        val arr = getRulesObject(ctx).optJSONArray("privacyPackages") ?: return false
-        for (i in 0 until arr.length()) {
-            if (pkg == arr.optString(i)) return true
+        if (cachedRulesRaw == null) {
+            cachedPrivacyPackages = parsePrivacyPackages(getRulesJson(ctx))
         }
-        return false
+        return cachedPrivacyPackages.contains(pkg)
     }
 
     /** 检查当前是否处于“上课/静音免打扰时段”（固定课表或手动开关） */
@@ -210,7 +228,8 @@ object FloatCompanionStore {
     }
 
     fun getAppLocks(ctx: Context): JSONObject {
-        val raw = prefs(ctx).getString(KEY_APP_LOCKS_JSON, "{}") ?: "{}"
+        val raw = cachedAppLocksRaw ?: (prefs(ctx).getString(KEY_APP_LOCKS_JSON, "{}") ?: "{}").also { cachedAppLocksRaw = it }
+        if (raw == "{}") return JSONObject()
         return runCatching { JSONObject(raw) }.getOrElse { JSONObject() }
     }
 
@@ -338,9 +357,13 @@ object FloatCompanionStore {
         }
         logObj.put("events", trimmedEvents)
 
+        val bypassJsonStr = bypassObj.toString()
+        val locksJsonStr = locks.toString()
+        cachedEmergencyBypassRaw = bypassJsonStr
+        cachedAppLocksRaw = locksJsonStr
         prefs(ctx).edit()
-            .putString(KEY_EMERGENCY_BYPASS_JSON, bypassObj.toString())
-            .putString(KEY_APP_LOCKS_JSON, locks.toString())
+            .putString(KEY_EMERGENCY_BYPASS_JSON, bypassJsonStr)
+            .putString(KEY_APP_LOCKS_JSON, locksJsonStr)
             .putString(KEY_EMERGENCY_BYPASS_LOG_JSON, logObj.toString())
             .apply()
 
@@ -370,7 +393,7 @@ object FloatCompanionStore {
         if (lastAlertAt > 0L && now - lastAlertAt < cooldownMs) return false
         lockInfo.put("lastBypassAlertAt", now)
         locks.put(packageName, lockInfo)
-        prefs(ctx).edit().putString(KEY_APP_LOCKS_JSON, locks.toString()).apply()
+        saveAppLocksJson(ctx, locks.toString())
         return true
     }
 
@@ -413,10 +436,17 @@ object FloatCompanionStore {
     }
 
     private fun isInEmergencyBypass(ctx: Context, packageName: String): Boolean {
-        val raw = prefs(ctx).getString(KEY_EMERGENCY_BYPASS_JSON, "{}") ?: "{}"
+        val raw = cachedEmergencyBypassRaw
+            ?: (prefs(ctx).getString(KEY_EMERGENCY_BYPASS_JSON, "{}") ?: "{}").also { cachedEmergencyBypassRaw = it }
+        if (raw == "{}") return false
         val obj = runCatching { JSONObject(raw) }.getOrElse { return false }
         val until = obj.optLong(packageName, 0L)
         return until > System.currentTimeMillis()
+    }
+
+    private fun saveAppLocksJson(ctx: Context, json: String) {
+        cachedAppLocksRaw = json
+        prefs(ctx).edit().putString(KEY_APP_LOCKS_JSON, json).apply()
     }
 
     @Synchronized
@@ -437,7 +467,7 @@ object FloatCompanionStore {
             put("lastBypassAlertAt", 0L)
         }
         locks.put(packageName, info)
-        prefs(ctx).edit().putString(KEY_APP_LOCKS_JSON, locks.toString()).apply()
+        saveAppLocksJson(ctx, locks.toString())
         return true
     }
 
@@ -445,7 +475,7 @@ object FloatCompanionStore {
     fun unlockApp(ctx: Context, packageName: String) {
         val locks = getAppLocks(ctx)
         locks.remove(packageName)
-        prefs(ctx).edit().putString(KEY_APP_LOCKS_JSON, locks.toString()).apply()
+        saveAppLocksJson(ctx, locks.toString())
     }
 
     @Synchronized
@@ -453,7 +483,7 @@ object FloatCompanionStore {
         val locks = getAppLocks(ctx)
         val count = locks.length()
         if (count > 0) {
-            prefs(ctx).edit().putString(KEY_APP_LOCKS_JSON, "{}").apply()
+            saveAppLocksJson(ctx, "{}")
         }
         return count
     }
@@ -735,7 +765,14 @@ object FloatCompanionStore {
             if (screenshotPath.isNotBlank()) put("screenshotPath", screenshotPath)
             put("createdAt", System.currentTimeMillis())
         })
-        prefs(ctx).edit().putString(KEY_DELIVERED_WAKES_JSON, arr.toString()).apply()
+        // 保留最近 100 条待投递记录，防止异常堆积把 SharedPreferences XML 撑爆
+        val trimmed = if (arr.length() > MAX_DELIVERED_WAKES) {
+            JSONArray().apply {
+                val start = arr.length() - MAX_DELIVERED_WAKES
+                for (i in start until arr.length()) arr.optJSONObject(i)?.let { put(it) }
+            }
+        } else arr
+        prefs(ctx).edit().putString(KEY_DELIVERED_WAKES_JSON, trimmed.toString()).apply()
     }
 
     @Synchronized
@@ -887,6 +924,7 @@ object FloatCompanionStore {
     }
 
     @Volatile private var cachedBgBundleJson: String? = null
+    @Volatile private var cachedBgBundleObj: JSONObject? = null
     private val bgBundleWriteLock = Any()
     private val bgBundleFileName = "native_bg_bundle.json"
 
@@ -898,6 +936,7 @@ object FloatCompanionStore {
         val payload = json.ifBlank { "{}" }
         synchronized(bgBundleWriteLock) {
             cachedBgBundleJson = payload
+            cachedBgBundleObj = runCatching { JSONObject(payload) }.getOrElse { JSONObject() }
             runCatching {
                 val target = bgBundleFile(ctx)
                 val tmp = File(ctx.filesDir, "$bgBundleFileName.tmp")
@@ -918,32 +957,33 @@ object FloatCompanionStore {
     }
 
     fun getNativeBgBundle(ctx: Context): JSONObject {
-        val raw = cachedBgBundleJson ?: synchronized(bgBundleWriteLock) {
-            cachedBgBundleJson ?: run {
-                val f = bgBundleFile(ctx)
-                val loaded = if (f.exists() && f.isFile) {
-                    runCatching { f.readText(Charsets.UTF_8) }.getOrNull()
-                } else {
-                    // 一次性平滑迁移旧 SharedPreferences 中的 bundle 到独立文件
-                    val legacy = prefs(ctx).getString(KEY_BG_BUNDLE_JSON, null)
-                    if (!legacy.isNullOrBlank()) {
-                        runCatching {
-                            val tmp = File(ctx.filesDir, "$bgBundleFileName.tmp")
-                            tmp.writeText(legacy, Charsets.UTF_8)
-                            if (!tmp.renameTo(f)) {
-                                tmp.copyTo(f, overwrite = true)
-                                tmp.delete()
-                            }
-                            prefs(ctx).edit().remove(KEY_BG_BUNDLE_JSON).apply()
+        cachedBgBundleObj?.let { return it }
+        synchronized(bgBundleWriteLock) {
+            cachedBgBundleObj?.let { return it }
+            val f = bgBundleFile(ctx)
+            val loaded = if (f.exists() && f.isFile) {
+                runCatching { f.readText(Charsets.UTF_8) }.getOrNull()
+            } else {
+                // 一次性平滑迁移旧 SharedPreferences 中的 bundle 到独立文件
+                val legacy = prefs(ctx).getString(KEY_BG_BUNDLE_JSON, null)
+                if (!legacy.isNullOrBlank()) {
+                    runCatching {
+                        val tmp = File(ctx.filesDir, "$bgBundleFileName.tmp")
+                        tmp.writeText(legacy, Charsets.UTF_8)
+                        if (!tmp.renameTo(f)) {
+                            tmp.copyTo(f, overwrite = true)
+                            tmp.delete()
                         }
+                        prefs(ctx).edit().remove(KEY_BG_BUNDLE_JSON).apply()
                     }
-                    legacy
-                } ?: "{}"
-                cachedBgBundleJson = loaded
-                loaded
-            }
+                }
+                legacy
+            } ?: "{}"
+            cachedBgBundleJson = loaded
+            val parsed = runCatching { JSONObject(loaded) }.getOrElse { JSONObject() }
+            cachedBgBundleObj = parsed
+            return parsed
         }
-        return runCatching { JSONObject(raw) }.getOrElse { JSONObject() }
     }
 
     fun getLastNativeProactiveAt(ctx: Context): Long =
@@ -1068,30 +1108,37 @@ object FloatCompanionStore {
     @Synchronized
     fun hasCompletedBgTask(ctx: Context, taskId: String): Boolean {
         if (taskId.isBlank()) return false
-        val raw = prefs(ctx).getString(KEY_COMPLETED_BG_TASK_IDS_JSON, "[]") ?: "[]"
-        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return false
-        for (i in 0 until arr.length()) {
-            if (arr.optString(i) == taskId) return true
+        val set = cachedCompletedBgTaskIds ?: run {
+            val raw = prefs(ctx).getString(KEY_COMPLETED_BG_TASK_IDS_JSON, "[]") ?: "[]"
+            val arr = runCatching { JSONArray(raw) }.getOrNull()
+            val loaded = LinkedHashSet<String>()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val s = arr.optString(i)
+                    if (s.isNotBlank()) loaded.add(s)
+                }
+            }
+            cachedCompletedBgTaskIds = loaded
+            loaded
         }
-        return false
+        return set.contains(taskId)
     }
 
     @Synchronized
     fun markCompletedBgTask(ctx: Context, taskId: String) {
         if (taskId.isBlank()) return
-        val raw = prefs(ctx).getString(KEY_COMPLETED_BG_TASK_IDS_JSON, "[]") ?: "[]"
-        val arr = runCatching { JSONArray(raw) }.getOrElse { JSONArray() }
-        val kept = mutableListOf<String>()
-        for (i in 0 until arr.length()) {
-            val item = arr.optString(i)
-            if (item.isNotBlank() && item != taskId) kept.add(item)
+        val set = cachedCompletedBgTaskIds ?: run {
+            hasCompletedBgTask(ctx, taskId)
+            cachedCompletedBgTaskIds!!
         }
-        kept.add(taskId)
+        set.remove(taskId)
+        set.add(taskId)
+        while (set.size > 200) {
+            val it = set.iterator()
+            if (it.hasNext()) { it.next(); it.remove() }
+        }
         val trimmed = JSONArray()
-        val start = (kept.size - 200).coerceAtLeast(0)
-        for (i in start until kept.size) {
-            trimmed.put(kept[i])
-        }
+        for (id in set) trimmed.put(id)
         prefs(ctx).edit().putString(KEY_COMPLETED_BG_TASK_IDS_JSON, trimmed.toString()).apply()
     }
 

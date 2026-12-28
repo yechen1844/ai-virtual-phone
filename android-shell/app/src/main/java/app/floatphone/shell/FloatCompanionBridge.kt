@@ -34,6 +34,10 @@ class FloatCompanionBridge(
     private val inspectExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
+    fun destroy() {
+        runCatching { inspectExecutor.shutdown() }
+    }
+
     @JavascriptInterface
     fun isAccessibilityEnabled(): Boolean = FloatAccessibilityService.isReady()
 

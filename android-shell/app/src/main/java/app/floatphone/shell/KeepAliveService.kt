@@ -740,8 +740,10 @@ class KeepAliveService : Service() {
         if (screenUsable) {
             // 亮屏解锁：结束息屏计时
             FloatCompanionStore.clearScreenOffSince(this)
-            // 主动校准一次当前前台外部 App，防止无障碍切窗事件被系统漏掉
-            FloatAccessibilityService.instance?.syncActivePackageNow()
+            // 仅在 Float 不在前台（或已有悬浮小屏）时才主动校准前台应用，避免前台滑动 Float 时每 15 秒卡主线程做无障碍 IPC
+            if (!isAppForeground || FloatAccessibilityService.floatingApps.isNotEmpty()) {
+                FloatAccessibilityService.instance?.syncActivePackageAsync()
+            }
         } else {
             // 息屏/锁屏：记下息屏起点，并清空沉溺累计与旧的应用/屏幕状态（息屏不算在刷任何 App）
             FloatCompanionStore.markScreenOff(this, now)
@@ -797,14 +799,15 @@ class KeepAliveService : Service() {
         checkAndFireNativeBgTasks(now)
         checkAndFireNativeTimedWakes()
 
+        if (FloatCompanionStore.isPausedReading(this)) return
+        // 息屏/锁屏期间不算在刷任何 App：不唤醒 WebView JS、不累计、不触发沉溺提醒（上面的主动消息仍照常）
+        if (!screenUsable) return
+
         val wv = MainActivity.webViewRef
         wv?.post {
             wv.evaluateJavascript("window.__onFloatNativeTick && window.__onFloatNativeTick();", null)
         }
 
-        if (FloatCompanionStore.isPausedReading(this)) return
-        // 息屏/锁屏期间不算在刷任何 App：不累计、不触发沉溺提醒（上面的主动消息仍照常）
-        if (!screenUsable) return
         updateIndulgenceForVisibleApps(visibleExternalMap, now, rawDelta)
     }
 
@@ -1377,6 +1380,7 @@ class KeepAliveService : Service() {
         }.getOrDefault(false)
         val petAllowVision = petPro.optBoolean("allowVision", fallbackPetVision)
 
+        acquireTaskWakeLock(this)
         networkExecutor.execute {
             var succeeded = false
             try {

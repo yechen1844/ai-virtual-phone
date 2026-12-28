@@ -63,6 +63,9 @@ class FloatBleBridge(private val activity: MainActivity, private val webView: We
         else -> "disconnected"
     }
 
+    private val lastScanEmitAt = mutableMapOf<String, Long>()
+    private var scanTimeoutRunnable: Runnable? = null
+
     // ───────────────── 扫描 ─────────────────
     @JavascriptInterface
     fun startScan(callback: String) {
@@ -74,10 +77,15 @@ class FloatBleBridge(private val activity: MainActivity, private val webView: We
             }
             scanCb = callback
             scanning = true
+            lastScanEmitAt.clear()
             val settings = android.bluetooth.le.ScanSettings.Builder()
-                .setScanMode(android.bluetooth.le.ScanSettings.SCAN_MODE_LOW_LATENCY)
+                .setScanMode(android.bluetooth.le.ScanSettings.SCAN_MODE_BALANCED)
                 .build()
             s.startScan(null, settings, scanCallbacks)
+            scanTimeoutRunnable?.let { main.removeCallbacks(it) }
+            val timeout = Runnable { if (scanning) stopScan() }
+            scanTimeoutRunnable = timeout
+            main.postDelayed(timeout, 20_000L)
             emit(callback, ok("onScan", JSONObject().put("state", "started")))
         }.onFailure { emit(scanCb, err(it)) } }
     }
@@ -85,6 +93,8 @@ class FloatBleBridge(private val activity: MainActivity, private val webView: We
     @JavascriptInterface
     fun stopScan() {
         main.post {
+            scanTimeoutRunnable?.let { main.removeCallbacks(it) }
+            scanTimeoutRunnable = null
             runCatching { adapter?.bluetoothLeScanner?.stopScan(scanCallbacks) }.onFailure { }
             scanning = false
             emit(scanCb, ok("onScan", JSONObject().put("state", "stopped")))
@@ -94,13 +104,20 @@ class FloatBleBridge(private val activity: MainActivity, private val webView: We
 
     private val scanCallbacks = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
+            val addr = result.device.address ?: return
+            val now = System.currentTimeMillis()
+            val prev = lastScanEmitAt[addr] ?: 0L
+            if (now - prev < 500L) return
+            lastScanEmitAt[addr] = now
             val j = JSONObject()
             j.put("name", result.device.name)
-            j.put("address", result.device.address)
+            j.put("address", addr)
             j.put("rssi", result.rssi)
             emit(scanCb, ok("onScan", j))
         }
         override fun onScanFailed(errorCode: Int) {
+            scanTimeoutRunnable?.let { main.removeCallbacks(it) }
+            scanTimeoutRunnable = null
             scanning = false
             emit(scanCb, err("扫描失败 code=$errorCode"))
         }
@@ -123,6 +140,30 @@ class FloatBleBridge(private val activity: MainActivity, private val webView: We
             gatts[address]?.disconnect()
             gatts[address]?.close()
             gatts.remove(address)
+            connected.remove(address)
+            if (gatts.isEmpty()) {
+                writeCbByChar.clear()
+                notifyCbByChar.clear()
+            }
+        }
+    }
+
+    fun destroy() {
+        main.post {
+            scanTimeoutRunnable?.let { main.removeCallbacks(it) }
+            scanTimeoutRunnable = null
+            if (scanning) {
+                runCatching { adapter?.bluetoothLeScanner?.stopScan(scanCallbacks) }
+                scanning = false
+            }
+            for ((_, gatt) in gatts) {
+                runCatching { gatt.disconnect(); gatt.close() }
+            }
+            gatts.clear()
+            connected.clear()
+            writeCbByChar.clear()
+            notifyCbByChar.clear()
+            scanCb = null
         }
     }
 

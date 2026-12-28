@@ -43,7 +43,13 @@ object NativeWakeAlarmScheduler {
         }
         val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val pi = buildPendingIntent(ctx)
-        val triggerAt = maxOf(nextAt, System.currentTimeMillis() + 1_000L)
+        val now = System.currentTimeMillis()
+        // 避免过期但当前条件不满足的任务每 1 秒重复轰炸闹钟：若已过期且未被标记完成，至少推迟 60 秒再复查
+        val triggerAt = if (nextAt <= now) {
+            now + 60_000L
+        } else {
+            maxOf(nextAt, now + 5_000L)
+        }
 
         runCatching {
             if (canScheduleExactAlarms(ctx)) {
@@ -56,7 +62,9 @@ object NativeWakeAlarmScheduler {
 
     private fun findEarliestPendingFireAt(ctx: Context): Long {
         val appCtx = ctx.applicationContext
+        val now = System.currentTimeMillis()
         var earliest = Long.MAX_VALUE
+        var hasImminentTask = false
 
         val bundle = FloatCompanionStore.getNativeBgBundle(appCtx)
         val bundleBuiltAt = bundle.optLong("builtAt", 0L)
@@ -69,6 +77,7 @@ object NativeWakeAlarmScheduler {
                 if (id.isBlank() || fireAt <= 0L) continue
                 if (KeepAliveService.isTaskFiring(id)) continue
                 if (FloatCompanionStore.hasCompletedBgTask(appCtx, id)) continue
+                if (item.optJSONObject("requestSpec") == null) continue
                 val kind = item.optString("kind", "timed_wake")
                 val sessionId = item.optString("sessionId")
                 if ((kind == "idle_reconnect" || kind == "follow_up") && sessionId.isNotBlank()) {
@@ -80,7 +89,17 @@ object NativeWakeAlarmScheduler {
                         continue
                     }
                 }
-                if (fireAt < earliest) earliest = fireAt
+                var candidate = fireAt
+                if (kind == "idle_reconnect") {
+                    val cooldownMs = item.optLong("cooldownMs", 60_000L).coerceAtLeast(60_000L)
+                    val idleIntervalMs = item.optLong("intervalMs", cooldownMs).coerceAtLeast(60_000L)
+                    val mainAct = FloatCompanionStore.getMainChatActivity(appCtx, sessionId)
+                    if (mainAct.lastAt > bundleBuiltAt && candidate < mainAct.lastAt + idleIntervalMs) {
+                        candidate = mainAct.lastAt + idleIntervalMs
+                    }
+                }
+                if (candidate <= now + 60_000L) hasImminentTask = true
+                if (candidate < earliest) earliest = candidate
             }
         }
 
@@ -91,11 +110,18 @@ object NativeWakeAlarmScheduler {
             val fireAt = item.optLong("fireAt", 0L)
             if (id.isBlank() || fireAt <= 0L) continue
             if (KeepAliveService.isTaskFiring(id)) continue
+            if (fireAt <= now + 60_000L) hasImminentTask = true
             if (fireAt < earliest) earliest = fireAt
         }
 
         val petPro = bundle.optJSONObject("petProactive")
-        if (petPro != null && petPro.optBoolean("enabled", false)) {
+        if (
+            petPro != null &&
+            petPro.optBoolean("enabled", false) &&
+            petPro.optJSONObject("requestSpec") != null &&
+            !FloatCompanionStore.isInQuietPeriod(appCtx) &&
+            !hasImminentTask
+        ) {
             val sessionId = petPro.optString("sessionId")
             val intervalMin = petPro.optInt("intervalMinutes", 10).coerceAtLeast(1)
             val intervalMs = intervalMin * 60_000L
@@ -116,6 +142,11 @@ object NativeWakeAlarmScheduler {
             }
         }
 
-        return if (earliest == Long.MAX_VALUE) 0L else earliest
+        if (earliest == Long.MAX_VALUE) return 0L
+        // Float 正在前台时不会执行后台任务，若已过期则推迟复查避免 1s 空转
+        if (MainActivity.isActivityForeground && earliest <= now) {
+            return now + 60_000L
+        }
+        return earliest
     }
 }

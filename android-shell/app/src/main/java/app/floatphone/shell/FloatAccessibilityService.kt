@@ -153,18 +153,19 @@ class FloatAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
-        // 息屏/锁屏期间不接受"当前应用"更新：锁屏界面、通知栏事件不能当成用户正在用的 App
-        if (!isScreenUsable()) return
-        val pkg = event.packageName?.toString()?.trim().orEmpty()
         val eventType = event.eventType
 
-        // Float 在前台且上方没有任何悬浮小屏时，忽略内容变化事件，避免滑动 Float 自己时每 450ms 扫窗口树卡主线程且费电
+        // Float 在前台且上方没有任何悬浮小屏时，先于 isScreenUsable() IPC 直接短路，省掉每次滑动的 Binder 开销
         if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
             MainActivity.isActivityForeground &&
             floatingApps.isEmpty()
         ) {
             return
         }
+
+        // 息屏/锁屏期间不接受"当前应用"更新：锁屏界面、通知栏事件不能当成用户正在用的 App
+        if (!isScreenUsable()) return
+        val pkg = event.packageName?.toString()?.trim().orEmpty()
 
         // 绝不让 Float 自身悬浮窗覆盖 currentPackage
         if (pkg.isNotEmpty() && pkg != packageName && shouldTrackPackage(pkg)) {
@@ -183,6 +184,10 @@ class FloatAccessibilityService : AccessibilityService() {
             scheduleSyncActivePackage()
         }
         scheduleScreenTextRefresh()
+    }
+
+    fun syncActivePackageAsync() {
+        scheduleSyncActivePackage()
     }
 
     private fun scheduleSyncActivePackage() {
@@ -240,33 +245,35 @@ class FloatAccessibilityService : AccessibilityService() {
         val floatFg = MainActivity.isActivityForeground
         var floatTopLayer = Int.MIN_VALUE
 
-        if (winList.isNotEmpty()) {
-            for (w in winList) {
-                if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
-                val r = runCatching { w.root }.getOrNull() ?: continue
-                val pkg = r.packageName?.toString().orEmpty()
+        // 每个窗口只调用一次 w.root（Binder IPC），避免以前遍历两遍重复拿 root
+        data class RawWinRoot(val win: AccessibilityWindowInfo, val pkg: String, val root: AccessibilityNodeInfo)
+        val rawRoots = ArrayList<RawWinRoot>(winList.size)
+        for (w in winList) {
+            if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+            val r = runCatching { w.root }.getOrNull() ?: continue
+            val pkg = r.packageName?.toString()?.trim().orEmpty()
+            if (pkg == packageName) {
+                if (w.layer > floatTopLayer) floatTopLayer = w.layer
                 @Suppress("DEPRECATION")
                 r.recycle()
-                if (pkg == packageName && w.layer > floatTopLayer) {
-                    floatTopLayer = w.layer
-                }
+                continue
             }
+            if (pkg.isEmpty() || !shouldTrackPackage(pkg)) {
+                @Suppress("DEPRECATION")
+                r.recycle()
+                continue
+            }
+            rawRoots.add(RawWinRoot(w, pkg, r))
         }
 
         val candidates = mutableListOf<WindowEntry>()
         val seenLayerPkg = mutableSetOf<String>()
         val rect = Rect()
 
-        for (w in winList) {
-            if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
-            val r = runCatching { w.root }.getOrNull() ?: continue
-            val pkg = r.packageName?.toString()?.trim().orEmpty()
-            // 严格跳过 Float 自身窗口（不读取 Float 内任何聊天/输入框/界面文字）
-            if (pkg.isEmpty() || pkg == packageName || !shouldTrackPackage(pkg)) {
-                @Suppress("DEPRECATION")
-                r.recycle()
-                continue
-            }
+        for (item in rawRoots) {
+            val w = item.win
+            val r = item.root
+            val pkg = item.pkg
             val isPiP = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && runCatching { w.isInPictureInPictureMode }.getOrDefault(false)
             w.getBoundsInScreen(rect)
             val winArea = rect.width().toLong().coerceAtLeast(0L) * rect.height().toLong().coerceAtLeast(0L)

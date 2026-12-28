@@ -25,6 +25,8 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
@@ -65,14 +67,14 @@ class PushService : Service() {
         }
     }
 
+    // 仅使用单一 Phoenix 协议层心跳（45s），去掉重复的 OkHttp 25s pingInterval，减少无线电被频繁唤醒
     private val client = OkHttpClient.Builder()
-        .pingInterval(25, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
-    private var socket: WebSocket? = null
-    private var stopped = false
-    private var msgSeq = 2
+    @Volatile private var socket: WebSocket? = null
+    @Volatile private var stopped = false
+    private val msgSeq = AtomicInteger(2)
     private var notifId = 100
     private var shellSubRegistered = false
     /** 当前常驻通知文案：只在真的变化时才 notify，避免同一状态被反复刷新。 */
@@ -132,10 +134,13 @@ class PushService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
 
+    private val shutdownLock = Object()
+
     override fun onDestroy() {
         stopped = true
         running = false
         instance = null
+        synchronized(shutdownLock) { shutdownLock.notifyAll() }
         socket?.cancel()
         runCatching {
             mediaSession?.isActive = false
@@ -153,20 +158,24 @@ class PushService : Service() {
     //  3) 短到 20 秒内就接回来的闪断，不改通知文案（避免刷屏），真的断了才提示。
     private fun connectionLoop() {
         var backoffSec = 5L
+        var unreachableBackoffSec = 15L
         while (!stopped) {
             when (val result = fetchConfig()) {
                 is ConfigResult.NotConfigured -> {
+                    unreachableBackoffSec = 15L
                     updateKeepAlive("离线推送未启用")
                     sleepSec(60)
                     continue
                 }
                 is ConfigResult.Unreachable -> {
-                    // 拉不到配置（网络问题，不是没配）：保持原文案，短退避后重试
-                    Log.d(LOG_TAG, "connLoop: config unreachable, retry in 15s")
-                    sleepSec(15)
+                    // 拉不到配置（网络问题，不是没配）：指数退避，防止断网或站点不可达时每 15s 死磕耗电
+                    Log.d(LOG_TAG, "connLoop: config unreachable, retry in ${unreachableBackoffSec}s")
+                    sleepSec(unreachableBackoffSec)
+                    unreachableBackoffSec = (unreachableBackoffSec * 2).coerceAtMost(300L)
                     continue
                 }
                 is ConfigResult.Ok -> {
+                    unreachableBackoffSec = 15L
                     val startedAt = System.currentTimeMillis()
                     val run = runSocket(result.config)
                     if (stopped) break
@@ -331,10 +340,10 @@ class PushService : Service() {
         val wsUrl = buildWsUrl(config)
         Log.d(LOG_TAG, "runSocket: mode=${if (config.relayUrl.isNotEmpty()) "relay" else "direct"}")
         val topic = "realtime:shellpush:${config.userId}"
-        val lock = Object()
+        val lock = shutdownLock
         var joined = false
         var joinedAt = 0L
-        var done = false
+        val done = AtomicBoolean(false)
         // 任意下行帧都会刷新它：长时间没有任何下行说明连接已被中间设备悄悄掐断
         val lastInbound = AtomicLong(System.currentTimeMillis())
 
@@ -355,15 +364,14 @@ class PushService : Service() {
                         ),
                     )
                 webSocket.send(join.toString())
-                // Phoenix 心跳（OkHttp pingInterval 是 TCP 层，这里是协议层）
+                // 单一 Phoenix 协议层心跳（45s）
                 thread(name = "shell-push-heartbeat") {
-                    while (!done && !stopped) {
-                        sleepSec(25)
-                        if (done || stopped) break
-                        // 超过 90 秒（≈3 次心跳）没有任何下行帧 → 认为这条连接已经废了，
-                        // 主动断开重连；比等 TCP 超时（可能几分钟）快得多。
-                        if (System.currentTimeMillis() - lastInbound.get() > 90_000) {
-                            Log.d(LOG_TAG, "heartbeat: no inbound for 90s, forcing reconnect")
+                    while (!done.get() && !stopped) {
+                        sleepSec(45)
+                        if (done.get() || stopped) break
+                        // 超过 135 秒（≈3 次心跳）没有任何下行帧 → 认为这条连接已经废了，主动重连
+                        if (System.currentTimeMillis() - lastInbound.get() > 135_000) {
+                            Log.d(LOG_TAG, "heartbeat: no inbound for 135s, forcing reconnect")
                             runCatching { webSocket.cancel() }
                             break
                         }
@@ -373,7 +381,7 @@ class PushService : Service() {
                                     .put("topic", "phoenix")
                                     .put("event", "heartbeat")
                                     .put("payload", JSONObject())
-                                    .put("ref", (msgSeq++).toString())
+                                    .put("ref", msgSeq.getAndIncrement().toString())
                                     .toString(),
                             )
                         }
@@ -387,7 +395,7 @@ class PushService : Service() {
                     val msg = JSONObject(text)
                     val event = msg.optString("event")
 
-                    // join 回执：只有 status=ok 才算真的订阅成功（否则界面会假「已连接」而实际收不到消息）
+                    // join 回执：只有 status=ok 才算真的订阅成功（否则断开重连，不要空转心跳）
                     if (event == "phx_reply" && msg.optString("ref") == JOIN_REF) {
                         val status = msg.optJSONObject("payload")?.optString("status")
                         if (status == "ok") {
@@ -397,6 +405,7 @@ class PushService : Service() {
                             updateKeepAlive("已连接，等待角色消息")
                         } else {
                             Log.d(LOG_TAG, "join rejected: status=$status")
+                            runCatching { webSocket.close(1000, "join_rejected") }
                         }
                         return
                     }
@@ -439,12 +448,12 @@ class PushService : Service() {
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 Log.d(LOG_TAG, "onClosed: code=$code reason=$reason")
-                synchronized(lock) { done = true; lock.notifyAll() }
+                synchronized(lock) { done.set(true); lock.notifyAll() }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 Log.d(LOG_TAG, "onFailure: ${t!!::class.java.simpleName} ${t.message} resp=${response?.code} ${response?.message}")
-                synchronized(lock) { done = true; lock.notifyAll() }
+                synchronized(lock) { done.set(true); lock.notifyAll() }
             }
         }
 
@@ -453,7 +462,7 @@ class PushService : Service() {
             listener,
         )
         synchronized(lock) {
-            while (!done && !stopped) runCatching { lock.wait(30_000) }
+            while (!done.get() && !stopped) runCatching { lock.wait(30_000) }
         }
         socket?.cancel()
         socket = null

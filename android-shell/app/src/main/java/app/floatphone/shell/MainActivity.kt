@@ -53,6 +53,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private lateinit var webView: WebView
+    private var bleBridge: FloatBleBridge? = null
+    private var companionBridge: FloatCompanionBridge? = null
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
 
     private val fileChooserLauncher = registerForActivityResult(
@@ -167,10 +169,14 @@ class MainActivity : AppCompatActivity() {
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false)
 
+        val ble = FloatBleBridge(this, webView)
+        val companion = FloatCompanionBridge(this, webView)
+        bleBridge = ble
+        companionBridge = companion
         webView.addJavascriptInterface(ShellBridge(), "AndroidShell")
-        webView.addJavascriptInterface(FloatBleBridge(this, webView), "FloatBle")
+        webView.addJavascriptInterface(ble, "FloatBle")
         webView.addJavascriptInterface(FloatKeepAliveJs(), "FloatKeepAlive")
-        webView.addJavascriptInterface(FloatCompanionBridge(this, webView), "FloatCompanion")
+        webView.addJavascriptInterface(companion, "FloatCompanion")
         requestBlePermissions()
         // 本地保活（无需登录/网络）
         KeepAliveService.start(this)
@@ -345,6 +351,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         webView.evaluateJavascript("window.__onFloatPauseSync && window.__onFloatPauseSync();", null)
+        webView.onPause()
         super.onPause()
     }
 
@@ -356,6 +363,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        webView.onResume()
         isActivityForeground = true
         KeepAliveService.instance?.setAppForeground(true)
         hideSystemBars()
@@ -373,6 +381,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         CookieManager.getInstance().flush()
+        bleBridge?.destroy()
+        companionBridge?.destroy()
+        bleBridge = null
+        companionBridge = null
         if (webViewRef === webView) webViewRef = null
         webView.destroy()
         super.onDestroy()
