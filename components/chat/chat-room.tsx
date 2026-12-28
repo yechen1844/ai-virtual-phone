@@ -1612,8 +1612,16 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
     }, [selectStoredMessageWindow]);
 
     const syncMessagesFromStorage = useCallback(() => {
-        applyStoredMessageWindow(loadChatMessages(session.id));
-    }, [applyStoredMessageWindow, session.id]);
+        const visibleCount = visibleMessagesRef.current.length;
+        const tailLimit = Math.max(INITIAL_LOAD + 40, visibleCount + 40);
+        const tailMsgs = loadChatMessages(session.id, tailLimit);
+        const { nextMessages, nextHasMore } = selectStoredMessageWindow(tailMsgs);
+        const effectiveHasMore = nextHasMore || (tailMsgs.length >= tailLimit && hasMoreRef.current);
+        visibleMessagesRef.current = nextMessages;
+        hasMoreRef.current = effectiveHasMore;
+        setHasMore(effectiveHasMore);
+        setMessages(nextMessages);
+    }, [selectStoredMessageWindow, session.id]);
 
     const closeContextMenu = () => {
         setActiveMessageId(null);

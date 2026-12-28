@@ -121,9 +121,15 @@ export async function runDiaryEntryTimerCheck(): Promise<void> {
   }
 }
 
+let resumeCheckTimer: number | null = null;
+
 function handleVisibilityChange(): void {
   if (typeof document === "undefined" || document.visibilityState !== "visible") return;
-  void runDiaryEntryTimerCheck();
+  if (resumeCheckTimer !== null) return;
+  resumeCheckTimer = window.setTimeout(() => {
+    resumeCheckTimer = null;
+    void runDiaryEntryTimerCheck();
+  }, 800);
 }
 
 function handleSettingsUpdated(): void {

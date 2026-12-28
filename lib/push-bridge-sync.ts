@@ -11,6 +11,7 @@ import {
     createOrGetSession,
     addChatContact,
     loadChatContacts,
+    loadChatSessions,
     type ChatMessage,
     loadChatMessages,
 } from "./chat-storage";
@@ -522,18 +523,34 @@ function getWatchedBridgeCharacterIds(): Set<string> {
 export function installBridgeServerSync(): void {
     if (typeof window === "undefined") return;
     let watchedChars = getWatchedBridgeCharacterIds();
+    const resolveWatchedSessions = (): Set<string> => {
+        const set = new Set<string>();
+        if (watchedChars.size === 0) return set;
+        try {
+            for (const s of loadChatSessions()) {
+                if (!s.isGroup && watchedChars.has(s.contactId)) set.add(s.id);
+            }
+        } catch {
+            // ignore
+        }
+        return set;
+    };
+    let watchedSessions = resolveWatchedSessions();
     const shouldSyncForEvent = (ev: Event): boolean => {
         if (watchedChars.size === 0) return false;
         const detail = (ev as CustomEvent<{ sessionId?: string; message?: { sessionId?: string; characterId?: string } }>).detail;
         const msgCharId = detail?.message?.characterId;
         if (msgCharId) return watchedChars.has(msgCharId);
-        // Without characterId metadata, check whether the session belongs to a watched character via contacts/sessions fallback only if small
         const sessionId = detail?.sessionId ?? detail?.message?.sessionId;
-        if (!sessionId) return true;
-        return watchedChars.size > 0;
+        if (!sessionId) return false;
+        if (watchedSessions.has(sessionId)) return true;
+        // Refresh session index once in case a watched session was created after startup
+        watchedSessions = resolveWatchedSessions();
+        return watchedSessions.has(sessionId);
     };
     window.addEventListener("reality-bridge-rules-updated", () => {
         watchedChars = getWatchedBridgeCharacterIds();
+        watchedSessions = resolveWatchedSessions();
         scheduleSync(3_000);
     });
     // 唯一聊天窗口一有新增/删除/外部合并就刷新基础快照，云端始终接着本地最新上下文。
@@ -543,8 +560,8 @@ export function installBridgeServerSync(): void {
     window.addEventListener(CHAT_MESSAGES_DELETED_EVENT, (ev) => {
         if (shouldSyncForEvent(ev)) scheduleSync(3_000);
     });
-    window.addEventListener("chat-messages-updated", () => {
-        if (watchedChars.size > 0) scheduleSync(3_000);
+    window.addEventListener("chat-messages-updated", (ev) => {
+        if (shouldSyncForEvent(ev)) scheduleSync(3_000);
     });
     document.addEventListener("visibilitychange", () => {
         if (document.hidden) void runSync();

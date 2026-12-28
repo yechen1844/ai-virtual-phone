@@ -37,6 +37,12 @@ export function FloatCompanionScheduler() {
     let cancelWakeChangeTimer: (() => void) | null = null;
     let cancelBgBundleTimer: (() => void) | null = null;
 
+    let bgBundleDirty = true;
+    let lastBgBundleSyncAt = 0;
+    let resumeSyncTimer: number | null = null;
+    let syncAllInFlight: Promise<void> | null = null;
+    const RESUME_REBUILD_MIN_GAP_MS = 5 * 60_000;
+
     const clearBgTimers = () => {
       if (cancelWakeChangeTimer) {
         cancelWakeChangeTimer();
@@ -45,6 +51,10 @@ export function FloatCompanionScheduler() {
       if (cancelBgBundleTimer) {
         cancelBgBundleTimer();
         cancelBgBundleTimer = null;
+      }
+      if (resumeSyncTimer !== null) {
+        window.clearTimeout(resumeSyncTimer);
+        resumeSyncTimer = null;
       }
     };
 
@@ -64,7 +74,11 @@ export function FloatCompanionScheduler() {
       }
       clearBgTimers();
       await syncPetHistoryToNative();
-      await syncTimedWakesToNative();
+      if (bgBundleDirty || lastBgBundleSyncAt === 0) {
+        bgBundleDirty = false;
+        lastBgBundleSyncAt = Date.now();
+        await syncTimedWakesToNative();
+      }
     };
 
     // 前台聊天冒泡时：轻量化同步桌宠最近 16 条气泡；后台包改用 2500ms 合并防抖（多条 800ms 连发气泡只重编译一次，
@@ -80,11 +94,14 @@ export function FloatCompanionScheduler() {
     };
 
     const scheduleBgBundleSync = () => {
+      bgBundleDirty = true;
       if (isReconcilingNativeWakesActive()) return;
       if (cancelBgBundleTimer) cancelBgBundleTimer();
       cancelBgBundleTimer = bgSetTimeout(() => {
         cancelBgBundleTimer = null;
         if (active && !isReconcilingNativeWakesActive()) {
+          bgBundleDirty = false;
+          lastBgBundleSyncAt = Date.now();
           void syncTimedWakesToNative({ skipReconcile: true });
         }
       }, 2500);
@@ -102,37 +119,67 @@ export function FloatCompanionScheduler() {
       scheduleBgBundleSync();
     };
 
-    const syncAll = async () => {
+    const runSyncAll = async (forceBundle: boolean) => {
       await hydrationReady;
       if (!active) return;
       syncCompanionConfigToNative();
       await reconcileNativeDeliveredWakes();
-      await syncTimedWakesToNative();
+      const shouldRebuildBundle =
+        forceBundle ||
+        bgBundleDirty ||
+        lastBgBundleSyncAt === 0 ||
+        Date.now() - lastBgBundleSyncAt >= RESUME_REBUILD_MIN_GAP_MS;
+      if (shouldRebuildBundle) {
+        bgBundleDirty = false;
+        lastBgBundleSyncAt = Date.now();
+        await syncTimedWakesToNative();
+      }
       await syncPetHistoryToNative();
       window.dispatchEvent(new CustomEvent("float-resume-sync"));
     };
 
+    // 切回 Float 时 MainActivity.onResume() 与 WebView visibilitychange 会几乎同时触发两次；
+    // 合并成一次且让开 250ms 窗口过渡动画，避免切回瞬间连跑两遍全量模板编译导致明显卡顿。
+    const scheduleResumeSync = (forceBundle = false, delayMs = 250) => {
+      if (!active) return;
+      if (resumeSyncTimer !== null) window.clearTimeout(resumeSyncTimer);
+      resumeSyncTimer = window.setTimeout(() => {
+        resumeSyncTimer = null;
+        if (!active) return;
+        if (syncAllInFlight) return;
+        syncAllInFlight = runSyncAll(forceBundle).finally(() => {
+          syncAllInFlight = null;
+        });
+      }, delayMs);
+    };
+
     void hydrationReady.then(() => {
       if (!active) return;
-      void syncAll();
+      void runSyncAll(true);
     });
 
     const onTimedWakesChanged = () => {
+      bgBundleDirty = true;
       if (cancelWakeChangeTimer) cancelWakeChangeTimer();
       cancelWakeChangeTimer = bgSetTimeout(() => {
         cancelWakeChangeTimer = null;
-        if (active) void syncTimedWakesToNative();
+        if (active) {
+          bgBundleDirty = false;
+          lastBgBundleSyncAt = Date.now();
+          void syncTimedWakesToNative();
+        }
       }, 50);
     };
     const onVisibilityChange = () => {
       if (document.visibilityState === "hidden") {
         void flushAllToNative();
       } else {
-        void syncAll();
+        scheduleResumeSync(false, 250);
       }
     };
 
     const onPetConfigChanged = () => {
+      bgBundleDirty = true;
       if (cancelHistoryTimer) {
         cancelHistoryTimer();
         cancelHistoryTimer = null;
@@ -156,7 +203,7 @@ export function FloatCompanionScheduler() {
     };
 
     window.__onFloatResumeSync = () => {
-      void syncAll();
+      scheduleResumeSync(false, 250);
     };
 
     window.__onFloatNativeTick = () => {

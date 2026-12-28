@@ -1417,16 +1417,20 @@ async function runSyncTimedWakesToNativeOnce(options?: { skipReconcile?: boolean
                 const petMsgs = loadChatMessages(petSess.id, 200);
                 const lastMsg = petMsgs[petMsgs.length - 1];
                 const lastChatActivityAt = lastMsg?.createdAt ? new Date(lastMsg.createdAt).getTime() : Date.now();
+                const needProactiveSpec = Boolean(petCfg.enabled && petCfg.proactiveEnabled !== false);
                 const petDirectSpec = await buildNativeRequestSpec(petSess, petMsgs, {
                     appTags: ["chat", "text"],
                     floatPetMode: true,
                 });
                 await yieldUiFrame();
-                const petProactiveSpec = await buildNativeRequestSpec(petSess, petMsgs, {
-                    appTags: ["chat", "text", "pet_proactive"],
-                    floatPetMode: true,
-                });
-                await yieldUiFrame();
+                // 桌宠主动搭话关闭时跳过编译，减少每次后台同步的主线程开销
+                const petProactiveSpec = needProactiveSpec
+                    ? await buildNativeRequestSpec(petSess, petMsgs, {
+                        appTags: ["chat", "text", "pet_proactive"],
+                        floatPetMode: true,
+                    })
+                    : null;
+                if (needProactiveSpec) await yieldUiFrame();
                 const indulgenceRequestSpec = await buildNativeRequestSpec(petSess, petMsgs, {
                     appTags: ["chat", "text", "indulgence_wake"],
                     floatPetMode: true,
@@ -1434,17 +1438,19 @@ async function runSyncTimedWakesToNativeOnce(options?: { skipReconcile?: boolean
                 await yieldUiFrame();
                 const cName = charNameOf(petSess.contactId);
                 const uName = resolveUserIdentity(petSess.contactId, "chat")?.name?.trim() || "你";
-                petProactive = {
-                    enabled: Boolean(petCfg.enabled && petCfg.proactiveEnabled !== false),
-                    intervalMinutes: Math.max(1, petCfg.proactiveIntervalMinutes || 10),
-                    lastChatActivityAt: Number.isFinite(lastChatActivityAt) ? lastChatActivityAt : Date.now(),
-                    sessionId: petSess.id,
-                    characterId: petSess.contactId,
-                    charName: cName,
-                    userName: uName,
-                    allowVision: Boolean(petCfg.allowVision),
-                    requestSpec: petProactiveSpec,
-                };
+                if (petProactiveSpec) {
+                    petProactive = {
+                        enabled: true,
+                        intervalMinutes: Math.max(1, petCfg.proactiveIntervalMinutes || 10),
+                        lastChatActivityAt: Number.isFinite(lastChatActivityAt) ? lastChatActivityAt : Date.now(),
+                        sessionId: petSess.id,
+                        characterId: petSess.contactId,
+                        charName: cName,
+                        userName: uName,
+                        allowVision: Boolean(petCfg.allowVision),
+                        requestSpec: petProactiveSpec,
+                    };
+                }
                 petDirectChat = {
                     sessionId: petSess.id,
                     characterId: petSess.contactId,
@@ -1467,6 +1473,7 @@ async function runSyncTimedWakesToNativeOnce(options?: { skipReconcile?: boolean
             }
         }
 
+        // 只做一次 JSON.stringify：去掉外层开头的 "{" 后直接拼 builtAt 落盘，省掉整份大包双倍序列化
         const bundleSig = JSON.stringify({
             tasks,
             idleRuleIdsBySession,
@@ -1479,15 +1486,11 @@ async function runSyncTimedWakesToNativeOnce(options?: { skipReconcile?: boolean
             lastSyncedBgBundleSig = bundleSig;
             // 清空旧格式队列避免重复触发，由统一 nativeBgBundle 接管
             window.FloatCompanion!.saveNativeTimedWakesJson("[]");
-            window.FloatCompanion!.saveNativeBgBundleJson(JSON.stringify({
-                builtAt: bundleBuiltAt,
-                tasks,
-                idleRuleIdsBySession,
-                ...(petProactive ? { petProactive } : {}),
-                ...(petDirectChat ? { petDirectChat } : {}),
-                ...(indulgenceSpec ? { indulgenceSpec } : {}),
-                ...(petStickers ? { petStickers } : {}),
-            }));
+            const payloadWithBuiltAt =
+                bundleSig.length > 2
+                    ? `{"builtAt":${bundleBuiltAt},${bundleSig.slice(1)}`
+                    : `{"builtAt":${bundleBuiltAt}}`;
+            window.FloatCompanion!.saveNativeBgBundleJson(payloadWithBuiltAt);
             clearNativeMainChatTailTurnsBefore(bundleBuiltAt);
             // 新包已落盘，此时清掉已被主聊天吸收的原生增量才安全；
             // 上限取 bundleBuiltAt：重编期间新产生的增量（createdAt >= bundleBuiltAt）必须留到下一轮。

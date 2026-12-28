@@ -1586,13 +1586,22 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
         console.warn("[CustomAppTasks] failed", error);
       });
     };
+    let resumeTaskTimer: number | null = null;
+    const onFocusRunTasks = () => {
+      if (canceled || resumeTaskTimer !== null) return;
+      resumeTaskTimer = window.setTimeout(() => {
+        resumeTaskTimer = null;
+        runTasks();
+      }, 600);
+    };
     runTasks();
     const timer = window.setInterval(runTasks, 30_000);
-    window.addEventListener("focus", runTasks);
+    window.addEventListener("focus", onFocusRunTasks);
     return () => {
       canceled = true;
+      if (resumeTaskTimer !== null) window.clearTimeout(resumeTaskTimer);
       window.clearInterval(timer);
-      window.removeEventListener("focus", runTasks);
+      window.removeEventListener("focus", onFocusRunTasks);
     };
   }, []);
 

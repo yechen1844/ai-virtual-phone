@@ -64,10 +64,18 @@ export function RealityBridgeScheduler() {
       schedule();
     }, 2000);
 
-    // iOS PWA 从后台恢复时 focus 不一定触发，visibilitychange/pageshow 兜底：
-    // 一回到小手机就立刻收取积压事件
-    const onResume = () => { void pollOnce(); };
-    const onVisible = () => { if (document.visibilityState === "visible") void pollOnce(); };
+    // iOS PWA 从后台恢复时 focus 不一定触发，visibilitychange/pageshow 兜底；
+    // 合并短防抖并稍微让开窗口切回动画，避免三事件齐发抢主线程。
+    let resumeTimer: number | null = null;
+    const scheduleResumePoll = () => {
+      if (disposed || resumeTimer !== null) return;
+      resumeTimer = window.setTimeout(() => {
+        resumeTimer = null;
+        if (!disposed) void pollOnce();
+      }, 500);
+    };
+    const onResume = () => scheduleResumePoll();
+    const onVisible = () => { if (document.visibilityState === "visible") scheduleResumePoll(); };
     window.addEventListener("focus", onResume);
     window.addEventListener("pageshow", onResume);
     document.addEventListener("visibilitychange", onVisible);
@@ -76,6 +84,7 @@ export function RealityBridgeScheduler() {
       disposed = true;
       cancelStartDelay();
       if (cancelTimer) cancelTimer();
+      if (resumeTimer !== null) window.clearTimeout(resumeTimer);
       window.removeEventListener("focus", onResume);
       window.removeEventListener("pageshow", onResume);
       document.removeEventListener("visibilitychange", onVisible);

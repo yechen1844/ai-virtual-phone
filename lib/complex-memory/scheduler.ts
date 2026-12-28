@@ -105,9 +105,15 @@ async function runSchedulerCheck(): Promise<void> {
   }
 }
 
+let resumeCheckTimer: number | null = null;
+
 function handleVisibilityChange(): void {
   if (typeof document === "undefined" || document.visibilityState !== "visible") return;
-  void runSchedulerCheck();
+  if (resumeCheckTimer !== null) return;
+  resumeCheckTimer = window.setTimeout(() => {
+    resumeCheckTimer = null;
+    void runSchedulerCheck();
+  }, 800);
 }
 
 export function startComplexMemoryScheduler(): void {
