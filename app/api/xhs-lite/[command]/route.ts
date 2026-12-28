@@ -28,6 +28,60 @@ export async function GET(
         const res = await handleXhsLiteCommand("health", {}, "");
         return NextResponse.json(res, { status: 200, headers: corsHeaders(origin) });
     }
+    if (cleanCommand === "resolve") {
+        const target = req.nextUrl.searchParams.get("url")?.trim() || "";
+        if (!target) {
+            return NextResponse.json({ error: "Missing url" }, { status: 400, headers: corsHeaders(origin) });
+        }
+        let parsed: URL;
+        try {
+            parsed = new URL(target);
+        } catch {
+            return NextResponse.json({ error: "Invalid url" }, { status: 400, headers: corsHeaders(origin) });
+        }
+        const host = parsed.hostname.toLowerCase();
+        const allowed = host === "xhslink.com"
+            || host.endsWith(".xhslink.com")
+            || host === "xhslink.cn"
+            || host.endsWith(".xhslink.cn")
+            || host === "xiaohongshu.com"
+            || host.endsWith(".xiaohongshu.com")
+            || host === "rednote.com"
+            || host.endsWith(".rednote.com");
+        if (!allowed || (parsed.protocol !== "https:" && parsed.protocol !== "http:")) {
+            return NextResponse.json({ error: "Host not allowed" }, { status: 403, headers: corsHeaders(origin) });
+        }
+        try {
+            let currentUrl = parsed.toString();
+            for (let hop = 0; hop < 6; hop += 1) {
+                const resp = await fetch(currentUrl, {
+                    method: "GET",
+                    redirect: "manual",
+                    headers: {
+                        "user-agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+                        "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    },
+                });
+                const location = resp.headers.get("location");
+                if (!location) {
+                    // 某些短链会在响应 HTML 的 meta/script 中跳转
+                    const bodyUrl = resp.url && resp.url !== currentUrl ? resp.url : currentUrl;
+                    return NextResponse.json({ ok: true, resolvedUrl: bodyUrl }, { status: 200, headers: corsHeaders(origin) });
+                }
+                const nextUrl = new URL(location, currentUrl).toString();
+                currentUrl = nextUrl;
+                if (/\/(?:explore|discovery\/item|item)\/[0-9a-fA-F]{16,}/.test(nextUrl)) {
+                    return NextResponse.json({ ok: true, resolvedUrl: nextUrl }, { status: 200, headers: corsHeaders(origin) });
+                }
+            }
+            return NextResponse.json({ ok: true, resolvedUrl: currentUrl }, { status: 200, headers: corsHeaders(origin) });
+        } catch (err) {
+            return NextResponse.json(
+                { ok: false, error: err instanceof Error ? err.message : String(err) },
+                { status: 502, headers: corsHeaders(origin) },
+            );
+        }
+    }
     if (cleanCommand === "image") {
         const target = req.nextUrl.searchParams.get("url")?.trim() || "";
         if (!target) {

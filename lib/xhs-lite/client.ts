@@ -120,6 +120,23 @@ export function buildXhsAppDeepLink(noteId: string): string {
     return `xhsdiscover://item/${encodeURIComponent(cleanId)}`;
 }
 
+/** 通过服务端跟随 302 解析小红书短链（xhslink.com / xhslink.cn）为真实长链 */
+export async function resolveXhsShortLink(shortUrl: string): Promise<string | null> {
+    const clean = shortUrl.trim();
+    if (!clean) return null;
+    try {
+        const base = resolveXhsLiteEndpointBase();
+        const resp = await fetch(`${base}/resolve?url=${encodeURIComponent(clean)}`);
+        if (!resp.ok) return null;
+        const data = (await resp.json().catch(() => ({}))) as { ok?: boolean; resolvedUrl?: string };
+        return data.ok && typeof data.resolvedUrl === "string" && data.resolvedUrl.trim()
+            ? data.resolvedUrl.trim()
+            : null;
+    } catch {
+        return null;
+    }
+}
+
 /** 通过本地代理把小红书配图转成 data URL，供视觉模型直接查看 */
 export async function fetchXhsImageAsDataUrl(imageUrl: string): Promise<string | null> {
     const clean = imageUrl.trim();

@@ -4,22 +4,19 @@ import { useEffect, useState } from "react";
 import { Loader2, X } from "lucide-react";
 import {
     extractXhsUrl,
-    fetchXhsImageBlob,
-    fetchXhsNote,
-    compressXhsImageBlob,
+    fetchAndBuildXhsSharePayload,
     loadXhsCustomProxy,
     saveXhsCustomProxy,
     type XhsNote,
 } from "@/lib/xhs-share";
-import { saveChatImageToIndexedDB } from "@/lib/chat-asset-storage";
-import { formatXiaohongshuShareForPrompt } from "@/lib/chat-share";
+import { loadXhsLiteConfig } from "@/lib/xhs-lite/client";
 
 type XhsShareDialogProps = {
     onClose: () => void;
     onSend: (payload: { mediaData: Record<string, unknown>; content: string }) => void;
 };
 
-/** 小红书链接分享：粘贴链接 → 抓取帖子 → 预览 → 以分享卡片发给角色 */
+/** 小红书链接分享：粘贴链接/口令 → 抓取帖子与全部配图 → 预览 → 以分享卡片发给角色 */
 export function XhsShareDialog({ onClose, onSend }: XhsShareDialogProps) {
     const [urlText, setUrlText] = useState("");
     const [customProxy, setCustomProxy] = useState("");
@@ -28,8 +25,9 @@ export function XhsShareDialog({ onClose, onSend }: XhsShareDialogProps) {
     const [error, setError] = useState<string | null>(null);
     const [note, setNote] = useState<XhsNote | null>(null);
     const [imageUrls, setImageUrls] = useState<string[]>([]);
-    const [coverAssetId, setCoverAssetId] = useState<string>("");
-    const [imageProgress, setImageProgress] = useState(0);
+    const [payloadCache, setPayloadCache] = useState<{ mediaData: Record<string, unknown>; content: string } | null>(null);
+    const [imageProgress, setImageProgress] = useState<{ done: number; total: number } | null>(null);
+    const liteEnabled = loadXhsLiteConfig().enabled;
 
     useEffect(() => {
         setCustomProxy(loadXhsCustomProxy());
@@ -40,8 +38,8 @@ export function XhsShareDialog({ onClose, onSend }: XhsShareDialogProps) {
         setError(null);
         setNote(null);
         setImageUrls([]);
-        setCoverAssetId("");
-        setImageProgress(0);
+        setPayloadCache(null);
+        setImageProgress(null);
         const url = extractXhsUrl(urlText);
         if (!url) {
             setError("未识别到小红书链接，请粘贴分享口令或完整链接");
@@ -50,30 +48,13 @@ export function XhsShareDialog({ onClose, onSend }: XhsShareDialogProps) {
         saveXhsCustomProxy(customProxy);
         setFetching(true);
         try {
-            const fetched = await fetchXhsNote(url);
-            setNote(fetched);
-            // 抓取全部配图：压缩后作为 data URL 列表（发送后第一轮注入视觉），
-            // 首图同时落库（分享卡片封面渲染用）。单张失败跳过，不阻塞整体。
-            const urls: string[] = [];
-            for (let i = 0; i < fetched.images.length; i++) {
-                setImageProgress(i + 1);
-                try {
-                    const blob = await fetchXhsImageBlob(fetched.images[i]);
-                    const compressed = await compressXhsImageBlob(blob, 512, 0.75);
-                    const dataUrl = await new Promise<string>((resolve, reject) => {
-                        const reader = new FileReader();
-                        reader.onload = () => resolve(reader.result as string);
-                        reader.onerror = () => reject(new Error("图片编码失败"));
-                        reader.readAsDataURL(compressed);
-                    });
-                    if (dataUrl.startsWith("data:image/")) {
-                        urls.push(dataUrl);
-                        if (i === 0) setCoverAssetId(await saveChatImageToIndexedDB(compressed));
-                    }
-                } catch { /* 跳过失败的图 */ }
-            }
-            setImageUrls(urls);
-            setImageProgress(0);
+            const res = await fetchAndBuildXhsSharePayload(url, (done, total) => {
+                setImageProgress({ done, total });
+            });
+            setNote(res.note);
+            setImageUrls(res.imageUrls);
+            setPayloadCache({ mediaData: res.mediaData, content: res.content });
+            setImageProgress(null);
         } catch (e) {
             setError(e instanceof Error ? e.message : "抓取失败");
         } finally {
@@ -82,35 +63,8 @@ export function XhsShareDialog({ onClose, onSend }: XhsShareDialogProps) {
     }
 
     function handleSend() {
-        if (!note) return;
-        const stats = [
-            note.likedCount ? `赞${note.likedCount}` : "",
-            note.collectedCount ? `收藏${note.collectedCount}` : "",
-            note.commentCount ? `评论${note.commentCount}` : "",
-        ].filter(Boolean).join("·");
-        const content = formatXiaohongshuShareForPrompt({
-            author: note.authorName,
-            title: note.title,
-            body: note.desc,
-            noteType: note.type,
-            tags: note.tags,
-            hotComments: note.comments,
-            stats: stats || undefined,
-        });
-        onSend({
-            mediaData: {
-                xiaohongshuAuthor: note.authorName,
-                xiaohongshuTitle: note.title,
-                xiaohongshuBody: note.desc,
-                xiaohongshuNoteType: note.type,
-                xiaohongshuTags: note.tags,
-                xiaohongshuImageAssetId: coverAssetId || undefined,
-                xiaohongshuImages: imageUrls.length ? imageUrls : undefined,
-                xiaohongshuHotComments: note.comments.length ? note.comments : undefined,
-                xiaohongshuStats: stats || undefined,
-            },
-            content,
-        });
+        if (!payloadCache) return;
+        onSend(payloadCache);
     }
 
     return (
@@ -125,7 +79,7 @@ export function XhsShareDialog({ onClose, onSend }: XhsShareDialogProps) {
 
                 <textarea
                     className="chat-xhs-dialog-input"
-                    placeholder="粘贴小红书分享口令或链接，如：https://xhslink.com/xxxx"
+                    placeholder="粘贴小红书 App 分享口令或网页链接，如：https://xhslink.com/xxxx"
                     value={urlText}
                     onChange={(e) => setUrlText(e.target.value)}
                     rows={3}
@@ -134,7 +88,7 @@ export function XhsShareDialog({ onClose, onSend }: XhsShareDialogProps) {
                 {showProxyInput && (
                     <input
                         className="chat-xhs-dialog-input"
-                        placeholder="自定义 CF Worker 地址（可选，如 https://xxx.workers.dev）"
+                        placeholder="备用 CF Worker 地址（未开启「轨迹」真实小红书时使用）"
                         value={customProxy}
                         onChange={(e) => setCustomProxy(e.target.value)}
                     />
@@ -142,7 +96,7 @@ export function XhsShareDialog({ onClose, onSend }: XhsShareDialogProps) {
 
                 <div className="flex items-center justify-between w-full">
                     <button type="button" className="ui-bare-btn ts-12 text-[var(--c-icon)]" onClick={() => setShowProxyInput(v => !v)}>
-                        {showProxyInput ? "收起代理设置" : "代理设置"}
+                        {showProxyInput ? "收起备用代理" : (liteEnabled ? "已优先走真实小红书通道" : "备用代理设置")}
                     </button>
                     <button
                         type="button"
@@ -151,7 +105,9 @@ export function XhsShareDialog({ onClose, onSend }: XhsShareDialogProps) {
                         disabled={fetching || !urlText.trim()}
                     >
                         {fetching ? <Loader2 size={14} className="animate-spin" /> : null}
-                        {fetching ? (imageProgress > 0 ? `下载配图 ${imageProgress}/${note?.images.length ?? "?"}` : "抓取中…") : "获取帖子"}
+                        {fetching
+                            ? (imageProgress ? `下载配图 ${imageProgress.done}/${imageProgress.total}` : "抓取中…")
+                            : "获取帖子"}
                     </button>
                 </div>
 
@@ -169,9 +125,25 @@ export function XhsShareDialog({ onClose, onSend }: XhsShareDialogProps) {
                                 <div className="chat-xhs-share-desc">{note.desc || "（无正文）"}</div>
                             </div>
                         </div>
-                        {imageUrls.length > 1 && (
-                            <div className="chat-xhs-dialog-imagecount">已获取 {imageUrls.length} 张配图（仅 TA 回复的这一轮可见）</div>
+
+                        {imageUrls.length > 0 && (
+                            <div className="space-y-1.5">
+                                <div className="chat-xhs-dialog-imagecount">
+                                    已获取全部 {imageUrls.length} 张配图（TA 回复时可直接看到）
+                                </div>
+                                <div className="flex gap-1.5 overflow-x-auto pb-1">
+                                    {imageUrls.map((src, i) => (
+                                        <img
+                                            key={i}
+                                            src={src}
+                                            alt={`配图${i + 1}`}
+                                            className="h-14 w-14 shrink-0 rounded-lg object-cover border border-black/10"
+                                        />
+                                    ))}
+                                </div>
+                            </div>
                         )}
+
                         {note.tags.length > 0 && (
                             <div className="chat-xhs-share-tags">
                                 {note.tags.slice(0, 5).map(tag => <span key={tag}>#{tag}</span>)}

@@ -43,6 +43,8 @@ import { GroupCallScreen } from "./group-call-screen";
 import { TransferTargetModal } from "./transfer-target-modal";
 import { GiftPickerModal } from "./gift-picker-modal";
 import { XhsShareDialog } from "./xhs-share-dialog";
+import { extractXhsShareExtraText, extractXhsUrl, fetchAndBuildXhsSharePayload } from "@/lib/xhs-share";
+import { loadXhsLiteConfig } from "@/lib/xhs-lite/client";
 import { ScheduleNotePanel } from "./schedule-note-panel";
 import { ConfirmDialog } from "@/components/ui/modal";
 import { deleteWeixinCloudMessagesFromCloud, syncAllWeixinBotRuntimesToCloud, emitWeixinSyncToast } from "@/lib/weixin-cloud-sync";
@@ -4366,6 +4368,51 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
             // 点数由系统旁白公布——避免结果挂在 user 消息上被角色模仿格式
             const diceOnly = !isQuoting && isDiceOnlyMessage(currentText);
             const diceFace = diceOnly ? rollChatDiceFace() : 0;
+
+            // 自动识别小红书链接/口令（网页长链 & App 短链）：抓帖子与全部配图后发分享卡片
+            const matchedXhsUrl = !isQuoting && !diceOnly ? extractXhsUrl(currentText) : null;
+            if (matchedXhsUrl && loadXhsLiteConfig().enabled) {
+                showChatToast("正在抓取小红书帖子与全部配图…");
+                void (async () => {
+                    try {
+                        const res = await fetchAndBuildXhsSharePayload(matchedXhsUrl);
+                        const cardMsg = pushChatMessage({
+                            sessionId: session.id,
+                            role: "user",
+                            content: res.content,
+                            mediaType: "xiaohongshu_note_share",
+                            mediaData: res.mediaData as ChatMessage["mediaData"],
+                        });
+                        setMessages(prev => [...prev, cardMsg]);
+                        const extraText = extractXhsShareExtraText(currentText, matchedXhsUrl);
+                        if (extraText) {
+                            const extraMsg = pushChatMessage({
+                                sessionId: session.id,
+                                role: "user",
+                                content: extraText,
+                            });
+                            setMessages(prev => [...prev, extraMsg]);
+                        }
+                        if (res.imageUrls.length > 0) {
+                            showChatToast(`已附带全部 ${res.imageUrls.length} 张配图`);
+                        }
+                        setPendingGenerate(true);
+                        if (options?.autoReply) void triggerAIResponse();
+                    } catch (err) {
+                        const msgText = err instanceof Error ? err.message : "抓取失败";
+                        showChatToast(`小红书解析失败，已按原文字发送（${msgText.slice(0, 32)}）`);
+                        const fallbackMsg = pushChatMessage({
+                            sessionId: session.id,
+                            role: "user",
+                            content: currentText,
+                        });
+                        setMessages(prev => [...prev, fallbackMsg]);
+                        setPendingGenerate(true);
+                        if (options?.autoReply) void triggerAIResponse();
+                    }
+                })();
+                return;
+            }
 
             const newMsg = pushChatMessage({
                 sessionId: session.id,
