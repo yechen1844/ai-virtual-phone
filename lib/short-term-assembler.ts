@@ -59,6 +59,7 @@ function formatPhotoDirectiveForPrompt(msg: ChatMessage): string {
 export type NativeTimelineMediaItem = {
     kind: "image" | "sticker";
     url?: string;
+    assetId?: string;
     label?: string;
     stickerCharId?: string;
     dedupKey: string;
@@ -78,15 +79,17 @@ function extractChatMessageMediaForTimeline(
     }
     if (msg.mediaType === "sticker") {
         const stickerUrl = (msg.mediaData?.stickerUrl || msg.mediaUrl || "").trim();
+        const stickerAssetId = (msg.mediaData?.stickerAssetId || "").trim();
         const label = (msg.mediaData?.label || "").trim();
-        const keyPart = stickerUrl || label;
+        const keyPart = stickerUrl || stickerAssetId || label;
         if (!keyPart) return undefined;
         return [{
             kind: "sticker",
             ...(stickerUrl ? { url: stickerUrl } : {}),
+            ...(stickerAssetId ? { assetId: stickerAssetId } : {}),
             ...(label ? { label } : {}),
             stickerCharId: msg.senderCharacterId || fallbackCharId,
-            dedupKey: `sticker:${label || stickerUrl}`,
+            dedupKey: `sticker:${label || stickerAssetId || stickerUrl}`,
         }];
     }
     return undefined;

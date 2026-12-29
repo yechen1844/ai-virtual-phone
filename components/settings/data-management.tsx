@@ -69,6 +69,7 @@ import {
   type MediaMaintenanceConfig,
   type MediaMaintenanceState,
 } from "@/lib/media-maintenance";
+import { scanLegacyStickerMessages, slimLegacyStickerMessages } from "@/lib/sticker-migration";
 import { clearStorageCategory, scanStorageSpace, type StorageCategoryId, type StorageCategoryStat } from "@/lib/storage-space";
 import { downloadFile, isAndroidBrowser, isIOSBrowser } from "@/lib/download-utils";
 import {
@@ -102,6 +103,7 @@ type ConfirmRequest =
   | { type: "clear"; moduleIds: DataModuleId[]; labels: string }
   | { type: "media-maintenance" }
   | { type: "orphan-theme" }
+  | { type: "sticker-slim"; count: number; bytes: number }
   | { type: "vault-restore" };
 
 type DataManagementProps = {
@@ -670,6 +672,21 @@ export function DataManagement({ onNotice }: DataManagementProps) {
     return `已删除 ${result.deletedAssets} 个未引用主题素材，预计释放 ${formatBytes(result.freedBytes)}。`;
   });
 
+  const handleScanLegacyStickers = () => runAction("扫描旧表情中", async () => {
+    const scan = await scanLegacyStickerMessages();
+    if (scan.count === 0) {
+      return "没有发现内嵌 base64 的旧表情包消息，聊天记录已经很轻量了。";
+    }
+    setConfirmRequest({ type: "sticker-slim", count: scan.count, bytes: scan.bytes });
+    return `已扫描到 ${scan.count} 条旧表情包消息，请确认是否瘦身。`;
+  });
+
+  const executeStickerSlim = () => runAction("表情瘦身中", async () => {
+    const result = await slimLegacyStickerMessages();
+    if (result.migrated === 0) return "没有需要瘦身的旧表情包消息。";
+    return `已无损瘦身 ${result.migrated} 条旧表情消息（复用已有素材 ${result.reused} 张、去重转存 ${result.created} 张），从聊天记录移出约 ${formatBytes(result.freedBytes)}。`;
+  });
+
   const runVaultBackupNow = async () => {
     if (vaultBusy || busy) return;
     setVaultBusy(true);
@@ -726,6 +743,10 @@ export function DataManagement({ onNotice }: DataManagementProps) {
     }
     if (request.type === "orphan-theme") {
       void executeOrphanThemeCleanup();
+      return;
+    }
+    if (request.type === "sticker-slim") {
+      void executeStickerSlim();
       return;
     }
     if (request.type === "vault-restore") {
@@ -853,6 +874,14 @@ export function DataManagement({ onNotice }: DataManagementProps) {
               disabled={Boolean(busy)}
             >
               {busy === "孤儿素材清理中" ? <><Loader2 size={16} className="animate-spin" /> 清理中…</> : <><Trash2 size={16} /> 清理未引用主题素材</>}
+            </button>
+            <button
+              type="button"
+              className={`ui-btn ui-btn-outline ${busy === "扫描旧表情中" || busy === "表情瘦身中" ? "is-busy" : ""}`}
+              onClick={() => void handleScanLegacyStickers()}
+              disabled={Boolean(busy)}
+            >
+              {busy === "扫描旧表情中" || busy === "表情瘦身中" ? <><Loader2 size={16} className="animate-spin" /> 处理中…</> : <><Archive size={16} /> 瘦身旧表情包消息</>}
             </button>
           </div>
         </div>
@@ -1310,9 +1339,11 @@ export function DataManagement({ onNotice }: DataManagementProps) {
                   ? "确认立即清理媒体？"
                   : confirmRequest.type === "orphan-theme"
                     ? "确认清理未引用主题素材？"
-                    : confirmRequest.type === "vault-restore"
-                      ? "确认从本地保险箱恢复？"
-                      : "确认清理模块？"
+                    : confirmRequest.type === "sticker-slim"
+                      ? "确认瘦身旧表情包消息？"
+                      : confirmRequest.type === "vault-restore"
+                        ? "确认从本地保险箱恢复？"
+                        : "确认清理模块？"
           }
           message={
             confirmRequest.type === "export"
@@ -1325,11 +1356,13 @@ export function DataManagement({ onNotice }: DataManagementProps) {
                   ? "将按规则压缩/清理过期动态媒体：4 天以上压缩图片，7 天以上清理聊天图片、朋友圈/小红书真实图和本地音乐，并清理确定无引用的旧主题素材。壁纸、图标、dock、字体等仍在引用的常驻资源不会删除。是否继续？"
                   : confirmRequest.type === "orphan-theme"
                     ? "将扫描当前仍被引用的主题素材，只删除确定无引用的旧图片、旧字体、旧 dock、旧图标皮肤等素材。是否继续？"
-                    : confirmRequest.type === "vault-restore"
-                      ? "将把手机安全保险箱里保存的最近一次全量备份写回本机（覆盖同 ID 数据，包含全部角色、聊天、壁纸、表情包和设置）。是否继续？"
-                      : `清理 ${confirmRequest.labels} 会删除对应数据。建议先备份。是否继续？`
+                    : confirmRequest.type === "sticker-slim"
+                      ? `发现 ${confirmRequest.count} 条旧表情包消息内嵌了 base64 图片（共约 ${formatBytes(confirmRequest.bytes)}）。确认后将无损替换为短资产 ID：相同图片直接复用现有表情包库，其余按内容去重转存一份进素材库，不删消息、不丢图。是否继续？`
+                      : confirmRequest.type === "vault-restore"
+                        ? "将把手机安全保险箱里保存的最近一次全量备份写回本机（覆盖同 ID 数据，包含全部角色、聊天、壁纸、表情包和设置）。是否继续？"
+                        : `清理 ${confirmRequest.labels} 会删除对应数据。建议先备份。是否继续？`
           }
-          icon={confirmRequest.type === "export" ? Download : confirmRequest.type === "import" ? Upload : confirmRequest.type === "media-maintenance" ? Archive : confirmRequest.type === "vault-restore" ? ShieldCheck : AlertTriangle}
+          icon={confirmRequest.type === "export" ? Download : confirmRequest.type === "import" ? Upload : confirmRequest.type === "media-maintenance" || confirmRequest.type === "sticker-slim" ? Archive : confirmRequest.type === "vault-restore" ? ShieldCheck : AlertTriangle}
           variant={confirmRequest.type === "clear" || confirmRequest.type === "media-maintenance" || confirmRequest.type === "orphan-theme" || (confirmRequest.type === "import" && confirmRequest.overwrite) ? "danger" : "action"}
           confirmLabel={
             confirmRequest.type === "export"
@@ -1338,9 +1371,11 @@ export function DataManagement({ onNotice }: DataManagementProps) {
                 ? confirmRequest.overwrite ? "确认覆盖" : "确认导入"
                 : confirmRequest.type === "media-maintenance"
                   ? "立即执行"
-                  : confirmRequest.type === "vault-restore"
-                    ? "确认恢复"
-                    : "确认清理"
+                  : confirmRequest.type === "sticker-slim"
+                    ? "开始瘦身"
+                    : confirmRequest.type === "vault-restore"
+                      ? "确认恢复"
+                      : "确认清理"
           }
           onConfirm={handleConfirmRequest}
           onCancel={() => setConfirmRequest(null)}

@@ -152,6 +152,10 @@ async function resolveTimelineMediaDataUrl(
         const direct = await resolveRawUrlToDataUrl(item.url);
         if (direct.dataUrl) return direct;
     }
+    if (item.assetId) {
+        const assetData = await resolveCustomStickerUrl(item.assetId).catch(() => null);
+        if (assetData) return compressRasterDataUrlIfNeeded(assetData);
+    }
     if (item.kind !== "sticker" || !item.label) return { dataUrl: "" };
 
     const searchCharIds = Array.from(new Set([

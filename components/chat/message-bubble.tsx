@@ -1617,6 +1617,52 @@ function setStickerUrlCache(key: string, url: string): void {
     }
 }
 
+// 旧历史消息里仍嵌着 data:image/... base64：仅转换一次成 blob: ObjectURL 缓存，减少滚动重复解码。
+const MAX_INLINE_DATA_OBJ_CACHE = 200;
+const _inlineDataObjectUrlCache = new Map<string, string>();
+
+function getInlineDataObjectUrl(url: string): string {
+    if (!url.startsWith("data:image/") || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+        return url;
+    }
+    let h = 2166136261;
+    for (let i = 0; i < url.length; i += 1) {
+        h ^= url.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+    }
+    const key = `${url.length}:${(h >>> 0).toString(36)}`;
+    const hit = _inlineDataObjectUrlCache.get(key);
+    if (hit) {
+        _inlineDataObjectUrlCache.delete(key);
+        _inlineDataObjectUrlCache.set(key, hit);
+        return hit;
+    }
+    try {
+        const commaIdx = url.indexOf(",");
+        if (commaIdx < 0) return url;
+        const header = url.slice(0, commaIdx);
+        const mimeMatch = /^data:([^;,]+)/i.exec(header);
+        const mimeType = mimeMatch ? mimeMatch[1] : "image/png";
+        const binary = atob(url.slice(commaIdx + 1));
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+        const objUrl = URL.createObjectURL(new Blob([bytes], { type: mimeType }));
+        _inlineDataObjectUrlCache.set(key, objUrl);
+        while (_inlineDataObjectUrlCache.size > MAX_INLINE_DATA_OBJ_CACHE) {
+            const oldestKey = _inlineDataObjectUrlCache.keys().next().value;
+            if (oldestKey === undefined) break;
+            const oldestUrl = _inlineDataObjectUrlCache.get(oldestKey);
+            _inlineDataObjectUrlCache.delete(oldestKey);
+            if (oldestUrl) {
+                try { URL.revokeObjectURL(oldestUrl); } catch { /* ignore */ }
+            }
+        }
+        return objUrl;
+    } catch {
+        return url;
+    }
+}
+
 /** Pre-populate sticker ObjectURL cache for a character. Call before rendering messages. */
 export async function prewarmStickerCache(characterId: string): Promise<void> {
     const { resolveCustomStickerObjectUrlMap } = await import("@/lib/custom-sticker-storage");
@@ -1684,7 +1730,8 @@ function StickerBubble({ msg, characterId }: { msg: ChatMessage; characterId?: s
         return () => { cancelled = true; };
     }, [cacheKey, label, characterId, directUrl, assetId]);
 
-    const imgUrl = directUrl || resolvedUrl;
+    const rawImgUrl = directUrl || resolvedUrl;
+    const imgUrl = useMemo(() => (rawImgUrl ? getInlineDataObjectUrl(rawImgUrl) : ""), [rawImgUrl]);
     if (imgUrl) {
         return (
             <div className="chat-sticker chat-sticker-image sticker-bounce p-1">

@@ -2169,6 +2169,24 @@ export function updateMessageMediaUrl(messageId: string, mediaUrl: string) {
     }
 }
 
+/** 批量同步已经写入 IndexedDB 的消息改动到内存缓存（供离线瘦身迁移使用）。 */
+export function patchCachedMessages(updatedMessages: ChatMessage[]): void {
+    if (updatedMessages.length === 0) return;
+    const byId = new Map<string, ChatMessage>();
+    const touchedSessions = new Set<string>();
+    for (const m of updatedMessages) {
+        byId.set(m.id, m);
+        touchedSessions.add(m.sessionId);
+    }
+    for (let i = 0; i < _messagesCache.length; i += 1) {
+        const hit = byId.get(_messagesCache[i].id);
+        if (hit) _messagesCache[i] = hit;
+    }
+    for (const sid of touchedSessions) {
+        _sessionMessagesCache.delete(sid);
+    }
+}
+
 /**
  * 语音合成结果落库：优先走内存缓存（当前会话可见时同步生效）；缓存里没有
  * （合成期间用户已切走会话）就直接读库改库——合成一次的音频绝不能丢，
