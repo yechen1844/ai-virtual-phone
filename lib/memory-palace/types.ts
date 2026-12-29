@@ -484,6 +484,18 @@ export type PalaceAssistantChatExcerpt = {
   snippet: string;
 };
 
+export type PalaceAssistantStepCall = {
+  name: string;
+  args?: Record<string, unknown>;
+  summary: string;
+};
+
+export type PalaceAssistantStep = {
+  round: number;
+  thought?: string;
+  calls: PalaceAssistantStepCall[];
+};
+
 export type PalaceAssistantMessage = {
   id: string;
   role: "user" | "assistant";
@@ -493,4 +505,6 @@ export type PalaceAssistantMessage = {
   referencedItems?: PalaceAssistantRef[];
   chatExcerpts?: PalaceAssistantChatExcerpt[];
   proposals?: PalaceAssistantProposal[];
+  steps?: PalaceAssistantStep[];
+  isError?: boolean;
 };

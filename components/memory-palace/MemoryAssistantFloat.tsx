@@ -39,6 +39,7 @@ import type {
   PalaceAssistantMessage,
   PalaceAssistantProposal,
   PalaceAssistantRef,
+  PalaceAssistantStep,
   PalaceAssistantVoice,
   PalaceLintIssue,
   PalaceRecallReceipt,
@@ -54,7 +55,39 @@ type FloatPos = { left: number; top: number };
 const POS_KEY = "float_memory_assistant_pos";
 const VOICE_KEY = "float_memory_assistant_voice";
 const API_KEY = "float_memory_assistant_api";
+const INCLUDE_INJ_KEY = "float_memory_assistant_include_inj";
 const HISTORY_PREFIX = "float_memory_assistant_hist_v1_";
+
+const TOOL_LABELS: Record<string, string> = {
+  search_memory: "搜记忆库",
+  search_chat_log: "搜聊天记录",
+  get_chat_by_date: "查指定日期聊天",
+  get_last_injection: "读本轮注入",
+};
+
+function renderStepsList(steps: PalaceAssistantStep[]) {
+  return (
+    <div className="space-y-1.5 pt-1 text-[11px] leading-snug">
+      {steps.map((step) => (
+        <div
+          key={`step-${step.round}`}
+          className="rounded px-2 py-1 space-y-0.5"
+          style={{ background: "rgba(0,0,0,0.22)" }}
+        >
+          <div style={{ color: "#D8BA7A" }}>
+            第 {step.round} 步{step.thought ? `：${step.thought}` : ""}
+          </div>
+          {step.calls.map((c, idx) => (
+            <div key={`call-${step.round}-${idx}`} className="pl-2 break-words" style={{ color: "rgba(239,232,218,0.8)" }}>
+              · {TOOL_LABELS[c.name] || c.name}
+              {c.args && Object.keys(c.args).length > 0 ? `(${JSON.stringify(c.args)})` : ""} → {c.summary}
+            </div>
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
 
 const OP_LABELS: Record<PalaceAssistantProposal["op"], string> = {
   update_plate: "修改门牌",
@@ -97,7 +130,7 @@ function loadHistory(characterId: string): PalaceAssistantMessage[] {
 function saveHistory(characterId: string, messages: PalaceAssistantMessage[]): void {
   if (!characterId) return;
   try {
-    kvSet(`${HISTORY_PREFIX}${characterId}`, JSON.stringify(messages.slice(-20)));
+    kvSet(`${HISTORY_PREFIX}${characterId}`, JSON.stringify(messages));
   } catch {
     // ignore storage errors
   }
@@ -392,6 +425,7 @@ export function MemoryAssistantFloat() {
     return saved === "partner" ? "partner" : "assistant";
   });
   const [selectedApiId, setSelectedApiId] = useState(() => kvGet(API_KEY) || "");
+  const [includeLastInjection, setIncludeLastInjection] = useState(() => kvGet(INCLUDE_INJ_KEY) !== "0");
   const [notice, setNotice] = useState("");
 
   // Float dragging state
@@ -425,6 +459,7 @@ export function MemoryAssistantFloat() {
   const [messages, setMessages] = useState<PalaceAssistantMessage[]>([]);
   const [inputText, setInputText] = useState("");
   const [sending, setSending] = useState(false);
+  const [liveSteps, setLiveSteps] = useState<PalaceAssistantStep[]>([]);
   const [refMap, setRefMap] = useState<Record<string, ResolvedAssistantItem>>({});
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const pendingAutoSendRef = useRef<{ charId: string; text: string } | null>(null);
@@ -630,6 +665,7 @@ export function MemoryAssistantFloat() {
       }
       saveHistory(cid, nextHist);
       setSending(true);
+      setLiveSteps([]);
       setNotice("");
 
       try {
@@ -640,22 +676,44 @@ export function MemoryAssistantFloat() {
           history: baseHist,
           userText: content,
           apiConfigId: selectedApiId || undefined,
+          includeLastInjection,
+          onStep: (step) => {
+            if (cid === characterId) {
+              setLiveSteps((prev) => [...prev, step]);
+              setTimeout(() => {
+                chatScrollRef.current?.scrollTo({ top: chatScrollRef.current.scrollHeight, behavior: "smooth" });
+              }, 20);
+            }
+          },
         });
         if (res.ok) {
           const finalHist = [...nextHist, res.message];
           saveHistory(cid, finalHist);
           if (cid === characterId) setMessages(finalHist);
         } else {
+          const errMsg: PalaceAssistantMessage = {
+            id: `merr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            role: "assistant",
+            content: `调用失败：${res.error}`,
+            timestamp: new Date().toISOString(),
+            voice,
+            isError: true,
+            ...(res.steps.length > 0 ? { steps: res.steps } : {}),
+          };
+          const finalHist = [...nextHist, errMsg];
+          saveHistory(cid, finalHist);
+          if (cid === characterId) setMessages(finalHist);
           setNotice(res.error);
         }
       } finally {
         setSending(false);
+        setLiveSteps([]);
         setTimeout(() => {
           chatScrollRef.current?.scrollTo({ top: chatScrollRef.current.scrollHeight, behavior: "smooth" });
         }, 40);
       }
     },
-    [characterId, characters, characterName, inputText, messages, sending, voice, selectedApiId],
+    [characterId, characters, characterName, inputText, messages, sending, voice, selectedApiId, includeLastInjection],
   );
 
   // Listen for external open requests (e.g. from Memory Palace linter)
@@ -1055,22 +1113,43 @@ export function MemoryAssistantFloat() {
                       className="rounded-lg px-2.5 py-2 text-xs leading-relaxed whitespace-pre-wrap break-words"
                       style={{
                         background:
-                          m.role === "user" ? "rgba(216,186,122,0.16)" : "rgba(255,255,255,0.05)",
+                          m.role === "user"
+                            ? "rgba(216,186,122,0.16)"
+                            : m.isError
+                              ? "rgba(224,125,95,0.14)"
+                              : "rgba(255,255,255,0.05)",
                         border:
                           m.role === "user"
                             ? "1px solid rgba(216,186,122,0.4)"
-                            : "1px solid rgba(255,255,255,0.1)",
+                            : m.isError
+                              ? "1px solid rgba(224,125,95,0.5)"
+                              : "1px solid rgba(255,255,255,0.1)",
+                        color: m.isError ? "#F2A58D" : undefined,
                       }}
                     >
                       <div className="text-[10px] mb-1 opacity-65">
                         {m.role === "user"
                           ? "你"
-                          : m.voice === "partner"
-                            ? `${characterName}（爱人视角）`
-                            : "记忆助手（客观）"}
+                          : m.isError
+                            ? "记忆助手 · 执行出错"
+                            : m.voice === "partner"
+                              ? `${characterName}（爱人视角）`
+                              : "记忆助手（客观）"}
                       </div>
                       {m.content}
                     </div>
+
+                    {m.steps && m.steps.length > 0 && (
+                      <details
+                        className="rounded p-2 text-[11px]"
+                        style={{ background: "rgba(216,186,122,0.06)", border: "1px solid rgba(216,186,122,0.22)" }}
+                      >
+                        <summary className="cursor-pointer font-medium" style={{ color: "#E8D2A0" }}>
+                          查看检索过程（{m.steps.length} 步）
+                        </summary>
+                        {renderStepsList(m.steps)}
+                      </details>
+                    )}
 
                     {m.referencedItems && m.referencedItems.length > 0 && (
                       <div className="space-y-1">
@@ -1139,8 +1218,20 @@ export function MemoryAssistantFloat() {
                 ))}
 
                 {sending && (
-                  <div className="text-xs px-2 py-1" style={{ color: "#D8BA7A" }}>
-                    正在检索记忆与原始聊天记录并思考回复…
+                  <div
+                    className="rounded-lg px-2.5 py-2 text-xs space-y-1.5"
+                    style={{
+                      background: "rgba(216,186,122,0.08)",
+                      border: "1px solid rgba(216,186,122,0.3)",
+                      color: "#E8D2A0",
+                    }}
+                  >
+                    <div>
+                      {liveSteps.length > 0
+                        ? `已完成 ${liveSteps.length} 步检索，正在继续思考回复…`
+                        : "正在调用模型分析并决定要查哪些记忆…"}
+                    </div>
+                    {liveSteps.length > 0 && renderStepsList(liveSteps)}
                   </div>
                 )}
               </>
@@ -1264,55 +1355,83 @@ export function MemoryAssistantFloat() {
           {/* Input Bar (only in discuss tab) */}
           {tab === "discuss" && (
             <div
-              className="p-2.5 flex items-end gap-2 shrink-0"
+              className="p-2.5 space-y-1.5 shrink-0"
               style={{ borderTop: "1px solid rgba(216,186,122,0.22)" }}
             >
-              {messages.length > 0 && (
+              <div className="flex items-center justify-between gap-2 text-[11px]">
                 <button
                   type="button"
                   onClick={() => {
-                    setMessages([]);
-                    saveHistory(characterId, []);
-                    setNotice("已清空本角色讨论记录。");
+                    setIncludeLastInjection((prev) => {
+                      const next = !prev;
+                      kvSet(INCLUDE_INJ_KEY, next ? "1" : "0");
+                      return next;
+                    });
                   }}
-                  className="p-2 rounded shrink-0"
-                  style={{ border: "1px solid rgba(255,255,255,0.2)", color: "rgba(239,232,218,0.75)" }}
-                  title="清空讨论"
+                  className="px-2 py-0.5 rounded flex items-center gap-1"
+                  style={{
+                    background: includeLastInjection ? "rgba(216,186,122,0.22)" : "transparent",
+                    color: includeLastInjection ? "#E8D2A0" : "rgba(239,232,218,0.6)",
+                    border: includeLastInjection
+                      ? "1px solid rgba(216,186,122,0.55)"
+                      : "1px solid rgba(255,255,255,0.2)",
+                  }}
+                  title="开启后，发消息时自动把上一轮主聊天实际注入的记忆（完整原文）附带给记忆助手"
                 >
-                  <Trash2 className="w-3.5 h-3.5" strokeWidth={1.6} />
+                  <span>{includeLastInjection ? "✓ 附带本轮注入" : "附带本轮注入（关）"}</span>
                 </button>
-              )}
-              <textarea
-                rows={2}
-                value={inputText}
-                onChange={(e) => setInputText(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey) {
-                    e.preventDefault();
-                    void sendMessage();
-                  }
-                }}
-                placeholder="输入疑问或要核对的记忆细节…"
-                className="flex-1 rounded px-2.5 py-1.5 text-xs outline-none resize-none"
-                style={{
-                  background: "rgba(255,255,255,0.06)",
-                  color: "#EFE8DA",
-                  border: "1px solid rgba(216,186,122,0.3)",
-                }}
-              />
-              <button
-                type="button"
-                disabled={sending || !inputText.trim()}
-                onClick={() => void sendMessage()}
-                className="px-3 py-2 rounded text-xs font-medium flex items-center gap-1 shrink-0"
-                style={{
-                  background: sending || !inputText.trim() ? "rgba(216,186,122,0.35)" : "#D8BA7A",
-                  color: "#0B0E18",
-                }}
-              >
-                <Send className="w-3.5 h-3.5" strokeWidth={1.8} />
-                <span>发送</span>
-              </button>
+                <span style={{ color: "rgba(239,232,218,0.5)" }}>
+                  {includeLastInjection ? "自动附带上一轮回执完整原文" : "仅核心记忆，按需调工具"}
+                </span>
+              </div>
+              <div className="flex items-end gap-2">
+                {messages.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMessages([]);
+                      saveHistory(characterId, []);
+                      setNotice("已清空本角色讨论记录。");
+                    }}
+                    className="p-2 rounded shrink-0"
+                    style={{ border: "1px solid rgba(255,255,255,0.2)", color: "rgba(239,232,218,0.75)" }}
+                    title="清空讨论"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" strokeWidth={1.6} />
+                  </button>
+                )}
+                <textarea
+                  rows={2}
+                  value={inputText}
+                  onChange={(e) => setInputText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      e.preventDefault();
+                      void sendMessage();
+                    }
+                  }}
+                  placeholder="输入疑问或要核对的记忆细节…"
+                  className="flex-1 rounded px-2.5 py-1.5 text-xs outline-none resize-none"
+                  style={{
+                    background: "rgba(255,255,255,0.06)",
+                    color: "#EFE8DA",
+                    border: "1px solid rgba(216,186,122,0.3)",
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={sending || !inputText.trim()}
+                  onClick={() => void sendMessage()}
+                  className="px-3 py-2 rounded text-xs font-medium flex items-center gap-1 shrink-0"
+                  style={{
+                    background: sending || !inputText.trim() ? "rgba(216,186,122,0.35)" : "#D8BA7A",
+                    color: "#0B0E18",
+                  }}
+                >
+                  <Send className="w-3.5 h-3.5" strokeWidth={1.8} />
+                  <span>发送</span>
+                </button>
+              </div>
             </div>
           )}
         </div>

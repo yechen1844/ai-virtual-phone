@@ -380,7 +380,7 @@ export async function toolSearchMemory(
         id: d.id,
         title: `日记 · ${d.date}`,
         subtitle: d.moodSummary || "每日日记",
-        text: d.content.slice(0, 360),
+        text: d.content,
         date: d.date,
         score,
       });
@@ -455,7 +455,7 @@ export function toolSearchChatLog(
       .join("\n");
     hits.push({
       date: dateFromTimestamp(entry.timestamp),
-      matchText: entry.content.slice(0, 120),
+      matchText: entry.content,
       context: contextLines,
     });
     if (hits.length >= limit) break;
@@ -492,10 +492,9 @@ export function toolGetChatByDate(
     return { startDate, endDate, totalCount: 0, shownCount: 0, content: "该日期范围内无聊天记录" };
   }
 
-  const MAX_SHOW = 200;
   let picked = timeline;
   const kw = (args.keyword || "").trim().toLowerCase();
-  if (timeline.length > MAX_SHOW && kw) {
+  if (kw) {
     const idxSet = new Set<number>();
     timeline.forEach((e, i) => {
       if (e.content.toLowerCase().includes(kw)) {
@@ -505,12 +504,8 @@ export function toolGetChatByDate(
       }
     });
     if (idxSet.size > 0) {
-      picked = [...idxSet].sort((a, b) => a - b).slice(0, MAX_SHOW).map((i) => timeline[i]);
-    } else {
-      picked = timeline.slice(0, MAX_SHOW);
+      picked = [...idxSet].sort((a, b) => a - b).map((i) => timeline[i]);
     }
-  } else if (timeline.length > MAX_SHOW) {
-    picked = timeline.slice(0, MAX_SHOW);
   }
 
   return {
@@ -522,7 +517,80 @@ export function toolGetChatByDate(
   };
 }
 
-/** 只读工具 4：读取最新一轮召回回执摘要。 */
+/**
+ * 组装上一轮主聊天实际注入记忆的完整文本（排除已在 coreMemory 中的门牌与岁月印象，避免重复）。
+ * 全部返回原文，不做字数截断。
+ */
+export async function buildLastInjectionContextText(characterId: string): Promise<string> {
+  const latest = loadPalaceRecallReceipts(characterId)[0];
+  if (!latest) return "";
+
+  const sections: string[] = [];
+  sections.push(
+    `回执时间：${latest.timestamp}${latest.userQuery ? `\n当时触发消息：${latest.userQuery}` : ""}\n估算 Token：${latest.tokenEstimate}`,
+  );
+
+  if (latest.injectedIds) {
+    const ids = latest.injectedIds;
+    const [stateItems, tensionItems, anchorItems, recentItems, dailyItems] = await Promise.all([
+      resolveAssistantItems(
+        characterId,
+        ids.stateIds.map((id) => ({ kind: "state" as const, id })),
+      ),
+      resolveAssistantItems(
+        characterId,
+        ids.tensionIds.map((id) => ({ kind: "tension" as const, id })),
+      ),
+      resolveAssistantItems(
+        characterId,
+        ids.anchorIds.map((id) => ({ kind: "anchor" as const, id })),
+      ),
+      resolveAssistantItems(
+        characterId,
+        ids.recentNodeIds.map((id) => ({ kind: "node" as const, id })),
+      ),
+      ids.yesterdayDailyId
+        ? resolveAssistantItems(characterId, [{ kind: "daily" as const, id: ids.yesterdayDailyId }])
+        : Promise.resolve([]),
+    ]);
+
+    const formatBlock = (label: string, items: ResolvedAssistantItem[]) => {
+      if (items.length === 0) return;
+      sections.push(
+        `### ${label}（${items.length} 条）\n${items
+          .map((it) => `- [${it.kind} id=${it.id}] ${it.title}${it.subtitle ? `（${it.subtitle}）` : ""}\n  ${it.text}`)
+          .join("\n")}`,
+      );
+    };
+
+    formatBlock("活跃时效状态板", stateItems);
+    formatBlock("阁楼牵挂与窗台期盼", tensionItems);
+    formatBlock("本轮触发的纪念日详情", anchorItems);
+    formatBlock("最近记忆片段", recentItems);
+    formatBlock("昨日日记", dailyItems);
+  } else if (latest.activeStates.length > 0) {
+    sections.push(`### 活跃状态摘要\n${latest.activeStates.map((s) => `- ${s}`).join("\n")}`);
+  }
+
+  if (latest.moodNote) {
+    sections.push(`### 当时心境独白\n${latest.moodNote}`);
+  }
+
+  if (latest.recalledItems.length > 0) {
+    sections.push(
+      `### 按需召回与已归档旧状态命中（${latest.recalledItems.length} 条）\n${latest.recalledItems
+        .map(
+          (it) =>
+            `- [${it.kind} id=${it.id}] ${it.title || "未命名"}${it.matchedBy ? `（命中：${it.matchedBy}）` : ""}\n  ${it.content}`,
+        )
+        .join("\n")}`,
+    );
+  }
+
+  return sections.join("\n\n");
+}
+
+/** 只读工具 4：读取最新一轮召回回执（完整原文，不截断）。 */
 export function toolGetLastInjection(characterId: string) {
   const latest = loadPalaceRecallReceipts(characterId)[0];
   if (!latest) return { found: false, message: "暂无主聊天召回回执记录" };
@@ -534,11 +602,13 @@ export function toolGetLastInjection(characterId: string) {
     budgetExemptTokens: latest.budgetExemptTokens ?? 0,
     sectionStats: latest.sectionStats ?? [],
     activeStates: latest.activeStates,
+    moodNote: latest.moodNote,
+    injectedIds: latest.injectedIds,
     recalledItems: latest.recalledItems.map((it) => ({
       kind: it.kind,
       id: it.id,
       title: it.title,
-      content: it.content.slice(0, 200),
+      content: it.content,
       matchedBy: it.matchedBy,
     })),
   };

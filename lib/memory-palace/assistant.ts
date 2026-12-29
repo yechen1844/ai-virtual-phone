@@ -6,6 +6,7 @@ import { simpleLLMCall } from "../api-helpers";
 import { loadApiConfigs, resolveAuxiliaryApiConfig } from "../settings-storage";
 import type { ApiConfig } from "../settings-types";
 import {
+  buildLastInjectionContextText,
   toolGetChatByDate,
   toolGetLastInjection,
   toolSearchChatLog,
@@ -19,6 +20,8 @@ import type {
   PalaceAssistantProposal,
   PalaceAssistantProposalOp,
   PalaceAssistantRef,
+  PalaceAssistantStep,
+  PalaceAssistantStepCall,
   PalaceAssistantVoice,
   PalaceLintIssue,
 } from "./types";
@@ -102,9 +105,10 @@ function buildSystemPrompt(params: {
   universalPreset: string;
   userPersona: string;
   coreMemory: string;
+  lastInjectionContext: string;
   today: string;
 }): string {
-  const { characterName, userName, voice, persona, universalPreset, userPersona, coreMemory, today } = params;
+  const { characterName, userName, voice, persona, universalPreset, userPersona, coreMemory, lastInjectionContext, today } = params;
 
   const voiceIntro =
     voice === "partner"
@@ -119,6 +123,7 @@ ${persona || "（暂未填写角色人设）"}
 ${universalPreset ? `\n【绑定预设通用条目】\n${universalPreset}` : ""}
 ${userPersona ? `\n【关于 ${userName}】\n${userPersona}` : ""}
 ${coreMemory ? `\n【当前核心记忆（门牌 · 纪念日 · 岁月印象）】\n${coreMemory}` : ""}
+${lastInjectionContext ? `\n【上一轮主聊天实际注入的记忆（状态板 · 牵挂期盼 · 最近片段 · 昨日日记 · 召回命中）】\n${lastInjectionContext}` : ""}
 
 【可用只读工具（检索全库和聊天记录，绝不会擅自改动数据）】
 1. search_memory: { "query": "关键词或问题", "kinds": ["plate","state","box","node","tension","daily","anchor","impression"], "includeArchived": true, "limit": 15 }
@@ -199,6 +204,27 @@ async function executeReadOnlyTool(characterId: string, call: ToolCallSpec): Pro
   return { error: `未知工具：${String(call.name)}` };
 }
 
+function summarizeToolResult(name: string, result: unknown): string {
+  if (result && typeof result === "object" && "error" in result) {
+    return `出错：${String((result as { error: unknown }).error)}`;
+  }
+  if (name === "search_memory" && Array.isArray(result)) {
+    return `命中 ${result.length} 条记忆`;
+  }
+  if (name === "search_chat_log" && Array.isArray(result)) {
+    return `命中 ${result.length} 处聊天记录`;
+  }
+  if (name === "get_chat_by_date" && result && typeof result === "object") {
+    const r = result as { totalCount?: number; shownCount?: number; startDate?: string; endDate?: string };
+    return `读取 ${r.startDate || ""}${r.endDate && r.endDate !== r.startDate ? `~${r.endDate}` : ""} 共 ${r.shownCount ?? r.totalCount ?? 0} 条消息`;
+  }
+  if (name === "get_last_injection" && result && typeof result === "object") {
+    const r = result as { found?: boolean; recalledItems?: unknown[] };
+    return r.found ? `已读取回执（含 ${r.recalledItems?.length ?? 0} 条召回）` : "暂无主聊天回执";
+  }
+  return "已完成";
+}
+
 export async function runPalaceAssistantTurn(params: {
   characterId: string;
   characterName: string;
@@ -206,16 +232,37 @@ export async function runPalaceAssistantTurn(params: {
   history: PalaceAssistantMessage[];
   userText: string;
   apiConfigId?: string;
-}): Promise<{ ok: true; message: PalaceAssistantMessage } | { ok: false; error: string }> {
-  const { characterId, characterName, voice, history, userText, apiConfigId } = params;
+  includeLastInjection?: boolean;
+  onStep?: (step: PalaceAssistantStep) => void;
+}): Promise<
+  | { ok: true; message: PalaceAssistantMessage }
+  | { ok: false; error: string; steps: PalaceAssistantStep[] }
+> {
+  const {
+    characterId,
+    characterName,
+    voice,
+    history,
+    userText,
+    apiConfigId,
+    includeLastInjection = true,
+    onStep,
+  } = params;
   const apiConfig = resolveAssistantApiConfig(apiConfigId);
   if (!apiConfig) {
-    return { ok: false, error: "未找到可用的 API 模型配置，请在顶部下拉框中选择或配置记忆生成模型。" };
+    return {
+      ok: false,
+      error: "未找到可用的 API 模型配置，请在顶部下拉框中选择或配置记忆生成模型。",
+      steps: [],
+    };
   }
 
   const userName = getUserName(characterId);
   const charCtx = buildPalaceCharacterContext(characterId);
-  const coreMemory = await buildPalaceCoreMemoryContext(characterId);
+  const [coreMemory, lastInjectionContext] = await Promise.all([
+    buildPalaceCoreMemoryContext(characterId),
+    includeLastInjection ? buildLastInjectionContextText(characterId) : Promise.resolve(""),
+  ]);
   const systemPrompt = buildSystemPrompt({
     characterName,
     userName,
@@ -224,20 +271,24 @@ export async function runPalaceAssistantTurn(params: {
     universalPreset: charCtx.universalPresetText,
     userPersona: charCtx.userPersona,
     coreMemory,
+    lastInjectionContext,
     today: dateString(0),
   });
 
   const conversation: Array<{ role: "system" | "user" | "assistant"; content: string }> = [
     { role: "system", content: systemPrompt },
-    ...history.slice(-12).map((m) => ({
-      role: (m.role === "user" ? "user" : "assistant") as "user" | "assistant",
-      content: m.content,
-    })),
+    ...history
+      .filter((m) => !m.isError)
+      .map((m) => ({
+        role: (m.role === "user" ? "user" : "assistant") as "user" | "assistant",
+        content: m.content,
+      })),
     { role: "user", content: userText },
   ];
 
   const MAX_TOOL_ROUNDS = 3;
   const nowIso = new Date().toISOString();
+  const steps: PalaceAssistantStep[] = [];
 
   for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
     const res = await simpleLLMCall(apiConfig, conversation, {
@@ -252,7 +303,7 @@ export async function runPalaceAssistantTurn(params: {
       kind: "tool_write",
       sourceLabel: `记忆助手(${round === 0 ? "首轮" : `工具轮${round}`})`,
       date: dateString(0),
-      prompt: lastPromptText.slice(-16000),
+      prompt: lastPromptText,
       response: res.content || res.error || "",
       model: apiConfig.defaultModel,
       usage: res.usage,
@@ -261,10 +312,10 @@ export async function runPalaceAssistantTurn(params: {
     });
 
     if (!res.content) {
-      return { ok: false, error: res.error || "记忆助手请求失败" };
+      return { ok: false, error: res.error || "记忆助手请求失败", steps };
     }
     if (res.wasTruncated) {
-      return { ok: false, error: "记忆助手返回疑似截断，请重试或精简提问" };
+      return { ok: false, error: "记忆助手返回疑似截断，请重试或精简提问", steps };
     }
 
     const parsed = parseJsonSafe<AssistantStepJson>(res.content);
@@ -278,6 +329,7 @@ export async function runPalaceAssistantTurn(params: {
           content: res.content.trim(),
           timestamp: nowIso,
           voice,
+          ...(steps.length > 0 ? { steps } : {}),
         },
       };
     }
@@ -296,6 +348,19 @@ export async function runPalaceAssistantTurn(params: {
           result: await executeReadOnlyTool(characterId, call),
         })),
       );
+      const stepCalls: PalaceAssistantStepCall[] = toolResults.map((tr) => ({
+        name: String(tr.name || "unknown"),
+        args: tr.args,
+        summary: summarizeToolResult(String(tr.name || ""), tr.result),
+      }));
+      const step: PalaceAssistantStep = {
+        round: round + 1,
+        thought: typeof parsed.thought === "string" && parsed.thought.trim() ? parsed.thought.trim() : undefined,
+        calls: stepCalls,
+      };
+      steps.push(step);
+      onStep?.(step);
+
       conversation.push({ role: "assistant", content: res.content });
       conversation.push({
         role: "user",
@@ -348,6 +413,7 @@ export async function runPalaceAssistantTurn(params: {
         content: (parsed.reply || parsed.thought || res.content).trim(),
         timestamp: nowIso,
         voice,
+        ...(steps.length > 0 ? { steps } : {}),
         ...(referencedItems.length > 0 ? { referencedItems } : {}),
         ...(chatExcerpts.length > 0 ? { chatExcerpts } : {}),
         ...(proposals.length > 0 ? { proposals } : {}),
@@ -355,5 +421,5 @@ export async function runPalaceAssistantTurn(params: {
     };
   }
 
-  return { ok: false, error: "工具查询步数超出上限，请缩小问题范围再试" };
+  return { ok: false, error: "工具查询步数超出上限，请缩小问题范围再试", steps };
 }

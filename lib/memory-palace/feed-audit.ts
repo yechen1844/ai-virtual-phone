@@ -9,7 +9,6 @@ registerDynamicPrefix(AUDIT_KEY);
 
 const MAX_ENTRIES = 60;
 const MAX_SERIALIZED_CHARS = 2 * 1024 * 1024;
-const MAX_RESPONSE_CHARS = 8000;
 
 let memoryCache: PalaceFeedAuditEntry[] | null = null;
 const entryLengthCache = new WeakMap<PalaceFeedAuditEntry, number>();
@@ -45,7 +44,7 @@ function save(entries: PalaceFeedAuditEntry[]): void {
   for (let i = entries.length - 1; i >= 0; i -= 1) {
     const e = entries[i];
     const len = getEntryLength(e);
-    if (picked.length >= MAX_ENTRIES || chars + len > MAX_SERIALIZED_CHARS) break;
+    if (picked.length > 0 && (picked.length >= MAX_ENTRIES || chars + len > MAX_SERIALIZED_CHARS)) break;
     picked.push(e);
     chars += len;
   }
@@ -62,13 +61,8 @@ export function pushPalaceFeedAudit(
   entry: Omit<PalaceFeedAuditEntry, "id" | "timestamp">,
 ): void {
   const entries = load();
-  const trimmedResponse =
-    entry.response.length <= MAX_RESPONSE_CHARS
-      ? entry.response
-      : `${entry.response.slice(0, MAX_RESPONSE_CHARS)}\n…[截断：原文共 ${entry.response.length} 字符]`;
   entries.push({
     ...entry,
-    response: trimmedResponse,
     id: `paudit_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
     timestamp: new Date().toISOString(),
   });
