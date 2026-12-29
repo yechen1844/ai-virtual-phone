@@ -87,17 +87,68 @@ const MAX_SINGLE_CACHED_ASSET_CHARS = 2 * 1024 * 1024;
 const _assetUrlCache = new Map<string, string>();
 let _assetUrlCacheChars = 0;
 
+// 轻量 ObjectURL 缓存：blob: URL 仅 ~60 字符，不占 JS 堆里的 base64 字符串内存，
+// 大动图（GIF）也能常驻缓存，避免滑出/重开面板反复读 IndexedDB 和重新 base64 解码。
+const _assetObjectUrlCache = new Map<string, string>();
+
+function dataUrlToBlobFast(dataUrl: string): Blob | null {
+  try {
+    const commaIdx = dataUrl.indexOf(",");
+    if (commaIdx < 0) return null;
+    const header = dataUrl.slice(0, commaIdx);
+    const mimeMatch = /^data:([^;,]+)/i.exec(header);
+    const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+    if (!/;base64/i.test(header)) {
+      return new Blob([decodeURIComponent(dataUrl.slice(commaIdx + 1))], { type: mimeType });
+    }
+    const binary = atob(dataUrl.slice(commaIdx + 1));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mimeType });
+  } catch {
+    return null;
+  }
+}
+
+function deleteCachedObjectUrl(id: string): void {
+  const prev = _assetObjectUrlCache.get(id);
+  if (prev === undefined) return;
+  _assetObjectUrlCache.delete(id);
+  try { URL.revokeObjectURL(prev); } catch { /* ignore */ }
+}
+
+function getOrCreateObjectUrl(id: string, dataUrl: string): string {
+  const existing = _assetObjectUrlCache.get(id);
+  if (existing !== undefined) return existing;
+  const blob = dataUrlToBlobFast(dataUrl);
+  if (!blob) return dataUrl;
+  const objUrl = URL.createObjectURL(blob);
+  _assetObjectUrlCache.set(id, objUrl);
+  return objUrl;
+}
+
+export function getCachedThemeAssetObjectUrl(id: string): string | undefined {
+  return id ? _assetObjectUrlCache.get(id) : undefined;
+}
+
 function deleteCachedAssetUrl(id: string): void {
   const prev = _assetUrlCache.get(id);
-  if (prev === undefined) return;
-  _assetUrlCache.delete(id);
-  _assetUrlCacheChars = Math.max(0, _assetUrlCacheChars - prev.length);
+  if (prev !== undefined) {
+    _assetUrlCache.delete(id);
+    _assetUrlCacheChars = Math.max(0, _assetUrlCacheChars - prev.length);
+  }
 }
 
 /** 清理主题与表情包图片内存缓存（导入/恢复/清理数据时调用）。 */
 export function invalidateThemeAssetCache(): void {
   _assetUrlCache.clear();
   _assetUrlCacheChars = 0;
+  _assetObjectUrlCache.forEach((url) => {
+    try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+  });
+  _assetObjectUrlCache.clear();
 }
 
 function setCachedAssetUrl(id: string, dataUrl: string): void {
@@ -305,6 +356,60 @@ export async function getThemeAssetDataUrl(id: string): Promise<string | null> {
   return record?.dataUrl ?? null;
 }
 
+export async function getThemeAssetObjectUrl(id: string): Promise<string | null> {
+  if (!id || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+    return getThemeAssetDataUrl(id);
+  }
+  const objCached = _assetObjectUrlCache.get(id);
+  if (objCached !== undefined) return objCached;
+  const dataUrl = await getThemeAssetDataUrl(id);
+  if (!dataUrl) return null;
+  return getOrCreateObjectUrl(id, dataUrl);
+}
+
+export async function getThemeAssetObjectUrlMap(ids: string[]): Promise<Record<string, string>> {
+  if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+    return getThemeAssetMap(ids);
+  }
+  const map: Record<string, string> = {};
+  const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
+  const missingIds: string[] = [];
+
+  for (const id of uniqueIds) {
+    const objCached = _assetObjectUrlCache.get(id);
+    if (objCached !== undefined) {
+      map[id] = objCached;
+      continue;
+    }
+    const dataCached = getCachedAssetUrl(id);
+    if (dataCached !== undefined) {
+      map[id] = getOrCreateObjectUrl(id, dataCached);
+      continue;
+    }
+    missingIds.push(id);
+  }
+  if (missingIds.length === 0) return map;
+
+  const database = await openThemeDb();
+  if (!database) return map;
+
+  const transaction = database.transaction(THEME_ASSET_STORE, "readonly");
+  const store = transaction.objectStore(THEME_ASSET_STORE);
+  const rows = await Promise.all(
+    missingIds.map((id) => runRequest(store.get(id)).catch(() => undefined)),
+  );
+  await runTransactionDone(transaction).catch(() => {});
+
+  rows.forEach((raw) => {
+    const row = raw as ThemeAssetRecord | undefined;
+    if (!row?.dataUrl) return;
+    map[row.id] = getOrCreateObjectUrl(row.id, row.dataUrl);
+    // 仍仅把中小图放入 base64 缓存；大图仅保留轻量 blob: ObjectURL
+    setCachedAssetUrl(row.id, row.dataUrl);
+  });
+  return map;
+}
+
 export async function getThemeAssetMap(ids: string[]): Promise<Record<string, string>> {
   const map: Record<string, string> = {};
   const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
@@ -396,6 +501,7 @@ export async function deleteThemeAsset(id: string): Promise<void> {
   transaction.objectStore(THEME_ASSET_STORE).delete(id);
   await runTransactionDone(transaction);
   deleteCachedAssetUrl(id);
+  deleteCachedObjectUrl(id);
 }
 
 export async function saveThemeAssetFromBlob(

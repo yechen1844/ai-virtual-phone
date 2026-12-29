@@ -905,7 +905,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
     onSendText: (text: string, options?: { autoReply?: boolean }) => boolean;
     onStopGeneration: () => void;
     onTriggerAIResponse: () => void;
-	onSendSticker: (name: string, url?: string) => void;
+	onSendSticker: (name: string, url?: string, assetId?: string) => void;
 }>(function ChatTextInputBar({
     characterName,
     characterId,
@@ -1074,8 +1074,8 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
                 <StickerSearchSuggest
                     query={inputText}
                     characterIds={suggestCharacterIds}
-                    onSend={(name, url) => {
-                        onSendSticker(name, url);
+                    onSend={(name, url, assetId) => {
+                        onSendSticker(name, url, assetId);
                         setInputText("");
                         resetTextareaHeight();
                     }}
@@ -7092,7 +7092,15 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                 onSendText={handleSendText}
                 onStopGeneration={clearStuckGeneration}
                 onTriggerAIResponse={triggerAIResponse}
-                onSendSticker={(name, url) => { setShowStickerPanel(false); sendRichMessage("sticker", { label: name, stickerUrl: url }); }}
+                onSendSticker={(name, url, assetId) => {
+                    setShowStickerPanel(false);
+                    const safeUrl = url && !url.startsWith("data:") && !url.startsWith("blob:") ? url : undefined;
+                    sendRichMessage("sticker", {
+                        label: name,
+                        ...(safeUrl ? { stickerUrl: safeUrl } : {}),
+                        ...(assetId ? { stickerAssetId: assetId } : {}),
+                    });
+                }}
             />
             ))}
 

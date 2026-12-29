@@ -8,6 +8,9 @@ import {
     deleteThemeAsset,
     getThemeAssetDataUrl,
     getThemeAssetMap,
+    getThemeAssetObjectUrl,
+    getThemeAssetObjectUrlMap,
+    getCachedThemeAssetObjectUrl,
     isAnimatedImageBlob,
     checkAnimatedAssetSize,
 } from "./theme-storage";
@@ -62,6 +65,7 @@ let _assignmentsCache: AssignmentMap | null = null;
 export function invalidateStickerCaches(): void {
     _packsCache = null;
     _assignmentsCache = null;
+    emitStickerPacksUpdated();
 }
 
 function clonePacks(packs: StickerPack[]): StickerPack[] {
@@ -464,6 +468,48 @@ export async function resolveStickerForVision(params: {
         ...(resolvedUrl ? { url: resolvedUrl } : {}),
         ...(matched.visionMode ? { visionMode: matched.visionMode } : {}),
     };
+}
+
+/** Resolve a single sticker's lightweight blob: ObjectURL (for UI rendering). */
+export async function resolveCustomStickerObjectUrl(assetId: string): Promise<string | null> {
+    return getThemeAssetObjectUrl(assetId);
+}
+
+export function getCachedCustomStickerObjectUrl(assetId: string): string | undefined {
+    return getCachedThemeAssetObjectUrl(assetId);
+}
+
+/** Resolve all custom sticker URLs for a character as lightweight blob: ObjectURLs (for UI rendering). */
+export async function resolveCustomStickerObjectUrlMap(characterId: string): Promise<Record<string, string>> {
+    const stickers = loadCustomStickers(characterId);
+    if (stickers.length === 0) return {};
+    const assetIds = stickers.filter(s => s.assetId).map(s => s.assetId);
+    const assetMap = assetIds.length > 0 ? await getThemeAssetObjectUrlMap(assetIds) : {};
+    const result: Record<string, string> = {};
+    for (const s of stickers) {
+        if (s.externalUrl) {
+            result[s.name] = s.externalUrl;
+        } else if (assetMap[s.assetId]) {
+            result[s.name] = assetMap[s.assetId];
+        }
+    }
+    return result;
+}
+
+/** Resolve all sticker URLs for a pack as lightweight blob: ObjectURLs (for UI rendering). */
+export async function resolvePackStickerObjectUrlMap(pack: StickerPack): Promise<Record<string, string>> {
+    if (pack.stickers.length === 0) return {};
+    const assetIds = pack.stickers.filter(s => s.assetId).map(s => s.assetId);
+    const assetMap = assetIds.length > 0 ? await getThemeAssetObjectUrlMap(assetIds) : {};
+    const result: Record<string, string> = {};
+    for (const s of pack.stickers) {
+        if (s.externalUrl) {
+            result[s.name] = s.externalUrl;
+        } else if (assetMap[s.assetId]) {
+            result[s.name] = assetMap[s.assetId];
+        }
+    }
+    return result;
 }
 
 /** Resolve a single sticker's image URL from IndexedDB. */

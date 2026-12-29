@@ -80,6 +80,7 @@ import { fetchXhsImageAsDataUrl } from "./xhs-lite/client";
 import {
     getCustomStickerNames,
     getCustomStickerExample,
+    resolveCustomStickerUrl,
     resolveStickerForVision,
 } from "./custom-sticker-storage";
 import { formatCustomAppChatDirectivesForPrompt } from "./custom-app-chat-directives";
@@ -318,7 +319,11 @@ export async function prepareVisionPromptImageMessage(
 ): Promise<void> {
     if (msg.mediaType === "sticker") {
         if (msg.role !== "user") return;
-        const stickerUrl = msg.mediaData?.stickerUrl?.trim();
+        let stickerUrl = msg.mediaData?.stickerUrl?.trim() || "";
+        const stickerAssetId = msg.mediaData?.stickerAssetId?.trim();
+        if (!stickerUrl && stickerAssetId) {
+            stickerUrl = (await resolveCustomStickerUrl(stickerAssetId).catch(() => null)) || "";
+        }
         if (!stickerUrl) return;
         const resolvedMeta = options?.characterIds?.length
             ? await resolveStickerForVision({
@@ -367,7 +372,7 @@ export async function prepareVisionPromptImageMessage(
 
 function isVisionPromptImageMessage(msg: ChatMessage): boolean {
     return msg.mediaType === "image"
-        || (msg.role === "user" && msg.mediaType === "sticker" && Boolean(msg.mediaData?.stickerUrl))
+        || (msg.role === "user" && msg.mediaType === "sticker" && Boolean(msg.mediaData?.stickerUrl || msg.mediaData?.stickerAssetId))
         || (msg.mediaType === "media_file" && msg.mediaData?.fileType === "image");
     // 注意：xiaohongshu_note_share 的多图注入不走这里——它不使用 mediaUrl，
     // 在 llm-prompt-assembler 组装块时单独处理，从而不受 visionImagePromptLimit 裁剪。
@@ -375,7 +380,7 @@ function isVisionPromptImageMessage(msg: ChatMessage): boolean {
 
 function hasVisionPromptImageData(msg: ChatMessage): boolean {
     return msg.mediaType === "sticker"
-        ? Boolean(msg.mediaData?.stickerUrl)
+        ? Boolean(msg.mediaData?.stickerUrl || msg.mediaData?.stickerAssetId)
         : Boolean(msg.mediaUrl);
 }
 
@@ -386,6 +391,7 @@ function stripVisionPromptImageData(msg: ChatMessage): ChatMessage {
             mediaData: {
                 ...(msg.mediaData ?? {}),
                 stickerUrl: undefined,
+                stickerAssetId: undefined,
             },
         };
     }

@@ -139,7 +139,8 @@ export type ChatMessage = {
         quoteMessageId?: string;  // 引用消息 ID
         quotePreview?: string;    // 引用消息预览文本
         quoteRole?: ChatMessageRole; // 引用消息的 role
-        stickerUrl?: string;      // 表情包图片路径
+        stickerUrl?: string;      // 表情包图片路径（外链或历史消息）
+        stickerAssetId?: string;  // 本地自定义表情包资产 ID（避免把几 MB base64 写进聊天记录）
         stickerVisionMode?: "static" | "storyboard"; // 手动指定的表情视觉模式
         stickerStoryboardFrames?: number; // 仅提示词组装临时使用：GIF 拆帧拼图格数
         diceFace?: number;        // 骰子点数（1-6），气泡翻滚后定格并与全屏动效一致

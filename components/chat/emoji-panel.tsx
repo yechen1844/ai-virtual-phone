@@ -1,7 +1,12 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { loadStickerPacksForCharacters, resolvePackStickerMap, type StickerPack } from "@/lib/custom-sticker-storage";
+import {
+    STICKER_PACKS_UPDATED_EVENT,
+    loadStickerPacksForCharacters,
+    resolvePackStickerObjectUrlMap,
+    type StickerPack,
+} from "@/lib/custom-sticker-storage";
 import { BUILTIN_SCREEN_EFFECTS, loadBuiltinScreenEffectSettings } from "@/lib/chat-screen-effects";
 
 // ── Emoji categories ─────────────────────────────
@@ -129,56 +134,76 @@ export function EmojiPanel({ onSelect, onEffectSend }: EmojiPanelProps) {
 
 // ── Sticker Panel ─────────────────────────────
 
+const _panelPackUrlCache = new Map<string, Record<string, string>>();
+let _panelCacheListenerBound = false;
+
+function ensurePanelCacheListener(): void {
+    if (_panelCacheListenerBound || typeof window === "undefined") return;
+    _panelCacheListenerBound = true;
+    window.addEventListener(STICKER_PACKS_UPDATED_EVENT, () => {
+        _panelPackUrlCache.clear();
+    });
+}
+
 interface StickerPanelProps {
-    onSend: (name: string, stickerUrl?: string) => void;
+    onSend: (name: string, stickerUrl?: string, stickerAssetId?: string) => void;
     characterId?: string;
     characterIds?: string[];
 }
 
 export function StickerPanel({ onSend, characterId, characterIds }: StickerPanelProps) {
+    ensurePanelCacheListener();
     const [stickerPacks, setStickerPacks] = useState<StickerPack[]>([]);
     const [activePackId, setActivePackId] = useState<string | null>(null);
-    const [packUrlMap, setPackUrlMap] = useState<Record<string, string>>({});
+    const [packUrlMap, setPackUrlMap] = useState<Record<string, Record<string, string>>>({});
+    const [cacheRev, setCacheRev] = useState(0);
 
     const charKey = (characterIds && characterIds.length > 0 ? characterIds : characterId ? [characterId] : [])
         .filter(Boolean)
         .join("\u0000");
-    const [loadedPackIds, setLoadedPackIds] = useState<Record<string, boolean>>({});
+
+    useEffect(() => {
+        const onUpdated = () => {
+            setPackUrlMap({});
+            setCacheRev(r => r + 1);
+        };
+        window.addEventListener(STICKER_PACKS_UPDATED_EVENT, onUpdated);
+        return () => window.removeEventListener(STICKER_PACKS_UPDATED_EVENT, onUpdated);
+    }, []);
 
     useEffect(() => {
         const ids = charKey ? charKey.split("\u0000") : [];
         if (ids.length === 0) {
             setStickerPacks([]);
             setActivePackId(null);
-            setPackUrlMap({});
-            setLoadedPackIds({});
             return;
         }
         const packs = loadStickerPacksForCharacters(ids).filter(pack => pack.stickers.length > 0);
         setStickerPacks(packs);
         setActivePackId(prev => (prev && packs.some(pack => pack.id === prev) ? prev : packs[0]?.id ?? null));
-    }, [charKey]);
+    }, [charKey, cacheRev]);
 
     const activePack = stickerPacks.find(pack => pack.id === activePackId) ?? stickerPacks[0] ?? null;
 
-    // 按需加载：仅读取当前选中图集的图片，避免一打开面板就把角色绑定的全部图集一次性全读出来
+    // 按需加载：优先读模块级 ObjectURL 缓存，开关面板零重读 IndexedDB
     useEffect(() => {
-        if (!activePack || loadedPackIds[activePack.id]) return;
+        if (!activePack) return;
+        const cached = _panelPackUrlCache.get(activePack.id);
+        if (cached) {
+            setPackUrlMap(prev => (prev[activePack.id] ? prev : { ...prev, [activePack.id]: cached }));
+            return;
+        }
         let cancelled = false;
         const targetPack = activePack;
-        resolvePackStickerMap(targetPack).then(map => {
+        resolvePackStickerObjectUrlMap(targetPack).then(map => {
             if (cancelled) return;
-            setPackUrlMap(prev => {
-                const next = { ...prev };
-                for (const [name, url] of Object.entries(map)) {
-                    next[`${targetPack.id}:${name}`] = url;
-                }
-                return next;
-            });
-            setLoadedPackIds(prev => (prev[targetPack.id] ? prev : { ...prev, [targetPack.id]: true }));
+            _panelPackUrlCache.set(targetPack.id, map);
+            setPackUrlMap(prev => ({ ...prev, [targetPack.id]: map }));
         });
         return () => { cancelled = true; };
-    }, [activePack, loadedPackIds]);
+    }, [activePack, cacheRev]);
+
+    const activeUrls = activePack ? (packUrlMap[activePack.id] ?? _panelPackUrlCache.get(activePack.id)) : undefined;
 
     return (
         <div className="h-[220px] flex flex-col">
@@ -203,11 +228,11 @@ export function StickerPanel({ onSend, characterId, characterIds }: StickerPanel
                     </div>
                 )}
                 {activePack?.stickers.map(sticker => {
-                    const url = packUrlMap[`${activePack.id}:${sticker.name}`] || sticker.externalUrl;
+                    const url = activeUrls?.[sticker.name] || sticker.externalUrl;
                     return (
                         <button
                             key={`${activePack.id}:${sticker.id}`}
-                            onClick={() => onSend(sticker.name, url)}
+                            onClick={() => onSend(sticker.name, sticker.externalUrl || undefined, !sticker.externalUrl && sticker.assetId ? sticker.assetId : undefined)}
                             title={sticker.name}
                             className="border-none bg-transparent cursor-pointer p-1 rounded-lg flex flex-col items-center justify-start gap-0.5 min-h-[62px] min-w-0 overflow-hidden"
                         >

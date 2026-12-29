@@ -2568,6 +2568,10 @@ async function buildMessageBubbleForPet(msg: ChatMessage, characterId?: string):
     if (msg.mediaType === "sticker") {
         const directUrl = (msg.mediaData?.stickerUrl || msg.mediaUrl || "").trim();
         let resolvedUrl = directUrl ? await resolvePetImageUrl(directUrl) : "";
+        if (!resolvedUrl && msg.mediaData?.stickerAssetId) {
+            const assetData = await resolveCustomStickerUrl(msg.mediaData.stickerAssetId).catch(() => null);
+            if (assetData) resolvedUrl = assetData;
+        }
         let emoji = "";
         const label = (msg.mediaData?.label || "").trim();
 

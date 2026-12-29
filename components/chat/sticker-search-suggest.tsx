@@ -9,14 +9,18 @@ import { STICKER_PACKS } from "@/lib/sticker-data";
 import {
   STICKER_PACKS_UPDATED_EVENT,
   loadStickerPacksForCharacters,
-  resolvePackStickerMap,
+  resolvePackStickerObjectUrlMap,
 } from "@/lib/custom-sticker-storage";
 
 export type StickerSearchItem = {
   key: string;
   name: string;
-  /** 自定义贴纸解析出的图片地址（dataUrl / externalUrl） */
+  /** 仅预览展示用的轻量 URL（blob: ObjectURL / externalUrl） */
   url?: string;
+  /** 外链贴纸原始地址（发消息时直接写入 stickerUrl） */
+  externalUrl?: string;
+  /** 本地自定义贴纸资产 ID（发消息时写入 stickerAssetId，避免把 base64 塞进聊天记录） */
+  assetId?: string;
   /** 内置表情的 emoji 兜底显示 */
   emoji?: string;
 };
@@ -26,8 +30,8 @@ type StickerSearchSuggestProps = {
   query: string;
   /** 会话相关的角色 id（单聊=[contactId]，群聊=participantIds） */
   characterIds: string[];
-  /** 发送：与 ChatTextInputBar 的 onSendSticker 一致（name, url?） */
-  onSend: (name: string, url?: string) => void;
+  /** 发送：与 ChatTextInputBar 的 onSendSticker 一致（name, url?, assetId?） */
+  onSend: (name: string, url?: string, assetId?: string) => void;
   /** 关闭联想（发送后 / ESC / 失焦由父组件控制，这里只负责发送后收起） */
   onClose: () => void;
 };
@@ -57,7 +61,7 @@ function loadCustomStickerItems(cacheKey: string, characterIds: string[]): Promi
     const packs = loadStickerPacksForCharacters(characterIds).filter((pack) => pack.stickers.length > 0);
     const urlByName: Record<string, string> = {};
     for (const pack of packs) {
-      const map = await resolvePackStickerMap(pack);
+      const map = await resolvePackStickerObjectUrlMap(pack);
       for (const [name, url] of Object.entries(map)) {
         if (url) urlByName[name] = url;
       }
@@ -65,7 +69,13 @@ function loadCustomStickerItems(cacheKey: string, characterIds: string[]): Promi
     const items: StickerSearchItem[] = [];
     for (const pack of packs) {
       for (const sticker of pack.stickers) {
-        items.push({ key: `custom:${pack.id}:${sticker.id}`, name: sticker.name, url: urlByName[sticker.name] });
+        items.push({
+          key: `custom:${pack.id}:${sticker.id}`,
+          name: sticker.name,
+          url: urlByName[sticker.name],
+          externalUrl: sticker.externalUrl || undefined,
+          assetId: !sticker.externalUrl && sticker.assetId ? sticker.assetId : undefined,
+        });
       }
     }
     if (promise && customItemsInFlight.get(cacheKey) === promise) {
@@ -183,7 +193,7 @@ export function StickerSearchSuggest({ query, characterIds, onSend, onClose }: S
             key={item.key}
             type="button"
             onClick={() => {
-              onSend(item.name, item.url);
+              onSend(item.name, item.externalUrl, item.assetId);
               onClose();
             }}
             className="shrink-0 flex flex-col items-center gap-1 px-2.5 py-2 rounded-xl bg-transparent border-none cursor-pointer transition-transform active:scale-95"
