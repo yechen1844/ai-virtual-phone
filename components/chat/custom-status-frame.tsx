@@ -4,9 +4,33 @@
 // AI 的 [状态栏] 壳内原文通过 window.STATUS_RAW（JS 取用）与 {{RAW}}（模板直插，已转义）注入。
 // 高度自适应桥与剧场画布同款；allow-scripts 无 same-origin，碰不到宿主页面与数据。
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 
 const FRAME_MIN_HEIGHT = 36;
+const FRAME_MAX_HEIGHT = 1200;
+const HEIGHT_CACHE_MAX = 200;
+const frameHeightCache = new Map<string, number>();
+
+function hashString(str: string): string {
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i += 1) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(36);
+}
+
+function getFrameCacheKey(html: string, raw: string): string {
+    return `${html.length}:${hashString(html)}_${raw.length}:${hashString(raw)}`;
+}
+
+function setCachedHeight(key: string, height: number): void {
+    if (frameHeightCache.size >= HEIGHT_CACHE_MAX && !frameHeightCache.has(key)) {
+        const oldest = frameHeightCache.keys().next().value;
+        if (oldest !== undefined) frameHeightCache.delete(oldest);
+    }
+    frameHeightCache.set(key, height);
+}
 
 function escapeHtmlText(value: string): string {
     return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -23,10 +47,16 @@ function buildSrcDoc(html: string, raw: string, frameId: string): string {
         : inject + base;
 }
 
-export function CustomStatusFrame({ html, raw }: { html: string; raw: string }) {
+export const CustomStatusFrame = memo(function CustomStatusFrame({ html, raw }: { html: string; raw: string }) {
     const iframeRef = useRef<HTMLIFrameElement | null>(null);
+    const cacheKey = useMemo(() => getFrameCacheKey(html, raw), [html, raw]);
     const [frameId] = useState(() => `csf_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
-    const [height, setHeight] = useState(FRAME_MIN_HEIGHT);
+    const [height, setHeight] = useState(() => frameHeightCache.get(cacheKey) ?? FRAME_MIN_HEIGHT);
+
+    useEffect(() => {
+        const cached = frameHeightCache.get(cacheKey);
+        if (cached !== undefined) setHeight(cached);
+    }, [cacheKey]);
 
     const srcDoc = useMemo(() => {
         const doc = buildSrcDoc(html, raw, frameId);
@@ -52,11 +82,14 @@ export function CustomStatusFrame({ html, raw }: { html: string; raw: string }) 
             const data = event.data as Record<string, unknown> | null;
             if (!data || data.source !== "chat-status-frame" || data.type !== "resize" || data.id !== frameId) return;
             const next = Number(data.height);
-            if (Number.isFinite(next)) setHeight(Math.min(Math.max(next, FRAME_MIN_HEIGHT), 1200));
+            if (!Number.isFinite(next)) return;
+            const clamped = Math.min(Math.max(next, FRAME_MIN_HEIGHT), FRAME_MAX_HEIGHT);
+            setCachedHeight(cacheKey, clamped);
+            setHeight(clamped);
         };
         window.addEventListener("message", handleMessage);
         return () => window.removeEventListener("message", handleMessage);
-    }, [frameId]);
+    }, [frameId, cacheKey]);
 
     return (
         <iframe
@@ -68,4 +101,4 @@ export function CustomStatusFrame({ html, raw }: { html: string; raw: string }) 
             style={{ width: "100%", height, border: 0, display: "block", background: "transparent" }}
         />
     );
-}
+});

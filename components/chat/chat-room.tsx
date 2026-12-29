@@ -17,7 +17,7 @@ import { StickerSearchSuggest } from "./sticker-search-suggest";
 import { StateValuesPanel } from "./state-values-panel";
 import { generateChatCompletion, generateOfflineChatCompletion, flattenCompletionResult, ChatEngineError } from "@/lib/chat-engine";
 import { formatOfflineTurnXml as formatOfflineTurnXmlShared, buildOfflinePromptHistory as buildOfflinePromptHistoryShared } from "@/lib/offline-prompt-builder";
-import { getStatusRegionConfig, isCustomStatusRegionActive } from "@/lib/chat-status-region";
+import { STATUS_REGION_UPDATED_EVENT, getStatusRegionConfig, isCustomStatusRegionActive, type StatusRegionConfig } from "@/lib/chat-status-region";
 import { CustomStatusFrame } from "@/components/chat/custom-status-frame";
 import { sendBrowserNotification } from "@/lib/browser-notification";
 import { dispatchChatMessageNotice } from "@/lib/chat-notification-events";
@@ -793,6 +793,87 @@ function normalizeCustomPanelHeight(value: unknown): string | undefined {
     return undefined;
 }
 
+const ExpandedMessagePanels = memo(function ExpandedMessagePanels({
+    msg,
+    renderMsg,
+    displayProjected,
+    cardStateValues,
+    statusRegionCfg,
+    statusRegionRev,
+    renderDisplayText,
+    defaultTranslationExpanded,
+    signer,
+}: {
+    msg: ChatMessage;
+    renderMsg: ChatMessage;
+    displayProjected: boolean;
+    cardStateValues: StateValue[] | undefined;
+    statusRegionCfg: StatusRegionConfig;
+    statusRegionRev: number;
+    renderDisplayText: (text: string, placement: 1 | 2 | 5 | 6, isOffline?: boolean) => string;
+    defaultTranslationExpanded: boolean;
+    signer: string;
+}) {
+    const customRenderHtml = useMemo(() => {
+        if (!renderMsg.statusPanel || msg.statusRegionMode !== "custom") return "";
+        const cfg = msg.statusRegionSessionId
+            ? getStatusRegionConfig(msg.statusRegionSessionId)
+            : statusRegionCfg;
+        return cfg.renderHtml.trim() ? cfg.renderHtml : "";
+    }, [renderMsg.statusPanel, msg.statusRegionMode, msg.statusRegionSessionId, statusRegionCfg, statusRegionRev]);
+
+    const statusPanelText = useMemo(() => {
+        if (!renderMsg.statusPanel || customRenderHtml) return "";
+        return displayProjected ? renderMsg.statusPanel : renderDisplayText(renderMsg.statusPanel, 6, false);
+    }, [renderMsg.statusPanel, customRenderHtml, displayProjected, renderDisplayText]);
+
+    const innerMonologueText = useMemo(() => {
+        if (!renderMsg.innerMonologue) return "";
+        return displayProjected ? renderMsg.innerMonologue : renderDisplayText(renderMsg.innerMonologue, 6, false);
+    }, [renderMsg.innerMonologue, displayProjected, renderDisplayText]);
+
+    const showStatusBare = Boolean(
+        renderMsg.statusPanel || (!renderMsg.innerMonologue && cardStateValues && cardStateValues.length > 0),
+    );
+
+    return (
+        <>
+            {showStatusBare && (
+                <div className="chat-status-bare">
+                    {!renderMsg.innerMonologue && cardStateValues && cardStateValues.length > 0 && (
+                        <StateValuesPanel stateValues={cardStateValues} />
+                    )}
+                    {renderMsg.statusPanel && (
+                        customRenderHtml ? (
+                            <CustomStatusFrame html={customRenderHtml} raw={renderMsg.statusPanel} />
+                        ) : (
+                            <BilingualTextBlock text={statusPanelText} mode="markdown" defaultExpanded={defaultTranslationExpanded} />
+                        )
+                    )}
+                </div>
+            )}
+            {renderMsg.innerMonologue && (
+                <div className="chat-thought-card">
+                    <div className="chat-thought-tape-left" />
+                    <div className="chat-thought-tape-right" />
+                    <div className="chat-thought-title">
+                        💭 内心独白
+                    </div>
+                    {cardStateValues && cardStateValues.length > 0 && (
+                        <StateValuesPanel stateValues={cardStateValues} />
+                    )}
+                    <div className="chat-thought-body">
+                        <BilingualTextBlock text={innerMonologueText} mode="markdown" defaultExpanded={defaultTranslationExpanded} />
+                    </div>
+                    <div className="chat-thought-sig">
+                        — {signer}
+                    </div>
+                </div>
+            )}
+        </>
+    );
+});
+
 const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
     characterName: string;
     characterId: string;
@@ -860,6 +941,8 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
 }, ref) {
     const [inputText, setInputText] = useState("");
     const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+    const resizeRafRef = useRef(0);
+    const isComposingRef = useRef(false);
     // 表情包搜索联想：ESC/失焦置 true 隐藏，输入变化重新开启
     const [suggestClosed, setSuggestClosed] = useState(false);
     // 围观群/被禁言：输入与富媒体入口全部锁定，只留线下切换和生成按钮
@@ -872,9 +955,28 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
     const muteRemainingMs = muteUntilMs > muteNowTick ? muteUntilMs - muteNowTick : 0;
     const inputLocked = isSpectator || muteRemainingMs > 0;
 
-    const resetTextareaHeight = () => {
+    const scheduleTextareaResize = useCallback(() => {
+        if (resizeRafRef.current) cancelAnimationFrame(resizeRafRef.current);
+        resizeRafRef.current = requestAnimationFrame(() => {
+            resizeRafRef.current = 0;
+            const ta = textareaRef.current;
+            if (!ta) return;
+            ta.style.height = "auto";
+            ta.style.height = Math.min(ta.scrollHeight, 120) + "px";
+        });
+    }, []);
+
+    const resetTextareaHeight = useCallback(() => {
+        if (resizeRafRef.current) {
+            cancelAnimationFrame(resizeRafRef.current);
+            resizeRafRef.current = 0;
+        }
         if (textareaRef.current) textareaRef.current.style.height = "auto";
-    };
+    }, []);
+
+    useEffect(() => () => {
+        if (resizeRafRef.current) cancelAnimationFrame(resizeRafRef.current);
+    }, []);
 
     const appendText = useCallback((text: string, options?: { focus?: boolean }) => {
         setInputText(prev => prev + text);
@@ -984,11 +1086,19 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
                 ref={textareaRef}
                 rows={1}
                 value={inputText}
+                onCompositionStart={() => {
+                    isComposingRef.current = true;
+                }}
+                onCompositionEnd={() => {
+                    isComposingRef.current = false;
+                    scheduleTextareaResize();
+                }}
                 onChange={e => {
                     setInputText(e.target.value);
-                    setSuggestClosed(false);
-                    e.target.style.height = "auto";
-                    e.target.style.height = Math.min(e.target.scrollHeight, 120) + "px";
+                    setSuggestClosed(prev => (prev ? false : prev));
+                    if (!isComposingRef.current && !(e.nativeEvent as InputEvent).isComposing) {
+                        scheduleTextareaResize();
+                    }
                 }}
                 onFocus={(e) => {
                     if (panelOpen) {
@@ -4467,7 +4577,13 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
     // 线下 XML 构造与提示词查看器共用 lib/offline-prompt-builder（社区 #108），
     // 保证「预览 = 真实发出的提示词」；此处仅包一层稳定引用。
     // 自定义状态栏：custom 生效时新消息盖戳，折叠区改走用户渲染代码；旧消息按原生渲染
-    const statusRegionCfg = getStatusRegionConfig(session.id);
+    const [statusRegionRev, setStatusRegionRev] = useState(0);
+    useEffect(() => {
+        const onStatusRegionUpdated = () => setStatusRegionRev(r => r + 1);
+        window.addEventListener(STATUS_REGION_UPDATED_EVENT, onStatusRegionUpdated);
+        return () => window.removeEventListener(STATUS_REGION_UPDATED_EVENT, onStatusRegionUpdated);
+    }, []);
+    const statusRegionCfg = useMemo(() => getStatusRegionConfig(session.id), [session.id, statusRegionRev]);
     const customStatusActive = isCustomStatusRegionActive(statusRegionCfg);
     // 群聊逐个角色模式：每个角色用自己单聊会话的自定义状态栏；其他模式返回 undefined（沿用群会话配置）
     const resolveCharacterStatusRegionSessionId = useCallback((characterId?: string): string | undefined => {
@@ -6828,47 +6944,18 @@ export function ChatRoom({ session, onBack }: ChatRoomProps) {
                                 否则 [状态栏] 原文直接走 markdown/内联 HTML，让 AI 直出的卡片自己当外框）。
                                 状态值跟内心独白走（留在便利贴里）；这轮没有内心独白时便利贴不出现，
                                 数值裸放在状态栏上方。 */}
-                            {hasFoldedPanel && expandedMonologueId === msg.id
-                                && (renderMsg.statusPanel || (!renderMsg.innerMonologue && cardStateValues && cardStateValues.length > 0)) && (
-                                <div className="chat-status-bare">
-                                    {!renderMsg.innerMonologue && cardStateValues && cardStateValues.length > 0 && (
-                                        <StateValuesPanel stateValues={cardStateValues} />
-                                    )}
-                                    {renderMsg.statusPanel && (
-                                        msg.statusRegionMode === "custom"
-                                            && (msg.statusRegionSessionId ? getStatusRegionConfig(msg.statusRegionSessionId) : statusRegionCfg).renderHtml.trim() ? (
-                                            <CustomStatusFrame
-                                                html={(msg.statusRegionSessionId ? getStatusRegionConfig(msg.statusRegionSessionId) : statusRegionCfg).renderHtml}
-                                                raw={renderMsg.statusPanel}
-                                            />
-                                        ) : (
-                                            <BilingualTextBlock text={msg.displayProjected ? renderMsg.statusPanel : renderDisplayText(renderMsg.statusPanel, 6, false)} mode="markdown" defaultExpanded={session.collapseBilingualTranslation !== false ? false : true} />
-                                        )
-                                    )}
-                                </div>
-                            )}
-                            {/* Inner monologue card (sticky note / journal style) */}
-                            {hasFoldedPanel && expandedMonologueId === msg.id && renderMsg.innerMonologue && (
-                                <div className="chat-thought-card">
-                                    {/* Decorative washi tape */}
-                                    <div className="chat-thought-tape-left" />
-                                    <div className="chat-thought-tape-right" />
-                                    {/* Title */}
-                                    <div className="chat-thought-title">
-                                        💭 内心独白
-                                    </div>
-                                    {/* State values panel */}
-                                    {cardStateValues && cardStateValues.length > 0 && (
-                                        <StateValuesPanel stateValues={cardStateValues} />
-                                    )}
-                                    <div className="chat-thought-body">
-                                        <BilingualTextBlock text={msg.displayProjected ? renderMsg.innerMonologue : renderDisplayText(renderMsg.innerMonologue, 6, false)} mode="markdown" defaultExpanded={session.collapseBilingualTranslation !== false ? false : true} />
-                                    </div>
-                                    {/* Signature */}
-                                    <div className="chat-thought-sig">
-                                        — {session.isGroup ? (msg.senderName || "群成员") : (character?.name || "TA")}
-                                    </div>
-                                </div>
+                            {hasFoldedPanel && expandedMonologueId === msg.id && (
+                                <ExpandedMessagePanels
+                                    msg={msg}
+                                    renderMsg={renderMsg}
+                                    displayProjected={Boolean(msg.displayProjected)}
+                                    cardStateValues={cardStateValues}
+                                    statusRegionCfg={statusRegionCfg}
+                                    statusRegionRev={statusRegionRev}
+                                    renderDisplayText={renderDisplayText}
+                                    defaultTranslationExpanded={session.collapseBilingualTranslation !== false ? false : true}
+                                    signer={session.isGroup ? (msg.senderName || "群成员") : (character?.name || "TA")}
+                                />
                             )}
                         </div>
                     );

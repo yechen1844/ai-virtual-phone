@@ -53,8 +53,13 @@ export function loadKeyboardAutoSendConfig(): KeyboardAutoSendConfig {
     }
 }
 
+export const KEYBOARD_AUTO_SEND_UPDATED_EVENT = "float-keyboard-auto-send-updated";
+
 function saveConfig(config: KeyboardAutoSendConfig): void {
     try { localStorage.setItem(CONFIG_KEY, JSON.stringify(config)); } catch { /* ignore */ }
+    if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event(KEYBOARD_AUTO_SEND_UPDATED_EVENT));
+    }
 }
 
 /** 该会话是否开启了收起键盘自动触发（缺省关）。 */

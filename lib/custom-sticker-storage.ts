@@ -90,10 +90,18 @@ function readPacks(): StickerPack[] {
     } catch { return []; }
 }
 
+export const STICKER_PACKS_UPDATED_EVENT = "custom-sticker-packs-updated";
+
+function emitStickerPacksUpdated(): void {
+    if (typeof window === "undefined") return;
+    window.dispatchEvent(new Event(STICKER_PACKS_UPDATED_EVENT));
+}
+
 function writePacks(packs: StickerPack[]): void {
     if (typeof window === "undefined") return;
     _packsCache = clonePacks(packs);
     kvSet(PACKS_KEY, JSON.stringify(packs));
+    emitStickerPacksUpdated();
 }
 
 function readAssignments(): AssignmentMap {
@@ -111,6 +119,7 @@ function writeAssignments(map: AssignmentMap): void {
     if (typeof window === "undefined") return;
     _assignmentsCache = cloneAssignments(map);
     kvSet(ASSIGN_KEY, JSON.stringify(map));
+    emitStickerPacksUpdated();
 }
 
 // ── Pack CRUD ──

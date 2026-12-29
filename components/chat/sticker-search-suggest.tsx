@@ -6,7 +6,11 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { STICKER_PACKS } from "@/lib/sticker-data";
-import { loadStickerPacksForCharacters, resolvePackStickerMap } from "@/lib/custom-sticker-storage";
+import {
+  STICKER_PACKS_UPDATED_EVENT,
+  loadStickerPacksForCharacters,
+  resolvePackStickerMap,
+} from "@/lib/custom-sticker-storage";
 
 export type StickerSearchItem = {
   key: string;
@@ -31,7 +35,58 @@ type StickerSearchSuggestProps = {
 const DEBOUNCE_MS = 300;
 const MAX_RESULTS = 12;
 
+// 模块级缓存：避免每次打字重新挂载组件都扫一遍 IndexedDB 解析贴纸 URL。
+const customItemsCache = new Map<string, StickerSearchItem[]>();
+const customItemsInFlight = new Map<string, Promise<StickerSearchItem[]>>();
+let cacheListenerBound = false;
+
+function ensureCacheInvalidationListener(): void {
+  if (cacheListenerBound || typeof window === "undefined") return;
+  cacheListenerBound = true;
+  window.addEventListener(STICKER_PACKS_UPDATED_EVENT, () => {
+    customItemsCache.clear();
+    customItemsInFlight.clear();
+  });
+}
+
+function loadCustomStickerItems(cacheKey: string, characterIds: string[]): Promise<StickerSearchItem[]> {
+  const existing = customItemsInFlight.get(cacheKey);
+  if (existing) return existing;
+  let promise: Promise<StickerSearchItem[]> | null = null;
+  promise = (async () => {
+    const packs = loadStickerPacksForCharacters(characterIds).filter((pack) => pack.stickers.length > 0);
+    const urlByName: Record<string, string> = {};
+    for (const pack of packs) {
+      const map = await resolvePackStickerMap(pack);
+      for (const [name, url] of Object.entries(map)) {
+        if (url) urlByName[name] = url;
+      }
+    }
+    const items: StickerSearchItem[] = [];
+    for (const pack of packs) {
+      for (const sticker of pack.stickers) {
+        items.push({ key: `custom:${pack.id}:${sticker.id}`, name: sticker.name, url: urlByName[sticker.name] });
+      }
+    }
+    if (promise && customItemsInFlight.get(cacheKey) === promise) {
+      customItemsCache.set(cacheKey, items);
+      customItemsInFlight.delete(cacheKey);
+    }
+    return items;
+  })().catch((err) => {
+    if (promise && customItemsInFlight.get(cacheKey) === promise) {
+      customItemsInFlight.delete(cacheKey);
+    }
+    throw err;
+  });
+  customItemsInFlight.set(cacheKey, promise);
+  return promise;
+}
+
 export function StickerSearchSuggest({ query, characterIds, onSend, onClose }: StickerSearchSuggestProps) {
+  ensureCacheInvalidationListener();
+  const cacheKey = useMemo(() => [...characterIds].sort().join(","), [characterIds]);
+
   // ── 防抖：输入停止 300ms 后再匹配 ──
   const [debouncedQuery, setDebouncedQuery] = useState("");
   useEffect(() => {
@@ -39,36 +94,36 @@ export function StickerSearchSuggest({ query, characterIds, onSend, onClose }: S
     return () => window.clearTimeout(timer);
   }, [query]);
 
-  // ── 加载自定义贴纸（按会话角色绑定的包），解析出 name → url ──
-  const [customItems, setCustomItems] = useState<StickerSearchItem[]>([]);
+  // ── 加载自定义贴纸（按会话角色绑定的包），优先读取模块级缓存 ──
+  const [customItems, setCustomItems] = useState<StickerSearchItem[]>(() => customItemsCache.get(cacheKey) ?? []);
+  const [cacheRevision, setCacheRevision] = useState(0);
   const loadSeqRef = useRef(0);
+
   useEffect(() => {
+    const onUpdated = () => setCacheRevision((rev) => rev + 1);
+    window.addEventListener(STICKER_PACKS_UPDATED_EVENT, onUpdated);
+    return () => window.removeEventListener(STICKER_PACKS_UPDATED_EVENT, onUpdated);
+  }, []);
+
+  useEffect(() => {
+    const cached = customItemsCache.get(cacheKey);
+    if (cached) {
+      setCustomItems(cached);
+      return;
+    }
     const seq = ++loadSeqRef.current;
     let cancelled = false;
-    (async () => {
-      const packs = loadStickerPacksForCharacters(characterIds).filter((pack) => pack.stickers.length > 0);
-      const urlByName: Record<string, string> = {};
-      for (const pack of packs) {
-        const map = await resolvePackStickerMap(pack);
-        for (const [name, url] of Object.entries(map)) {
-          if (url) urlByName[name] = url;
+    loadCustomStickerItems(cacheKey, characterIds)
+      .then((items) => {
+        if (!cancelled && loadSeqRef.current === seq) {
+          setCustomItems(items);
         }
-      }
-      if (cancelled) return;
-      const items: StickerSearchItem[] = [];
-      for (const pack of packs) {
-        for (const sticker of pack.stickers) {
-          items.push({ key: `custom:${pack.id}:${sticker.id}`, name: sticker.name, url: urlByName[sticker.name] });
-        }
-      }
-      setCustomItems(items);
-    })();
+      })
+      .catch(() => { /* ignore */ });
     return () => {
       cancelled = true;
-      // 只清理最后一次加载，避免竞态时旧结果覆盖新结果
-      if (loadSeqRef.current === seq) setCustomItems([]);
     };
-  }, [characterIds]);
+  }, [cacheKey, characterIds, cacheRevision]);
 
   // ── 内置表情包（emoji 兜底） ──
   const builtinItems = useMemo<StickerSearchItem[]>(
@@ -120,8 +175,6 @@ export function StickerSearchSuggest({ query, characterIds, onSend, onClose }: S
           background: "color-mix(in srgb, var(--c-card) 96%, transparent)",
           border: "1px solid var(--c-card-border)",
           boxShadow: "0 8px 28px rgba(0,0,0,0.12)",
-          backdropFilter: "blur(16px)",
-          WebkitBackdropFilter: "blur(16px)",
           maxWidth: "100%",
         }}
       >
@@ -139,7 +192,7 @@ export function StickerSearchSuggest({ query, characterIds, onSend, onClose }: S
           >
             <span className="w-14 h-14 flex items-center justify-center overflow-hidden">
               {item.url ? (
-                <img src={item.url} alt={item.name} className="w-14 h-14 object-contain" draggable={false} />
+                <img src={item.url} alt={item.name} className="w-14 h-14 object-contain" draggable={false} loading="lazy" decoding="async" />
               ) : item.emoji ? (
                 <span className="text-[32px] leading-none">{item.emoji}</span>
               ) : (

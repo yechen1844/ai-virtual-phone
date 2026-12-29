@@ -22,9 +22,13 @@
 // 零侵入约定：所有判定都在这个文件里，聊天室只需一次调用；
 // 关掉配置开关后行为与原版完全一致。
 
-import { useCallback, useEffect, useRef, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { loadChatMessages } from "@/lib/chat-storage";
-import { getKeyboardAutoSendDebounceMs, isKeyboardAutoSendEnabled } from "@/lib/keyboard-auto-send-config";
+import {
+    KEYBOARD_AUTO_SEND_UPDATED_EVENT,
+    getKeyboardAutoSendDebounceMs,
+    isKeyboardAutoSendEnabled,
+} from "@/lib/keyboard-auto-send-config";
 
 const KEYBOARD_INSET_THRESHOLD = 80;
 const KEYBOARD_HEIGHT_CHANGE_THRESHOLD = 48;
@@ -58,6 +62,14 @@ export function useKeyboardDismissAutoSend(
 ): void {
     const optionsRef = useRef(options);
     optionsRef.current = options;
+
+    const [autoSendEnabled, setAutoSendEnabled] = useState(() => isKeyboardAutoSendEnabled(options.sessionId));
+    useEffect(() => {
+        const sync = () => setAutoSendEnabled(isKeyboardAutoSendEnabled(options.sessionId));
+        sync();
+        window.addEventListener(KEYBOARD_AUTO_SEND_UPDATED_EVENT, sync);
+        return () => window.removeEventListener(KEYBOARD_AUTO_SEND_UPDATED_EVENT, sync);
+    }, [options.sessionId]);
 
     const waitTimerRef = useRef(0);
     // 本次防抖窗口是「键盘藏了但焦点没离开输入框」的收起（iPad 收起箭头等）
@@ -149,9 +161,13 @@ export function useKeyboardDismissAutoSend(
     useEffect(() => () => cancelWait(), [cancelWait]);
 
     // 键盘开合检测：visualViewport 尺寸 + 输入框焦点推断。
-    // 事件（resize/scroll/focus）只当「醒来」信号，判定期间另有主动轮询兜底，
-    // 不依赖某一次 resize 是否如约而至。
+    // 仅在当前会话启用了「收起键盘自动触发回复」时才挂监听和 200ms 轮询，
+    // 避免默认关闭状态下每次打字聚焦都跑后台轮询。
     useEffect(() => {
+        if (!autoSendEnabled) {
+            cancelWait();
+            return;
+        }
         const viewport = window.visualViewport;
         const touchLike = window.matchMedia("(hover: none) and (pointer: coarse)").matches;
 
@@ -290,5 +306,5 @@ export function useKeyboardDismissAutoSend(
             document.removeEventListener("focusin", handleFocusIn);
             document.removeEventListener("focusout", handleFocusOut);
         };
-    }, [rootRef, cancelWait, scheduleWait]);
+    }, [rootRef, autoSendEnabled, cancelWait, scheduleWait]);
 }
