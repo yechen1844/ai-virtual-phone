@@ -1915,12 +1915,19 @@ const ROAM_TRAIL_SUBTOOLS: InternalToolDefinition[] = [
     },
     {
         name: "搜索轨迹",
-        description: "检索自己过往逛小红书留下的记录和念头。",
+        description: "检索你自己独立保存的小红书收藏夹、点赞列表、浏览过的帖子、分享记录与漫游念头（按关键词轻量相关性排序，支持翻页；与{{user}}自己在 App 手点的赞藏分开保存）。",
         parameterSchema: JSON.stringify({
             type: "object",
             properties: {
-                keyword: { type: "string", description: "可选：关键词" },
-                onlyThoughts: { type: "boolean", description: "可选：只看写过的念头" },
+                kind: {
+                    type: "string",
+                    enum: ["all", "favorite", "like", "detail", "share", "thought"],
+                    description: "筛选类型：all=全部轨迹（默认），favorite=我收藏过的帖子，like=我点赞过的帖子，detail=我点开看过的帖子，share=我分享过的帖子，thought=我写过的念头",
+                },
+                keyword: { type: "string", description: "可选：搜索关键词（命中标题、标签、念头或正文时按相关性排序）" },
+                page: { type: "number", description: "可选：页码，默认 1" },
+                pageSize: { type: "number", description: "可选：每页条数，默认 15" },
+                onlyThoughts: { type: "boolean", description: "可选：仅看念头（等价于 kind=thought）" },
             },
         }),
     },
@@ -1936,7 +1943,7 @@ export const ROAM_TRAIL_USAGE_GUIDE = [
     '- 分享小红书笔记：分享卡片到聊天框（填了 comment 会先发卡片再单独发出这句话，也可以配合「发主动消息」一起用）。示例：[执行动作:分享小红书笔记({"noteId":"xxx","comment":"看到这个想起你了"})]',
     '- 发主动消息：直接去聊天页面发一句话给{{user}}。示例：[执行动作:发主动消息({"content":"刚刷到一个挺有意思的东西"})]',
     '- 记录念头：把这次漫游后的念头写进漫游轨迹。示例：[执行动作:记录念头({"thought":"本来想找……结果看到……"})]',
-    '- 搜索轨迹：回看自己以前逛过的帖子和念头。示例：[执行动作:搜索轨迹({"keyword":"咖啡"})]',
+    '- 搜索轨迹：检索你自己的独立收藏夹、点赞列表、浏览过的帖子、分享记录与念头（支持 kind 筛选：all / favorite / like / detail / share / thought，关键词相关性排序，以及 page / pageSize 翻页；会返回 noteId 方便你重新点开或分享给{{user}}）。示例：[执行动作:搜索轨迹({"kind":"favorite","page":1})] 或 [执行动作:搜索轨迹({"kind":"like","keyword":"咖啡"})]',
     "",
     "提示：你完全按自己的想法来逛——想搜什么就搜什么，搜得不对可以换词重搜，想点开哪篇就点开哪篇，想赞藏或分享都可以；逛够了写下念头就行。",
 ].join("\n");

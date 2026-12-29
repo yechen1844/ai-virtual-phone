@@ -21,6 +21,7 @@ import {
     Settings,
     Sparkles,
     Square,
+    Star,
     Trash2,
 } from "lucide-react";
 import {
@@ -45,9 +46,12 @@ import {
     isVirtualXhsHiddenFromPartner,
     loadRoamTrailEntries,
     loadRoamTrailPrefs,
+    loadStarredRoamRunKeySet,
+    queryRoamSavedNotes,
     saveRoamTrailPrefs,
     setVirtualXhsHidden,
     setVirtualXhsHiddenFromPartner,
+    toggleRoamRunStarred,
     type RoamTrailActionKind,
     type RoamTrailEntry,
     type RoamTrailPrefs,
@@ -66,7 +70,8 @@ import {
 import { runXhsRoamSession } from "@/lib/xhs-roam-runner";
 
 type TabId = "trail" | "settings";
-type OriginFilter = "all" | "roam" | "chat";
+type OriginFilter = "all" | "roam" | "chat" | "starred" | "saved";
+type SavedKindFilter = "favorite" | "like" | "detail" | "share";
 
 /* 奶油手账风统一色板（无 backdrop-filter，保证滑动丝滑） */
 const JOURNAL = {
@@ -285,6 +290,8 @@ export function RoamTrailApp({
     const [prefs, setPrefs] = useState<RoamTrailPrefs>(loadRoamTrailPrefs);
     const [selectedCharId, setSelectedCharId] = useState<string>("");
     const [originFilter, setOriginFilter] = useState<OriginFilter>("all");
+    const [savedKindFilter, setSavedKindFilter] = useState<SavedKindFilter>("favorite");
+    const [savedPage, setSavedPage] = useState(1);
     const [searchText, setSearchText] = useState("");
     const [entriesVersion, setEntriesVersion] = useState(0);
     const [expandedRunKeys, setExpandedRunKeys] = useState<Record<string, boolean>>({});
@@ -380,12 +387,32 @@ export function RoamTrailApp({
             .sort((a, b) => (a.createdAtMs || Date.parse(a.createdAt)) - (b.createdAtMs || Date.parse(b.createdAt)));
     }, [allCharEntries, activeRunId]);
 
+    const starredRunKeys = useMemo<Set<string>>(() => {
+        void entriesVersion;
+        return loadStarredRoamRunKeySet();
+    }, [entriesVersion]);
+
+    const savedNotesResult = useMemo(() => {
+        void entriesVersion;
+        if (!selectedChar?.id || originFilter !== "saved") {
+            return { items: [], total: 0, page: 1, pageSize: 15, totalPages: 1 };
+        }
+        return queryRoamSavedNotes(selectedChar.id, {
+            kind: savedKindFilter,
+            keyword: searchText,
+            page: savedPage,
+            pageSize: 15,
+        });
+    }, [selectedChar?.id, originFilter, savedKindFilter, searchText, savedPage, entriesVersion]);
+
     const runCards = useMemo<RoamTrailRunCard[]>(() => {
-        if (!selectedChar?.id) return [];
+        if (!selectedChar?.id || originFilter === "saved") return [];
         let cards = groupRoamTrailRuns(
             activeRunId ? allCharEntries.filter(e => e.runId !== activeRunId) : allCharEntries,
         );
-        if (originFilter !== "all") {
+        if (originFilter === "starred") {
+            cards = cards.filter(c => starredRunKeys.has(c.runKey) || (c.runId ? starredRunKeys.has(c.runId) : false));
+        } else if (originFilter !== "all") {
             cards = cards.filter(c => c.origin === originFilter);
         }
         const kw = searchText.trim().toLowerCase();
@@ -399,7 +426,7 @@ export function RoamTrailApp({
             });
         }
         return cards;
-    }, [selectedChar?.id, allCharEntries, activeRunId, originFilter, searchText]);
+    }, [selectedChar?.id, allCharEntries, activeRunId, originFilter, searchText, starredRunKeys]);
 
     const updateXhsCfg = (patch: Partial<XhsLiteConfig>) => {
         const next = { ...xhsCfg, ...patch };
@@ -674,60 +701,209 @@ export function RoamTrailApp({
                         )}
 
                         {/* 筛选与搜索 */}
-                        <div className="flex items-center gap-2">
-                            <div className="flex shrink-0 gap-1 rounded-xl p-0.5 text-[11px]" style={{ backgroundColor: JOURNAL.softChip }}>
-                                {(["all", "roam", "chat"] as OriginFilter[]).map(key => (
+                        <div className="space-y-2">
+                            <div className="flex gap-1 overflow-x-auto rounded-xl p-0.5 text-[11px]" style={{ backgroundColor: JOURNAL.softChip }}>
+                                {(["all", "roam", "chat", "starred", "saved"] as OriginFilter[]).map(key => (
                                     <button
                                         key={key}
                                         type="button"
-                                        onClick={() => setOriginFilter(key)}
-                                        className="rounded-lg px-2.5 py-1"
+                                        onClick={() => {
+                                            setOriginFilter(key);
+                                            setSavedPage(1);
+                                        }}
+                                        className="shrink-0 rounded-lg px-2.5 py-1"
                                         style={originFilter === key
                                             ? { backgroundColor: JOURNAL.card, color: JOURNAL.ink, fontWeight: 500, boxShadow: "0 1px 3px rgba(130, 96, 76, 0.08)" }
                                             : { color: JOURNAL.inkMuted }}
                                     >
-                                        {key === "all" ? "全部" : key === "roam" ? "漫游" : "聊天时"}
+                                        {key === "all" ? "全部"
+                                            : key === "roam" ? "漫游"
+                                                : key === "chat" ? "聊天时"
+                                                    : key === "starred" ? "★ 收藏"
+                                                        : "赞藏夹"}
                                     </button>
                                 ))}
                             </div>
-                            <div className="relative min-w-0 flex-1">
-                                <Search size={12.5} className="absolute left-2.5 top-1/2 -translate-y-1/2" style={{ color: JOURNAL.inkFaint }} />
-                                <input
-                                    value={searchText}
-                                    onChange={(e) => setSearchText(e.target.value)}
-                                    placeholder="搜念头、关键词…"
-                                    className="w-full rounded-xl py-1.5 pl-7 pr-2.5 text-xs outline-none"
-                                    style={{
-                                        backgroundColor: JOURNAL.card,
-                                        color: JOURNAL.ink,
-                                        border: `1px solid ${JOURNAL.cardBorder}`,
-                                    }}
-                                />
-                            </div>
-                            {runCards.length > 0 && (
-                                <button
-                                    type="button"
-                                    onClick={handleClearChar}
-                                    className="shrink-0 rounded-xl p-1.5"
-                                    style={{ backgroundColor: JOURNAL.softChip, color: JOURNAL.inkMuted }}
-                                    title="清空当前角色轨迹"
-                                >
-                                    <Trash2 size={14} />
-                                </button>
+
+                            {originFilter === "saved" && (
+                                <div className="flex gap-1.5 overflow-x-auto pb-0.5 text-[11px]">
+                                    {(["favorite", "like", "detail", "share"] as SavedKindFilter[]).map(k => (
+                                        <button
+                                            key={k}
+                                            type="button"
+                                            onClick={() => {
+                                                setSavedKindFilter(k);
+                                                setSavedPage(1);
+                                            }}
+                                            className="shrink-0 rounded-full px-3 py-1"
+                                            style={savedKindFilter === k
+                                                ? { backgroundColor: JOURNAL.rose, color: "#ffffff", fontWeight: 500 }
+                                                : { backgroundColor: JOURNAL.card, color: JOURNAL.inkMuted, border: `1px solid ${JOURNAL.cardBorder}` }}
+                                        >
+                                            {k === "favorite" ? "已收藏" : k === "like" ? "已点赞" : k === "detail" ? "看过" : "分享过"}
+                                        </button>
+                                    ))}
+                                </div>
                             )}
+
+                            <div className="flex items-center gap-2">
+                                <div className="relative min-w-0 flex-1">
+                                    <Search size={12.5} className="absolute left-2.5 top-1/2 -translate-y-1/2" style={{ color: JOURNAL.inkFaint }} />
+                                    <input
+                                        value={searchText}
+                                        onChange={(e) => {
+                                            setSearchText(e.target.value);
+                                            setSavedPage(1);
+                                        }}
+                                        placeholder={originFilter === "saved" ? "搜标题、标签、作者（相关性排序）…" : "搜念头、关键词…"}
+                                        className="w-full rounded-xl py-1.5 pl-7 pr-2.5 text-xs outline-none"
+                                        style={{
+                                            backgroundColor: JOURNAL.card,
+                                            color: JOURNAL.ink,
+                                            border: `1px solid ${JOURNAL.cardBorder}`,
+                                        }}
+                                    />
+                                </div>
+                                {originFilter !== "saved" && runCards.length > 0 && (
+                                    <button
+                                        type="button"
+                                        onClick={handleClearChar}
+                                        className="shrink-0 rounded-xl p-1.5"
+                                        style={{ backgroundColor: JOURNAL.softChip, color: JOURNAL.inkMuted }}
+                                        title="清空当前角色轨迹"
+                                    >
+                                        <Trash2 size={14} />
+                                    </button>
+                                )}
+                            </div>
                         </div>
 
-                        {/* 历史漫游日记卡片 */}
-                        {runCards.length === 0 && !roaming ? (
+                        {/* 爱人独立的赞藏 / 浏览 / 分享夹 */}
+                        {originFilter === "saved" ? (
+                            savedNotesResult.total === 0 ? (
+                                <EmptyState
+                                    icon={Bookmark}
+                                    message={searchText.trim() ? "没有找到匹配的帖子，换个关键词试试。" : "这里只记录 TA 自己调工具操作过的帖子，与你自己在小红书 App 手点的分开保存。"}
+                                />
+                            ) : (
+                                <div className="space-y-2.5">
+                                    <div className="flex items-center justify-between px-1 text-[11px]" style={{ color: JOURNAL.inkFaint }}>
+                                        <span>共 {savedNotesResult.total} 篇 · 独立保存不会被浏览流水挤掉</span>
+                                        <span>第 {savedNotesResult.page}/{savedNotesResult.totalPages} 页</span>
+                                    </div>
+                                    {savedNotesResult.items.map(note => {
+                                        const timeMs = savedKindFilter === "like" ? (note.likedAtMs || note.updatedAtMs)
+                                            : savedKindFilter === "favorite" ? (note.favoritedAtMs || note.updatedAtMs)
+                                                : savedKindFilter === "detail" ? (note.viewedAtMs || note.updatedAtMs)
+                                                    : (note.sharedAtMs || note.updatedAtMs);
+                                        return (
+                                            <div
+                                                key={`${note.platform}_${note.noteId}`}
+                                                className="flex items-start gap-2.5 rounded-2xl p-3"
+                                                style={{
+                                                    backgroundColor: JOURNAL.card,
+                                                    border: `1px solid ${JOURNAL.cardBorder}`,
+                                                    boxShadow: JOURNAL.cardShadow,
+                                                }}
+                                            >
+                                                {note.coverUrl && (
+                                                    <img
+                                                        src={note.coverUrl}
+                                                        alt=""
+                                                        referrerPolicy="no-referrer"
+                                                        className="h-14 w-14 shrink-0 rounded-xl object-cover bg-black/5"
+                                                        style={{ border: "1px solid rgba(182, 148, 128, 0.14)" }}
+                                                    />
+                                                )}
+                                                <div className="min-w-0 flex-1">
+                                                    <div className="text-[12.5px] font-medium leading-snug" style={{ color: JOURNAL.ink }}>
+                                                        {note.title}
+                                                    </div>
+                                                    <div className="mt-0.5 truncate text-[10.5px]" style={{ color: JOURNAL.inkMuted }}>
+                                                        {note.author || "小红书用户"} · {formatShortTime(timeMs)}
+                                                    </div>
+                                                    {note.tags && note.tags.length > 0 && (
+                                                        <div className="mt-1 truncate text-[10px]" style={{ color: JOURNAL.inkFaint }}>
+                                                            {note.tags.slice(0, 4).map(t => `#${t}`).join(" ")}
+                                                        </div>
+                                                    )}
+                                                    <div className="mt-1.5 flex flex-wrap gap-1">
+                                                        {note.favorited && (
+                                                            <span className="rounded-full px-1.5 py-0.5 text-[9.5px]" style={{ backgroundColor: JOURNAL.roseBg, color: JOURNAL.roseDeep }}>已藏</span>
+                                                        )}
+                                                        {note.liked && (
+                                                            <span className="rounded-full px-1.5 py-0.5 text-[9.5px]" style={{ backgroundColor: JOURNAL.roseBg, color: JOURNAL.roseDeep }}>已赞</span>
+                                                        )}
+                                                        {note.shared && (
+                                                            <span className="rounded-full px-1.5 py-0.5 text-[9.5px]" style={{ backgroundColor: JOURNAL.sageBg, color: JOURNAL.sageText }}>已分享</span>
+                                                        )}
+                                                    </div>
+                                                </div>
+                                                <div className="flex shrink-0 flex-col items-end gap-1">
+                                                    {note.noteId && (
+                                                        <a
+                                                            href={buildXhsAppDeepLink(note.noteId)}
+                                                            className="rounded-lg px-2 py-0.5 text-[10.5px] font-medium"
+                                                            style={{ backgroundColor: JOURNAL.roseBg, color: JOURNAL.roseDeep }}
+                                                        >
+                                                            App
+                                                        </a>
+                                                    )}
+                                                    {note.noteUrl && (
+                                                        <a
+                                                            href={note.noteUrl}
+                                                            target="_blank"
+                                                            rel="noreferrer noopener"
+                                                            className="px-1 text-[10px]"
+                                                            style={{ color: JOURNAL.inkFaint }}
+                                                        >
+                                                            网页
+                                                        </a>
+                                                    )}
+                                                </div>
+                                            </div>
+                                        );
+                                    })}
+                                    {savedNotesResult.totalPages > 1 && (
+                                        <div className="flex items-center justify-center gap-3 pt-1">
+                                            <button
+                                                type="button"
+                                                disabled={savedNotesResult.page <= 1}
+                                                onClick={() => setSavedPage(p => Math.max(1, p - 1))}
+                                                className="rounded-full px-3.5 py-1 text-xs disabled:opacity-40"
+                                                style={{ backgroundColor: JOURNAL.card, border: `1px solid ${JOURNAL.cardBorder}`, color: JOURNAL.ink }}
+                                            >
+                                                上一页
+                                            </button>
+                                            <span className="text-xs" style={{ color: JOURNAL.inkMuted }}>
+                                                {savedNotesResult.page} / {savedNotesResult.totalPages}
+                                            </span>
+                                            <button
+                                                type="button"
+                                                disabled={savedNotesResult.page >= savedNotesResult.totalPages}
+                                                onClick={() => setSavedPage(p => Math.min(savedNotesResult.totalPages, p + 1))}
+                                                className="rounded-full px-3.5 py-1 text-xs disabled:opacity-40"
+                                                style={{ backgroundColor: JOURNAL.card, border: `1px solid ${JOURNAL.cardBorder}`, color: JOURNAL.ink }}
+                                            >
+                                                下一页
+                                            </button>
+                                        </div>
+                                    )}
+                                </div>
+                            )
+                        ) : runCards.length === 0 && !roaming ? (
                             <EmptyState
                                 icon={Feather}
-                                message="还没有漫游记录。点上方「去逛逛」，或在聊天里提到小红书，TA 逛过的帖子与念头会慢慢记在这里。"
+                                message={originFilter === "starred"
+                                    ? "还没有标星收藏的轨迹。点漫游卡片右上角的小星星即可永久收藏。"
+                                    : "还没有漫游记录。点上方「去逛逛」，或在聊天里提到小红书，TA 逛过的帖子与念头会慢慢记在这里。"}
                             />
                         ) : (
                             <div className="space-y-3.5">
                                 {runCards.map(card => {
                                     const actionSteps = card.steps.filter(s => s.kind !== "thought");
                                     const expanded = expandedRunKeys[card.runKey] ?? (card.origin === "roam" && actionSteps.length <= 6);
+                                    const isStarred = starredRunKeys.has(card.runKey) || (card.runId ? starredRunKeys.has(card.runId) : false);
                                     return (
                                         <div
                                             key={card.runKey}
@@ -753,15 +929,29 @@ export function RoamTrailApp({
                                                         {card.origin === "roam" ? "漫游" : "聊天时逛的"}
                                                     </span>
                                                 </div>
-                                                <button
-                                                    type="button"
-                                                    onClick={() => deleteRoamTrailRun(card.runId || card.steps[0].id)}
-                                                    className="rounded-lg p-1"
-                                                    style={{ color: JOURNAL.inkFaint }}
-                                                    title="删除这条记录"
-                                                >
-                                                    <Trash2 size={13} />
-                                                </button>
+                                                <div className="flex shrink-0 items-center gap-0.5">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                            const next = toggleRoamRunStarred(card.runKey);
+                                                            onNotice?.(next ? "已标星收藏这条轨迹（永久保留）" : "已取消标星收藏");
+                                                        }}
+                                                        className="rounded-lg p-1"
+                                                        style={{ color: isStarred ? "#d99a3a" : JOURNAL.inkFaint }}
+                                                        title={isStarred ? "取消收藏轨迹" : "收藏这条轨迹（永久保留）"}
+                                                    >
+                                                        <Star size={13.5} fill={isStarred ? "#d99a3a" : "none"} />
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => deleteRoamTrailRun(card.runId || card.steps[0].id)}
+                                                        className="rounded-lg p-1"
+                                                        style={{ color: JOURNAL.inkFaint }}
+                                                        title="删除这条记录"
+                                                    >
+                                                        <Trash2 size={13} />
+                                                    </button>
+                                                </div>
                                             </div>
 
                                             {/* 奶油便签：爱人写下的念头 */}

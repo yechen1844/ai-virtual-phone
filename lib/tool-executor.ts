@@ -28,7 +28,8 @@ import { loadChatSessions, pushChatMessage } from "./chat-storage";
 import {
     appendRoamTrailEntry,
     getRoamPlatformLabel,
-    searchRoamTrailEntries,
+    queryRoamSavedNotes,
+    searchRoamTrailEntriesPaged,
     type RoamTrailNoteRef,
     type RoamTrailOrigin,
 } from "./roam-trail-storage";
@@ -5732,18 +5733,65 @@ async function executeRoamTrailTool(call: ToolCall, context?: ToolExecutionConte
         if (!charId) return { name: call.name, success: false, error: "缺少角色信息，无法检索轨迹。" };
         const keyword = typeof args.keyword === "string" ? args.keyword.trim() : undefined;
         const onlyThoughts = args.onlyThoughts === true;
-        const entries = searchRoamTrailEntries(charId, { keyword, onlyThoughts });
-        if (entries.length === 0) {
+        const rawKind = typeof args.kind === "string" ? args.kind.trim() : "";
+        const kind = onlyThoughts
+            ? "thought"
+            : (rawKind === "like" || rawKind === "favorite" || rawKind === "detail" || rawKind === "share" || rawKind === "thought"
+                ? rawKind
+                : "all");
+        const page = typeof args.page === "number" && Number.isFinite(args.page) ? args.page : 1;
+        const pageSize = typeof args.pageSize === "number" && Number.isFinite(args.pageSize) ? args.pageSize : 15;
+
+        // 查「赞藏 / 看过 / 分享过」走独立的长期帖子库（不会被 500 条浏览流水挤掉）
+        if (kind === "like" || kind === "favorite" || kind === "detail" || kind === "share") {
+            const labelMap = { like: "点赞过的帖子", favorite: "收藏过的帖子", detail: "浏览过的帖子", share: "分享过的帖子" };
+            const res = queryRoamSavedNotes(charId, { kind, keyword, page, pageSize });
+            if (res.total === 0) {
+                return {
+                    name: call.name,
+                    success: true,
+                    data: keyword ? `在${labelMap[kind]}中没有找到与「${keyword}」匹配的记录。` : `你的${labelMap[kind]}里暂时还是空的。`,
+                };
+            }
+            const header = `你的${labelMap[kind]}（共 ${res.total} 条，第 ${res.page}/${res.totalPages} 页${keyword ? `，按「${keyword}」相关性排序` : "，按时间倒序"}）：`;
+            const lines = res.items.map((n, idx) => {
+                const timeMs = kind === "like" ? (n.likedAtMs || n.updatedAtMs)
+                    : kind === "favorite" ? (n.favoritedAtMs || n.updatedAtMs)
+                        : kind === "detail" ? (n.viewedAtMs || n.updatedAtMs)
+                            : (n.sharedAtMs || n.updatedAtMs);
+                const timeStr = new Date(timeMs).toLocaleString("zh-CN", { hour12: false });
+                const flags = [
+                    n.favorited ? "已藏" : "",
+                    n.liked ? "已赞" : "",
+                    n.shared ? "已分享" : "",
+                ].filter(Boolean).join("/");
+                const tagText = n.tags?.length ? ` | 标签：${n.tags.slice(0, 5).map(t => `#${t}`).join(" ")}` : "";
+                const descText = n.desc ? ` | 摘要：${n.desc.replace(/\s+/g, " ").slice(0, 80)}` : "";
+                return `${(res.page - 1) * res.pageSize + idx + 1}. 《${n.title}》 (noteId: ${n.noteId})${flags ? ` [${flags}]` : ""} | 作者：${n.author || "未知"} | ${timeStr}${tagText}${descText}`;
+            });
+            const footer = res.page < res.totalPages ? `\n（还有下一页，可传 {"kind":"${kind}"${keyword ? `,"keyword":"${keyword}"` : ""},"page":${res.page + 1}} 查看）` : "";
+            return { name: call.name, success: true, data: [header, ...lines].join("\n") + footer };
+        }
+
+        const res = searchRoamTrailEntriesPaged(charId, {
+            keyword,
+            onlyThoughts: kind === "thought",
+            page,
+            pageSize,
+        });
+        if (res.total === 0) {
             return { name: call.name, success: true, data: "暂时没有找到匹配的漫游轨迹。" };
         }
-        const lines = entries.map(e => {
+        const header = `${kind === "thought" ? "你的漫游念头" : "你的漫游轨迹"}（共 ${res.total} 条，第 ${res.page}/${res.totalPages} 页${keyword ? `，按「${keyword}」相关性排序` : "，按时间倒序"}）：`;
+        const lines = res.items.map(e => {
             const timeStr = new Date(e.createdAtMs || Date.parse(e.createdAt)).toLocaleString("zh-CN", { hour12: false });
             const base = `[${timeStr} · ${getRoamPlatformLabel(e.platform)}] ${e.summary}`;
             const extraThought = e.thought ? ` | 念头：“${e.thought}”` : "";
             const extraNotes = e.notes?.length ? ` | 笔记：${e.notes.map(n => `《${n.title}》(${n.noteId})`).join("、")}` : "";
             return base + extraThought + extraNotes;
         });
-        return { name: call.name, success: true, data: lines.join("\n") };
+        const footer = res.page < res.totalPages ? `\n（还有下一页，可传 {"kind":"${kind}"${keyword ? `,"keyword":"${keyword}"` : ""},"page":${res.page + 1}} 查看）` : "";
+        return { name: call.name, success: true, data: [header, ...lines].join("\n") + footer };
     }
 
     if (call.name === "记录念头") {

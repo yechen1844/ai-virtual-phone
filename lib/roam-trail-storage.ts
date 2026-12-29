@@ -2,11 +2,15 @@ import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 
 export const ROAM_TRAIL_ENTRIES_KEY = "ai_phone_roam_trail_entries_v1";
 export const ROAM_TRAIL_PREFS_KEY = "ai_phone_roam_trail_prefs_v1";
+export const ROAM_SAVED_NOTES_KEY = "ai_phone_roam_saved_notes_v1";
+export const ROAM_STARRED_RUNS_KEY = "ai_phone_roam_starred_runs_v1";
 export const HIDE_VIRTUAL_XHS_KEY = "ai_phone_hide_virtual_xhs_v1";
 export const HIDE_VIRTUAL_XHS_PARTNER_KEY = "ai_phone_hide_virtual_xhs_partner_v1";
 
 registerKvMigration(ROAM_TRAIL_ENTRIES_KEY);
 registerKvMigration(ROAM_TRAIL_PREFS_KEY);
+registerKvMigration(ROAM_SAVED_NOTES_KEY);
+registerKvMigration(ROAM_STARRED_RUNS_KEY);
 registerKvMigration(HIDE_VIRTUAL_XHS_KEY);
 registerKvMigration(HIDE_VIRTUAL_XHS_PARTNER_KEY);
 
@@ -123,6 +127,35 @@ export type RoamTrailRunCard = {
     messages: RoamTrailEntry[];
 };
 
+export type RoamSavedNoteRecord = {
+    characterId: string;
+    platform: RoamTrailPlatform;
+    noteId: string;
+    title: string;
+    author?: string;
+    desc?: string;
+    likes?: string;
+    coverUrl?: string;
+    noteUrl?: string;
+    xsecToken?: string;
+    tags?: string[];
+    /** 当前是否处于爱人已点赞状态 */
+    liked: boolean;
+    /** 当前是否处于爱人已收藏状态 */
+    favorited: boolean;
+    /** 是否被爱人点开看过 */
+    viewed: boolean;
+    /** 是否被爱人分享到聊天框 */
+    shared: boolean;
+    likedAtMs?: number;
+    favoritedAtMs?: number;
+    viewedAtMs?: number;
+    sharedAtMs?: number;
+    updatedAtMs: number;
+};
+
+export type RoamSearchKind = "all" | "like" | "favorite" | "detail" | "share" | "thought";
+
 const MAX_ROAM_TRAIL_ENTRIES = 500;
 
 export function getRoamPlatformLabel(platform: RoamTrailPlatform): string {
@@ -197,12 +230,235 @@ export function loadRoamTrailEntries(characterId?: string): RoamTrailEntry[] {
 
 function saveAllRoamTrailEntries(entries: RoamTrailEntry[]): void {
     if (typeof window === "undefined") return;
-    const trimmed = entries
+    const starredSet = loadStarredRoamRunKeySet();
+    const sorted = entries
         .slice()
-        .sort((a, b) => (b.createdAtMs || Date.parse(b.createdAt)) - (a.createdAtMs || Date.parse(a.createdAt)))
-        .slice(0, MAX_ROAM_TRAIL_ENTRIES);
+        .sort((a, b) => (b.createdAtMs || Date.parse(b.createdAt)) - (a.createdAtMs || Date.parse(a.createdAt)));
+    // 永久保护被用户标星收藏的漫游卡片条目，其余普通流水保留最近 MAX_ROAM_TRAIL_ENTRIES 条
+    const starredEntries: RoamTrailEntry[] = [];
+    const regularEntries: RoamTrailEntry[] = [];
+    for (const item of sorted) {
+        const key = item.runId?.trim() || `single:${item.id}`;
+        if (starredSet.has(key) || (item.runId && starredSet.has(item.runId))) {
+            starredEntries.push(item);
+        } else {
+            regularEntries.push(item);
+        }
+    }
+    const trimmed = [...starredEntries, ...regularEntries.slice(0, MAX_ROAM_TRAIL_ENTRIES)]
+        .sort((a, b) => (b.createdAtMs || Date.parse(b.createdAt)) - (a.createdAtMs || Date.parse(a.createdAt)));
     kvSet(ROAM_TRAIL_ENTRIES_KEY, JSON.stringify(trimmed));
     window.dispatchEvent(new CustomEvent(ROAM_TRAIL_UPDATED_EVENT));
+}
+
+// ── 用户标星收藏的漫游轨迹（永久保留，不参与 500 条裁剪） ──
+
+export function loadStarredRoamRunKeySet(): Set<string> {
+    if (typeof window === "undefined") return new Set();
+    try {
+        const raw = kvGet(ROAM_STARRED_RUNS_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return new Set(Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : []);
+    } catch {
+        return new Set();
+    }
+}
+
+export function isRoamRunStarred(runKey: string): boolean {
+    if (!runKey) return false;
+    return loadStarredRoamRunKeySet().has(runKey);
+}
+
+export function toggleRoamRunStarred(runKey: string): boolean {
+    if (typeof window === "undefined" || !runKey) return false;
+    const set = loadStarredRoamRunKeySet();
+    let nextStarred = false;
+    if (set.has(runKey)) {
+        set.delete(runKey);
+        nextStarred = false;
+    } else {
+        set.add(runKey);
+        nextStarred = true;
+    }
+    kvSet(ROAM_STARRED_RUNS_KEY, JSON.stringify(Array.from(set)));
+    window.dispatchEvent(new CustomEvent(ROAM_TRAIL_UPDATED_EVENT));
+    return nextStarred;
+}
+
+// ── 爱人独立的帖子赞藏 / 浏览 / 分享库（与用户真实 App 手点的完全分开，不参与 500 条流水裁剪） ──
+
+function savedNoteKey(characterId: string, platform: RoamTrailPlatform, noteId: string): string {
+    return `${characterId}::${platform}::${noteId}`;
+}
+
+function loadSavedNoteMap(): Record<string, RoamSavedNoteRecord> {
+    if (typeof window === "undefined") return {};
+    try {
+        const raw = kvGet(ROAM_SAVED_NOTES_KEY);
+        const parsed = raw ? JSON.parse(raw) : {};
+        return parsed && typeof parsed === "object" ? (parsed as Record<string, RoamSavedNoteRecord>) : {};
+    } catch {
+        return {};
+    }
+}
+
+function saveSavedNoteMap(map: Record<string, RoamSavedNoteRecord>): void {
+    if (typeof window === "undefined") return;
+    kvSet(ROAM_SAVED_NOTES_KEY, JSON.stringify(map));
+}
+
+function applyEntryToSavedNoteMap(map: Record<string, RoamSavedNoteRecord>, entry: RoamTrailEntry): boolean {
+    if (!entry.notes?.length) return false;
+    if (entry.kind !== "like" && entry.kind !== "favorite" && entry.kind !== "detail" && entry.kind !== "share") {
+        return false;
+    }
+    const ts = entry.createdAtMs || Date.parse(entry.createdAt) || Date.now();
+    const isUnlike = entry.kind === "like" && entry.summary.startsWith("取消点赞");
+    const isUnfavorite = entry.kind === "favorite" && entry.summary.startsWith("取消收藏");
+    let changed = false;
+
+    for (const note of entry.notes) {
+        if (!note.noteId?.trim()) continue;
+        const k = savedNoteKey(entry.characterId, entry.platform, note.noteId.trim());
+        const prev = map[k];
+        const next: RoamSavedNoteRecord = {
+            characterId: entry.characterId,
+            platform: entry.platform,
+            noteId: note.noteId.trim(),
+            title: note.title && note.title !== note.noteId ? note.title : (prev?.title || note.title || note.noteId),
+            author: note.author || prev?.author,
+            desc: note.desc || prev?.desc,
+            likes: note.likes || prev?.likes,
+            coverUrl: note.coverUrl || prev?.coverUrl,
+            noteUrl: note.noteUrl || prev?.noteUrl,
+            xsecToken: note.xsecToken || prev?.xsecToken,
+            tags: note.tags?.length ? note.tags : prev?.tags,
+            liked: prev?.liked ?? false,
+            favorited: prev?.favorited ?? false,
+            viewed: prev?.viewed ?? false,
+            shared: prev?.shared ?? false,
+            likedAtMs: prev?.likedAtMs,
+            favoritedAtMs: prev?.favoritedAtMs,
+            viewedAtMs: prev?.viewedAtMs,
+            sharedAtMs: prev?.sharedAtMs,
+            updatedAtMs: Math.max(prev?.updatedAtMs || 0, ts),
+        };
+        if (entry.kind === "like" && ts >= (prev?.likedAtMs || 0)) {
+            next.liked = !isUnlike;
+            next.likedAtMs = ts;
+        } else if (entry.kind === "favorite" && ts >= (prev?.favoritedAtMs || 0)) {
+            next.favorited = !isUnfavorite;
+            next.favoritedAtMs = ts;
+        } else if (entry.kind === "detail") {
+            next.viewed = true;
+            next.viewedAtMs = Math.max(prev?.viewedAtMs || 0, ts);
+        } else if (entry.kind === "share") {
+            next.shared = true;
+            next.sharedAtMs = Math.max(prev?.sharedAtMs || 0, ts);
+        }
+        map[k] = next;
+        changed = true;
+    }
+    return changed;
+}
+
+/** 从现有历史轨迹中回填爱人的独立赞藏库（确保旧点赞/收藏/浏览不丢） */
+function loadSavedNotesWithBackfill(characterId?: string): RoamSavedNoteRecord[] {
+    const map = loadSavedNoteMap();
+    if (Object.keys(map).length === 0) {
+        const legacy = loadRoamTrailEntries().slice().sort(
+            (a, b) => (a.createdAtMs || Date.parse(a.createdAt)) - (b.createdAtMs || Date.parse(b.createdAt)),
+        );
+        let changed = false;
+        for (const e of legacy) {
+            if (applyEntryToSavedNoteMap(map, e)) changed = true;
+        }
+        if (changed) saveSavedNoteMap(map);
+    }
+    const list = Object.values(map);
+    return characterId ? list.filter((n) => n.characterId === characterId) : list;
+}
+
+/** 轻量本地关键词相关性打分（零额外 API / token 成本） */
+function scoreTextMatch(keyword: string, fields: Array<{ text?: string; weight: number }>): number {
+    const kw = keyword.trim().toLowerCase();
+    if (!kw) return 0;
+    const tokens = kw.split(/\s+/).filter(Boolean);
+    let score = 0;
+    for (const field of fields) {
+        const value = (field.text || "").toLowerCase();
+        if (!value) continue;
+        if (value.includes(kw)) score += field.weight * 2;
+        for (const token of tokens) {
+            if (token && value.includes(token)) score += field.weight;
+        }
+    }
+    return score;
+}
+
+export function queryRoamSavedNotes(
+    characterId: string,
+    options?: {
+        kind?: "like" | "favorite" | "detail" | "share" | "all";
+        platform?: RoamTrailPlatform;
+        keyword?: string;
+        page?: number;
+        pageSize?: number;
+    },
+): {
+    items: RoamSavedNoteRecord[];
+    total: number;
+    page: number;
+    pageSize: number;
+    totalPages: number;
+} {
+    const kind = options?.kind || "all";
+    let list = loadSavedNotesWithBackfill(characterId);
+    if (options?.platform) list = list.filter((n) => n.platform === options.platform);
+    if (kind === "like") list = list.filter((n) => n.liked);
+    else if (kind === "favorite") list = list.filter((n) => n.favorited);
+    else if (kind === "detail") list = list.filter((n) => n.viewed);
+    else if (kind === "share") list = list.filter((n) => n.shared);
+
+    const timeOf = (n: RoamSavedNoteRecord) => {
+        if (kind === "like") return n.likedAtMs || n.updatedAtMs;
+        if (kind === "favorite") return n.favoritedAtMs || n.updatedAtMs;
+        if (kind === "detail") return n.viewedAtMs || n.updatedAtMs;
+        if (kind === "share") return n.sharedAtMs || n.updatedAtMs;
+        return n.updatedAtMs;
+    };
+
+    const kw = options?.keyword?.trim() || "";
+    if (kw) {
+        list = list
+            .map((n) => ({
+                item: n,
+                score: scoreTextMatch(kw, [
+                    { text: n.title, weight: 10 },
+                    { text: (n.tags || []).join(" "), weight: 6 },
+                    { text: n.author, weight: 4 },
+                    { text: n.desc, weight: 3 },
+                ]),
+            }))
+            .filter((x) => x.score > 0)
+            .sort((a, b) => (b.score - a.score) || (timeOf(b.item) - timeOf(a.item)))
+            .map((x) => x.item);
+    } else {
+        list.sort((a, b) => timeOf(b) - timeOf(a));
+    }
+
+    const pageSize = Math.max(1, Math.min(50, options?.pageSize ?? 15));
+    const total = list.length;
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const page = Math.max(1, Math.min(totalPages, Math.trunc(options?.page ?? 1)));
+    const start = (page - 1) * pageSize;
+    return {
+        items: list.slice(start, start + pageSize),
+        total,
+        page,
+        pageSize,
+        totalPages,
+    };
 }
 
 export function appendRoamTrailEntry(input: Omit<RoamTrailEntry, "id" | "createdAt" | "createdAtMs"> & {
@@ -222,6 +478,11 @@ export function appendRoamTrailEntry(input: Omit<RoamTrailEntry, "id" | "created
         return entry;
     }
     all.unshift(entry);
+    // 同步维护爱人独立的赞藏/浏览/分享库（永不被浏览流水挤掉）
+    const noteMap = loadSavedNoteMap();
+    if (applyEntryToSavedNoteMap(noteMap, entry)) {
+        saveSavedNoteMap(noteMap);
+    }
     saveAllRoamTrailEntries(all);
     return entry;
 }
@@ -275,11 +536,23 @@ export function groupRoamTrailRuns(entries: RoamTrailEntry[]): RoamTrailRunCard[
     return cards.sort((a, b) => b.endedAtMs - a.endedAtMs);
 }
 
-/** 搜索过往轨迹（支持关键词、平台筛选、仅看念头） */
-export function searchRoamTrailEntries(
+/** 搜索过往轨迹（支持关键词轻量相关性排序、平台/类型筛选与分页） */
+export function searchRoamTrailEntriesPaged(
     characterId: string,
-    options?: { keyword?: string; platform?: RoamTrailPlatform; limit?: number; onlyThoughts?: boolean },
-): RoamTrailEntry[] {
+    options?: {
+        keyword?: string;
+        platform?: RoamTrailPlatform;
+        onlyThoughts?: boolean;
+        page?: number;
+        pageSize?: number;
+    },
+): {
+    items: RoamTrailEntry[];
+    total: number;
+    page: number;
+    pageSize: number;
+    totalPages: number;
+} {
     let list = loadRoamTrailEntries(characterId);
     if (options?.platform) {
         list = list.filter((e) => e.platform === options.platform);
@@ -287,18 +560,52 @@ export function searchRoamTrailEntries(
     if (options?.onlyThoughts) {
         list = list.filter((e) => e.kind === "thought");
     }
-    const kw = options?.keyword?.trim().toLowerCase();
+    const kw = options?.keyword?.trim() || "";
     if (kw) {
-        list = list.filter((e) => {
-            const noteText = (e.notes || []).map((n) => `${n.title} ${n.author || ""} ${n.desc || ""}`).join(" ");
-            const haystack = `${e.summary} ${e.thought || ""} ${e.keyword || ""} ${e.messageText || ""} ${noteText}`.toLowerCase();
-            return haystack.includes(kw);
-        });
+        list = list
+            .map((e) => ({
+                item: e,
+                score: scoreTextMatch(kw, [
+                    { text: e.keyword, weight: 8 },
+                    { text: (e.notes || []).map((n) => n.title).join(" "), weight: 8 },
+                    { text: (e.notes || []).map((n) => (n.tags || []).join(" ")).join(" "), weight: 5 },
+                    { text: e.thought, weight: 6 },
+                    { text: e.summary, weight: 4 },
+                    { text: e.messageText, weight: 4 },
+                    { text: (e.notes || []).map((n) => `${n.author || ""} ${n.desc || ""}`).join(" "), weight: 2 },
+                ]),
+            }))
+            .filter((x) => x.score > 0)
+            .sort((a, b) => (b.score - a.score) || ((b.item.createdAtMs || Date.parse(b.item.createdAt)) - (a.item.createdAtMs || Date.parse(a.item.createdAt))))
+            .map((x) => x.item);
     }
-    if (typeof options?.limit === "number" && options.limit > 0) {
-        return list.slice(0, options.limit);
-    }
-    return list;
+    const pageSize = Math.max(1, Math.min(50, options?.pageSize ?? 15));
+    const total = list.length;
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const page = Math.max(1, Math.min(totalPages, Math.trunc(options?.page ?? 1)));
+    const start = (page - 1) * pageSize;
+    return {
+        items: list.slice(start, start + pageSize),
+        total,
+        page,
+        pageSize,
+        totalPages,
+    };
+}
+
+/** 搜索过往轨迹（兼容旧调用） */
+export function searchRoamTrailEntries(
+    characterId: string,
+    options?: { keyword?: string; platform?: RoamTrailPlatform; limit?: number; onlyThoughts?: boolean },
+): RoamTrailEntry[] {
+    const res = searchRoamTrailEntriesPaged(characterId, {
+        keyword: options?.keyword,
+        platform: options?.platform,
+        onlyThoughts: options?.onlyThoughts,
+        page: 1,
+        pageSize: options?.limit && options.limit > 0 ? options.limit : 50,
+    });
+    return res.items;
 }
 
 /**
