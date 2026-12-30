@@ -409,7 +409,7 @@ async function executeCognitiveDigestionPass(params: {
         platesJson: JSON.stringify(platesObj, null, 2),
         anchorsJson:
           anchors.length > 0
-            ? anchors.map((a) => `- ${a.monthDay} ${a.title}: ${a.summary.slice(0, 80)}`).join("\n")
+            ? anchors.map((a) => `- ${a.monthDay} ${a.title}: ${a.summary}`).join("\n")
             : "（暂无已登记的重要日历锚点）",
         activeStatesJson: skipStatesReview
           ? "（今日活跃状态由独立的全量状态审视环节专门处理，此处无需输出 stateDecisions）"

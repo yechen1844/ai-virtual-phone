@@ -650,14 +650,16 @@ export async function upsertPalaceCalendarAnchor(
   );
 
   if (found) {
-    const mergedSummary =
-      summary && !found.summary.includes(summary)
-        ? `${found.summary}；${summary}`
-        : found.summary || summary;
+    const nextTitle = found.title.length >= title.length ? found.title : title;
+    const nextSummary = summary || found.summary;
+    if (nextTitle === found.title && nextSummary === found.summary) {
+      return found;
+    }
+    await createPalaceCoreSnapshot(characterId, dateFromTimestamp(nowIso), "digestion").catch(() => null);
     const updated: PalaceCalendarAnchor = {
       ...found,
-      title: found.title.length >= title.length ? found.title : title,
-      summary: mergedSummary,
+      title: nextTitle,
+      summary: nextSummary,
       updatedAt: nowIso,
     };
     await savePalaceCalendarAnchor(updated);
