@@ -89,12 +89,14 @@ import {
   openMemoryAssistant,
   palacePlateId,
   pausePalaceMigration,
+  releasePalaceLock,
   resumePalaceMigration,
   rewindPalaceMigrationToDate,
   rollbackPalaceCoreSnapshot,
   runPalaceBatchTensionReview,
   runPalaceDailyAndDigestion,
   runPalaceDeepReflection,
+  runPalaceExtraction,
   runPalaceFirstPersonPolish,
   runPalaceFullStateReview,
   PLATE_CODE_PREFIX,
@@ -104,6 +106,7 @@ import {
   runPalaceStateReplayByChat,
   savePalaceBox,
   savePalaceCalendarAnchor,
+  savePalaceCharacterState,
   savePalaceConfig,
   savePalaceDaily,
   savePalaceEmotion,
@@ -2560,6 +2563,100 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                 <div style={{ color: "var(--mp-muted)" }}>
                   最近已提炼水位线：{charRunState?.ringBuffer.watermarkTimestamp ? formatLocalDateTime(charRunState.ringBuffer.watermarkTimestamp) : "尚未完成首轮总结（均留在上方短期上下文直注中）"}
                 </div>
+
+                {charRunState?.generationLock && (
+                  <div
+                    className="mp-subcard flex flex-wrap items-center justify-between gap-2"
+                    style={{ borderColor: "color-mix(in srgb, var(--mp-conflict) 45%, transparent)" }}
+                  >
+                    <span style={{ color: "var(--mp-conflict)" }}>
+                      当前存在后台任务锁（{charRunState.generationLock.kind} · 开始于 {formatLocalDateTime(charRunState.generationLock.startedAt)}）
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        releasePalaceLock(characterId);
+                        void refreshData();
+                        setBanner("已手动解除后台任务锁。");
+                      }}
+                      className="mp-btn py-1 px-2"
+                    >
+                      强制解锁
+                    </button>
+                  </div>
+                )}
+
+                {charRunState?.lastExtractError && (
+                  <div
+                    className="mp-subcard flex flex-wrap items-center justify-between gap-2"
+                    style={{ borderColor: "color-mix(in srgb, var(--mp-conflict) 45%, transparent)" }}
+                  >
+                    <div className="min-w-0 flex-1" style={{ color: "var(--mp-conflict)" }}>
+                      最近一次后台提取失败（{formatLocalDateTime(charRunState.lastExtractError.at)}）：{charRunState.lastExtractError.reason}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={Boolean(busyAction)}
+                      onClick={async () => {
+                        setBusyAction("retry_extract");
+                        try {
+                          const res = await runPalaceExtraction(characterId, characterName);
+                          if (res.success) {
+                            const st = loadPalaceCharacterState(characterId);
+                            delete st.lastExtractError;
+                            savePalaceCharacterState(st);
+                          }
+                          await refreshData();
+                          setBanner(res.success ? "后台提取重试成功。" : `重试失败：${res.error || "未知错误"}`);
+                        } finally {
+                          setBusyAction("");
+                        }
+                      }}
+                      className="mp-btn mp-btn-primary py-1 px-2.5 shrink-0"
+                    >
+                      {busyAction === "retry_extract" ? "提取中..." : "立即重试提取"}
+                    </button>
+                  </div>
+                )}
+
+                {(charRunState?.failedDailyDates?.length ?? 0) > 0 && (
+                  <div
+                    className="mp-subcard space-y-1.5"
+                    style={{ borderColor: "color-mix(in srgb, var(--mp-conflict) 45%, transparent)" }}
+                  >
+                    <div className="font-medium" style={{ color: "var(--mp-conflict)" }}>
+                      跨日日记 / 消化失败记录（{charRunState!.failedDailyDates.length} 天）
+                    </div>
+                    {charRunState!.failedDailyDates.map((item) => (
+                      <div key={item.date} className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="min-w-0 flex-1 break-words" style={{ color: "var(--mp-muted)" }}>
+                          <strong style={{ color: "var(--mp-text)" }}>{item.date}</strong>：{item.reason}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={Boolean(busyAction)}
+                          onClick={async () => {
+                            setBusyAction(`retry_daily_${item.date}`);
+                            try {
+                              const res = await runPalaceDailyAndDigestion(characterId, characterName, item.date);
+                              await refreshData();
+                              setBanner(
+                                res.success
+                                  ? `${item.date} 日记与消化补写完成。`
+                                  : `${item.date} 补写失败：${res.error || "未知错误"}`,
+                              );
+                            } finally {
+                              setBusyAction("");
+                            }
+                          }}
+                          className="mp-btn mp-btn-primary py-0.5 px-2 shrink-0"
+                        >
+                          {busyAction === `retry_daily_${item.date}` ? "补写中..." : "重试该日"}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div className="mp-card space-y-2">
@@ -4007,6 +4104,11 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                       }}
                     />
                   </div>
+                  {migration.status === "running" && migration.currentPhase && (
+                    <div style={{ color: "var(--mp-accent)" }}>
+                      当前步骤：{migration.currentPhase}
+                    </div>
+                  )}
                   {migration.error && (
                     <div
                       className="p-2 rounded leading-relaxed"

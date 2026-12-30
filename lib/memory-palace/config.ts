@@ -344,6 +344,7 @@ export function loadPalaceCharacterState(characterId: string): PalaceCharacterSt
       lastDailyDate: parsed.lastDailyDate ?? null,
       lastDailyCheckDate: parsed.lastDailyCheckDate ?? null,
       failedDailyDates: Array.isArray(parsed.failedDailyDates) ? parsed.failedDailyDates : [],
+      lastExtractError: parsed.lastExtractError,
       migration: parsed.migration,
       generationLock: parsed.generationLock,
     };

@@ -55,15 +55,29 @@ export function recordPalaceEvents(
 async function runWithRetry(characterId: string, characterName: string): Promise<void> {
   const cfg = loadPalaceConfig();
   const maxRetries = Math.max(0, cfg.retryCount);
+  let lastError = "";
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
       const res = await runPalaceExtraction(characterId, characterName);
-      if (res.success || (res.error && res.error.includes("不足 4 条"))) return;
-    } catch {
-      // ignore and retry
+      if (res.success || (res.error && res.error.includes("不足 4 条"))) {
+        const st = loadPalaceCharacterState(characterId);
+        if (st.lastExtractError) {
+          delete st.lastExtractError;
+          savePalaceCharacterState(st);
+        }
+        return;
+      }
+      lastError = res.error || "后台提取失败";
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err || "后台提取异常");
     }
     if (attempt < maxRetries) {
       await sleep(1000 * 2 ** attempt);
     }
+  }
+  if (lastError) {
+    const st = loadPalaceCharacterState(characterId);
+    st.lastExtractError = { reason: lastError, at: new Date().toISOString() };
+    savePalaceCharacterState(st);
   }
 }

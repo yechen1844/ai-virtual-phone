@@ -7,6 +7,7 @@
 
 import { loadSourceTimeline } from "../complex-memory/source";
 import {
+  getPalaceRingBuffer,
   loadPalaceCharacterState,
   loadPalaceConfig,
   savePalaceCharacterState,
@@ -56,6 +57,41 @@ function saveMigrationState(characterId: string, migration: PalaceMigrationState
   const st = loadPalaceCharacterState(characterId);
   st.migration = migration;
   savePalaceCharacterState(st);
+}
+
+function setMigrationPhase(
+  characterId: string,
+  runStartedAt: string | null,
+  phase: string,
+  llmCalls?: number,
+): void {
+  const latest = getPalaceMigrationState(characterId);
+  if (!latest || latest.status !== "running" || latest.startedAt !== runStartedAt) return;
+  saveMigrationState(characterId, {
+    ...latest,
+    currentPhase: phase,
+    ...(typeof llmCalls === "number" ? { llmCalls } : {}),
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+function pauseMigrationWithUnexpectedError(
+  characterId: string,
+  runStartedAt: string | null,
+  err: unknown,
+): string {
+  const msg = err instanceof Error ? err.message : String(err || "未知运行异常");
+  const latest = getPalaceMigrationState(characterId);
+  if (latest && latest.status === "running" && (!runStartedAt || latest.startedAt === runStartedAt)) {
+    saveMigrationState(characterId, {
+      ...latest,
+      status: "paused",
+      currentPhase: undefined,
+      error: `执行过程中发生异常：${msg}`,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+  return msg;
 }
 
 export function computePalaceMigrationDates(
@@ -313,13 +349,15 @@ export async function runPalaceMigrationStep(
     stepBusy = true;
     try {
       // 迁移/补跑收尾：全局关联沉思 + 周期岁月印象折叠（严禁静默吞错，失败立刻暂停）
-      const refRes = await runPalaceDeepReflection(characterId, characterName, { recentLimit: 14 });
+      setMigrationPhase(characterId, runStartedAt, "收尾 · 正在执行全局关联沉思");
+      const refRes = await runPalaceDeepReflection(characterId, characterName, { recentLimit: 14, skipLock: true });
       if (abortedByUser()) return { success: false, error: "已手动暂停或重置" };
       if (!refRes.success) {
         const errMsg = `收尾关联沉思失败：${refRes.error || "未知错误"}`;
         saveMigrationState(characterId, {
           ...ms,
           status: "paused",
+          currentPhase: undefined,
           failedStep: "reflection",
           error: errMsg,
           updatedAt: new Date().toISOString(),
@@ -327,6 +365,7 @@ export async function runPalaceMigrationStep(
         return { success: false, error: errMsg };
       }
 
+      setMigrationPhase(characterId, runStartedAt, "收尾 · 正在检查与补齐岁月印象");
       const impRes = await ensurePalaceImpressionsUpToDate(characterId, characterName, { abortedByUser });
       if (abortedByUser()) return { success: false, error: "已手动暂停或重置" };
       if (impRes.error) {
@@ -334,6 +373,7 @@ export async function runPalaceMigrationStep(
         saveMigrationState(characterId, {
           ...ms,
           status: "paused",
+          currentPhase: undefined,
           failedStep: "impression",
           error: errMsg,
           updatedAt: new Date().toISOString(),
@@ -342,8 +382,8 @@ export async function runPalaceMigrationStep(
       }
 
       const counts = await countPalaceByCharacter(characterId);
+      const timeline = loadSourceTimeline(characterId, { full: true });
       if (!ms.backfillOnlyMissing) {
-        const timeline = loadSourceTimeline(characterId, { full: true });
         const last = timeline[timeline.length - 1];
         if (last) {
           updatePalaceRingBuffer(characterId, {
@@ -352,12 +392,39 @@ export async function runPalaceMigrationStep(
             pendingCount: 0,
           });
         }
+      } else if (ms.dates.length > 0) {
+        // 补跑缺失日期完成后，若补跑最新一天的消息比当前水位线更新，顺手把日常水位线接上
+        const lastBackfillDate = ms.dates[ms.dates.length - 1];
+        const ring = getPalaceRingBuffer(characterId);
+        const lastInBackfill = [...timeline]
+          .reverse()
+          .find((e) => dateFromTimestamp(e.timestamp) <= lastBackfillDate);
+        if (
+          lastInBackfill &&
+          (!ring.watermarkTimestamp || lastInBackfill.timestamp > ring.watermarkTimestamp)
+        ) {
+          const remainingAfter = timeline.filter((e) => e.timestamp > lastInBackfill.timestamp).length;
+          updatePalaceRingBuffer(characterId, {
+            watermarkEventId: lastInBackfill.id,
+            watermarkTimestamp: lastInBackfill.timestamp,
+            pendingCount: remainingAfter,
+          });
+        }
       }
+
+      // 清理已补跑成功日期的日常失败标记和提取错误标记
+      const charSt = loadPalaceCharacterState(characterId);
+      const doneDateSet = new Set(ms.dates.filter((d) => !(ms.skippedDates ?? []).includes(d)));
+      charSt.failedDailyDates = charSt.failedDailyDates.filter((x) => !doneDateSet.has(x.date));
+      delete charSt.lastExtractError;
+      savePalaceCharacterState(charSt);
+
       saveMigrationState(characterId, {
         ...ms,
         status: "done",
         doneDays: ms.dates.length,
         currentDate: null,
+        currentPhase: undefined,
         failedStep: undefined,
         error: undefined,
         updatedAt: new Date().toISOString(),
@@ -373,6 +440,9 @@ export async function runPalaceMigrationStep(
         },
       });
       return { success: true, done: true };
+    } catch (err) {
+      const msg = pauseMigrationWithUnexpectedError(characterId, runStartedAt, err);
+      return { success: false, error: msg };
     } finally {
       stepBusy = false;
     }
@@ -382,6 +452,7 @@ export async function runPalaceMigrationStep(
   try {
     const cfg = loadPalaceConfig();
     const targetDate = ms.dates[ms.dayIndex];
+    setMigrationPhase(characterId, runStartedAt, `${targetDate} · 正在读取当日消息记录`, ms.llmCalls ?? 0);
     const dayEntries = loadSourceTimeline(characterId, { date: targetDate, full: true });
     const winSize = Math.max(12, cfg.eventWindowMaxEntries);
     let callCount = ms.llmCalls ?? 0;
@@ -406,6 +477,12 @@ export async function runPalaceMigrationStep(
         // 竞态检查：等待期间若用户点了暂停或重置，立即终止不发出新请求
         if (abortedByUser()) return { success: false, error: "已手动暂停或重置" };
         callCount += 1;
+        setMigrationPhase(
+          characterId,
+          runStartedAt,
+          `${targetDate} · 正在提取第 ${ms.timelineCursor + 1}~${ms.timelineCursor + batch.length}/${dayEntries.length} 条${attempt > 0 ? `（第 ${attempt + 1} 次尝试）` : ""}`,
+          callCount,
+        );
         const res = await extractPalaceWindow(characterId, characterName, batch, {
           replayAnchor: anchorTs,
           migrated: true,
@@ -431,6 +508,7 @@ export async function runPalaceMigrationStep(
           ...ms,
           status: "paused",
           currentDate: targetDate,
+          currentPhase: undefined,
           failedDates: failed,
           failedStep: "extract",
           llmCalls: callCount,
@@ -450,6 +528,7 @@ export async function runPalaceMigrationStep(
           ...latest,
           timelineCursor: nextCursor,
           currentDate: targetDate,
+          currentPhase: `${targetDate} · 已完成前 ${nextCursor}/${dayEntries.length} 条，准备下一批`,
           llmCalls: callCount,
           failedStep: undefined,
           error: undefined,
@@ -468,9 +547,16 @@ export async function runPalaceMigrationStep(
       for (let attempt = 0; attempt < maxTry; attempt++) {
         if (abortedByUser()) return { success: false, error: "已手动暂停或重置" };
         callCount += 2; // daily + digestion
+        setMigrationPhase(
+          characterId,
+          runStartedAt,
+          `${targetDate} · 正在撰写日记与睡前消化${attempt > 0 ? `（第 ${attempt + 1} 次尝试）` : ""}`,
+          callCount,
+        );
         const digRes = await runPalaceDailyAndDigestion(characterId, characterName, targetDate, {
           migrated: true,
           skipLock: true,
+          onPhase: (phase) => setMigrationPhase(characterId, runStartedAt, phase, callCount),
         });
         if (abortedByUser()) return { success: false, error: "已手动暂停或重置" };
         if (digRes.success) {
@@ -489,6 +575,7 @@ export async function runPalaceMigrationStep(
           status: "paused",
           timelineCursor: dayEntries.length,
           currentDate: targetDate,
+          currentPhase: undefined,
           failedDates: failed,
           failedStep: "daily",
           llmCalls: callCount,
@@ -504,7 +591,8 @@ export async function runPalaceMigrationStep(
     if (nextIdx % 7 === 0) {
       if (abortedByUser()) return { success: false, error: "已手动暂停或重置" };
       callCount += 1;
-      const refRes = await runPalaceDeepReflection(characterId, characterName, { recentLimit: 8 });
+      setMigrationPhase(characterId, runStartedAt, `${targetDate} · 正在执行周期关联沉思`, callCount);
+      const refRes = await runPalaceDeepReflection(characterId, characterName, { recentLimit: 8, skipLock: true });
       if (abortedByUser()) return { success: false, error: "已手动暂停或重置" };
       if (!refRes.success) {
         const failed = ms.failedDates.includes(targetDate) ? ms.failedDates : [...ms.failedDates, targetDate];
@@ -514,6 +602,7 @@ export async function runPalaceMigrationStep(
           status: "paused",
           timelineCursor: dayEntries.length,
           currentDate: targetDate,
+          currentPhase: undefined,
           failedDates: failed,
           failedStep: "reflection",
           llmCalls: callCount,
@@ -533,6 +622,7 @@ export async function runPalaceMigrationStep(
       doneDays: nextIdx,
       timelineCursor: 0,
       currentDate: latest.dates[nextIdx] ?? null,
+      currentPhase: latest.dates[nextIdx] ? `准备进入 ${latest.dates[nextIdx]}` : "准备收尾",
       // 本日已完整跑通（含补跑成功），自动消掉该日曾失败/跳过标记
       failedDates: latest.failedDates.filter((d) => d !== targetDate),
       skippedDates: (latest.skippedDates ?? []).filter((d) => d !== targetDate),
@@ -542,6 +632,9 @@ export async function runPalaceMigrationStep(
       updatedAt: new Date().toISOString(),
     });
     return { success: true, done: false };
+  } catch (err) {
+    const msg = pauseMigrationWithUnexpectedError(characterId, runStartedAt, err);
+    return { success: false, error: msg };
   } finally {
     stepBusy = false;
   }
@@ -565,6 +658,8 @@ export async function drivePalaceMigration(characterId: string, characterName: s
       if (res.done) break;
       await sleep(250);
     }
+  } catch (err) {
+    pauseMigrationWithUnexpectedError(characterId, null, err);
   } finally {
     drivers.set(characterId, false);
   }

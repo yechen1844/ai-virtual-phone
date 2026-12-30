@@ -265,6 +265,7 @@ export type PalaceMigrationState = {
   dayIndex: number;
   timelineCursor: number;
   currentDate: string | null;
+  currentPhase?: string;
   sinceTs?: string | null;
   startedAt: string | null;
   updatedAt: string | null;
@@ -284,6 +285,7 @@ export type PalaceCharacterState = {
   lastDailyDate: string | null;
   lastDailyCheckDate: string | null;
   failedDailyDates: Array<{ date: string; reason: string; at: string }>;
+  lastExtractError?: { reason: string; at: string };
   migration?: PalaceMigrationState;
   generationLock?: {
     kind: "extract" | "digestion" | "migration";

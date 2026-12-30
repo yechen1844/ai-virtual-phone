@@ -619,7 +619,7 @@ export async function runPalaceDailyAndDigestion(
   characterId: string,
   characterName: string,
   targetDate: string,
-  opts?: { migrated?: boolean; skipLock?: boolean },
+  opts?: { migrated?: boolean; skipLock?: boolean; onPhase?: (phase: string) => void },
 ): Promise<{ success: boolean; error?: string; platesUpdated: number }> {
   const lockToken = opts?.skipLock ? null : acquirePalaceLockToken(characterId, "digestion");
   if (!opts?.skipLock && !lockToken) {
@@ -651,6 +651,7 @@ export async function runPalaceDailyAndDigestion(
     const dayTimeline = loadSourceTimeline(characterId, { date: targetDate, full: true });
 
     if (!existingDaily && (dayNodes.length > 0 || dayTimeline.length > 0)) {
+      opts?.onPhase?.(`${targetDate} · 正在撰写每日日记`);
       const mm = await buildMultimodalTimelineForMemory(
         dayTimeline,
         characterId,
@@ -745,6 +746,7 @@ export async function runPalaceDailyAndDigestion(
     }
 
     // 3. 睡前认知消化：增量更新常驻门牌 + 日历锚点 + 阁楼/窗台状态机 + 报告（附当日聊天纯文本）
+    opts?.onPhase?.(`${targetDate} · 正在睡前认知消化`);
     const nonArchivedNodes = allNodes.filter((n) => !n.tags.includes("核心归档"));
     const recentNodes = (dayNodes.length > 0 ? dayNodes : nonArchivedNodes.slice(-8)).map(
       (n) => `[${n.date}] ${n.content}`,
@@ -773,6 +775,7 @@ export async function runPalaceDailyAndDigestion(
 
     // 4. 每日结束独立 1 次调用：结合今日完整聊天记录全量审视当前活跃时效状态（选项 A）
     if (dayChatPlainText.trim()) {
+      opts?.onPhase?.(`${targetDate} · 正在每日终局全量状态审视`);
       const stateRevOut = await executeEndOfDayStateReviewPass({
         characterId,
         characterName,
@@ -805,6 +808,7 @@ export async function runPalaceDailyAndDigestion(
 
     const st = loadPalaceCharacterState(characterId);
     st.lastDailyDate = targetDate;
+    st.failedDailyDates = st.failedDailyDates.filter((x) => x.date !== targetDate);
     savePalaceCharacterState(st);
 
     return { success: true, platesUpdated };
@@ -930,7 +934,16 @@ export async function maybeTriggerPalaceDaily(
     for (const d of dates) {
       const exists = await getPalaceDaily(characterId, d);
       if (!exists || exists.digested === false) {
-        const res = await runPalaceDailyAndDigestion(characterId, characterName, d);
+        let res: { success: boolean; error?: string; platesUpdated: number };
+        try {
+          res = await runPalaceDailyAndDigestion(characterId, characterName, d);
+        } catch (err) {
+          res = {
+            success: false,
+            error: err instanceof Error ? err.message : String(err || "自动补写日记异常"),
+            platesUpdated: 0,
+          };
+        }
         if (!res.success) {
           allOk = false;
           const cur = loadPalaceCharacterState(characterId);
@@ -939,7 +952,8 @@ export async function maybeTriggerPalaceDaily(
             { date: d, reason: res.error || "自动补写日记失败", at: new Date().toISOString() },
           ].slice(-30);
           savePalaceCharacterState(cur);
-          break;
+          // 某一天失败只记入失败清单，不阻断后续正常日期的日记生成
+          continue;
         }
       }
     }

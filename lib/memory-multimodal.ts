@@ -61,8 +61,19 @@ async function compressRasterDataUrlIfNeeded(dataUrl: string): Promise<ResolvedM
     try {
         const img = await new Promise<HTMLImageElement>((resolve, reject) => {
             const el = new Image();
-            el.onload = () => resolve(el);
-            el.onerror = () => reject(new Error("decode_failed"));
+            const timer = setTimeout(() => {
+                el.onload = null;
+                el.onerror = null;
+                reject(new Error("decode_timeout"));
+            }, 8_000);
+            el.onload = () => {
+                clearTimeout(timer);
+                resolve(el);
+            };
+            el.onerror = () => {
+                clearTimeout(timer);
+                reject(new Error("decode_failed"));
+            };
             el.src = dataUrl;
         });
         const w = img.naturalWidth || img.width;
