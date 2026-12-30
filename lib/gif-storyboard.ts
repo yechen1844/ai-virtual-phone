@@ -547,6 +547,37 @@ async function buildStoryboardViaPureJs(
     }
 }
 
+async function buildGifStoryboardFromBlobCore(
+    blob: Blob,
+    cacheKey: string,
+    maxCanvasSide: number,
+): Promise<GifStoryboardResult | null> {
+    if (cacheKey) {
+        const persisted = await readPersistentCache(cacheKey);
+        if (persisted) {
+            setBoundedCache(cacheKey, persisted);
+            return persisted;
+        }
+    }
+    const isGif = await hasGifHeader(blob);
+    if (isGif) {
+        const storyboard = await buildStoryboardViaPureJs(blob, maxCanvasSide);
+        if (storyboard) {
+            if (cacheKey) {
+                setBoundedCache(cacheKey, storyboard);
+                void writePersistentCache(cacheKey, storyboard);
+            }
+            return storyboard;
+        }
+    }
+    const fallback = await rasterizeSingleStaticFrame(blob, maxCanvasSide);
+    if (fallback && cacheKey) {
+        setBoundedCache(cacheKey, fallback);
+        void writePersistentCache(cacheKey, fallback);
+    }
+    return fallback;
+}
+
 /**
  * 将 GIF Blob 转为兼容所有大模型的静态拼图 JPEG（优先纯 JS 拆帧 + 持久化缓存，零挂起卡死）。
  */
@@ -560,38 +591,11 @@ export async function buildGifStoryboardFromBlob(
         return storyboardCache.get(cacheKey)!;
     }
 
-    const run = async (): Promise<GifStoryboardResult | null> => {
-        if (cacheKey) {
-            const persisted = await readPersistentCache(cacheKey);
-            if (persisted) {
-                setBoundedCache(cacheKey, persisted);
-                return persisted;
-            }
-        }
-        const isGif = await hasGifHeader(blob);
-        if (isGif) {
-            const storyboard = await buildStoryboardViaPureJs(blob, maxCanvasSide);
-            if (storyboard) {
-                if (cacheKey) {
-                    setBoundedCache(cacheKey, storyboard);
-                    void writePersistentCache(cacheKey, storyboard);
-                }
-                return storyboard;
-            }
-        }
-        const fallback = await rasterizeSingleStaticFrame(blob, maxCanvasSide);
-        if (fallback && cacheKey) {
-            setBoundedCache(cacheKey, fallback);
-            void writePersistentCache(cacheKey, fallback);
-        }
-        return fallback;
-    };
-
-    if (!cacheKey) return run();
+    if (!cacheKey) return buildGifStoryboardFromBlobCore(blob, "", maxCanvasSide);
     const pending = inFlightCache.get(cacheKey);
     if (pending) return pending;
 
-    const promise = run().finally(() => {
+    const promise = buildGifStoryboardFromBlobCore(blob, cacheKey, maxCanvasSide).finally(() => {
         inFlightCache.delete(cacheKey);
     });
     inFlightCache.set(cacheKey, promise);
@@ -877,7 +881,8 @@ export async function buildGifStoryboardFromRef(
             ? dataUrlToImageBlob(ref)
             : await fetchImageBlobWithProxyFallback(ref);
         if (!blob) return null;
-        return buildGifStoryboardFromBlob(blob, { keyHint: ref, maxCanvasSide });
+        // 直接走核心解码，避免以同一个 cacheKey 再次命中外层自己的 inFlightCache 导致 Promise 自等死锁
+        return buildGifStoryboardFromBlobCore(blob, cacheKey, maxCanvasSide);
     })().finally(() => {
         inFlightCache.delete(cacheKey);
     });

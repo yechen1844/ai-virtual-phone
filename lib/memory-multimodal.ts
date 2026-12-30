@@ -6,13 +6,23 @@
  */
 
 import type { SimpleLLMImageAttachment } from "./api-helpers";
-import { findCustomStickerByName, resolveCustomStickerUrl } from "./custom-sticker-storage";
+import { getChatImageFromIndexedDB } from "./chat-asset-storage";
+import {
+    findCustomStickerByName,
+    loadCustomStickers,
+    loadStickerPacks,
+    resolveCustomStickerUrl,
+    type StickerItem,
+} from "./custom-sticker-storage";
 import {
     buildGifStoryboardFromBlob,
     buildGifStoryboardFromRef,
     dataUrlToImageBlob,
     fetchImageBlobWithProxyFallback,
+    getCachedStickerVisionFromRef,
     isGifImageRef,
+    resolveStickerVisionMode,
+    type StickerVisionMode,
 } from "./gif-storyboard";
 import { isMediaStoreRef, loadMediaBlob } from "./media-cache-storage";
 import { loadCharacters } from "./character-storage";
@@ -61,19 +71,8 @@ async function compressRasterDataUrlIfNeeded(dataUrl: string): Promise<ResolvedM
     try {
         const img = await new Promise<HTMLImageElement>((resolve, reject) => {
             const el = new Image();
-            const timer = setTimeout(() => {
-                el.onload = null;
-                el.onerror = null;
-                reject(new Error("decode_timeout"));
-            }, 8_000);
-            el.onload = () => {
-                clearTimeout(timer);
-                resolve(el);
-            };
-            el.onerror = () => {
-                clearTimeout(timer);
-                reject(new Error("decode_failed"));
-            };
+            el.onload = () => resolve(el);
+            el.onerror = () => reject(new Error("decode_failed"));
             el.src = dataUrl;
         });
         const w = img.naturalWidth || img.width;
@@ -94,12 +93,87 @@ async function compressRasterDataUrlIfNeeded(dataUrl: string): Promise<ResolvedM
     }
 }
 
-async function resolveRawUrlToDataUrl(rawUrl: string): Promise<ResolvedMediaPayload> {
+async function resolveCachedStickerVision(
+    ref: string,
+    preferredMode?: StickerVisionMode,
+): Promise<ResolvedMediaPayload | null> {
+    const cleanRef = (ref || "").trim();
+    if (!cleanRef) return null;
+    const primaryMode = resolveStickerVisionMode(preferredMode, cleanRef);
+    const fallbackMode: StickerVisionMode = primaryMode === "static" ? "storyboard" : "static";
+    for (const mode of [primaryMode, fallbackMode]) {
+        const hit = await getCachedStickerVisionFromRef(cleanRef, mode);
+        if (hit?.dataUrl) {
+            return {
+                dataUrl: hit.dataUrl,
+                storyboardFrames: hit.isStoryboard ? hit.sampledCount : undefined,
+            };
+        }
+    }
+    return null;
+}
+
+function findMatchingCustomSticker(
+    item: NativeTimelineMediaItem,
+    searchCharIds: string[],
+): StickerItem | undefined {
+    const cleanUrl = (item.url || "").trim();
+    const cleanAssetId = (item.assetId || "").trim();
+    const cleanLabel = (item.label || "").trim();
+
+    const matchInList = (stickers: StickerItem[]): StickerItem | undefined => {
+        if (cleanAssetId) {
+            const byAsset = stickers.find(s => s.assetId === cleanAssetId);
+            if (byAsset) return byAsset;
+        }
+        if (cleanUrl) {
+            const byUrlAndName = cleanLabel
+                ? stickers.find(s => (s.externalUrl || "").trim() === cleanUrl && s.name === cleanLabel)
+                : undefined;
+            if (byUrlAndName) return byUrlAndName;
+            const byUrl = stickers.find(s => (s.externalUrl || "").trim() === cleanUrl);
+            if (byUrl) return byUrl;
+        }
+        if (cleanLabel) {
+            return stickers.find(s => s.name === cleanLabel);
+        }
+        return undefined;
+    };
+
+    for (const cid of searchCharIds) {
+        const found = matchInList(loadCustomStickers(cid));
+        if (found) return found;
+    }
+    for (const pack of loadStickerPacks()) {
+        const found = matchInList(pack.stickers);
+        if (found) return found;
+    }
+    return undefined;
+}
+
+async function resolveRawUrlToDataUrl(
+    rawUrl: string,
+    preferredStickerMode?: StickerVisionMode,
+): Promise<ResolvedMediaPayload> {
     const u = (rawUrl || "").trim();
     if (!u) return { dataUrl: "" };
 
     if (u.startsWith("data:image/")) {
+        const cached = await resolveCachedStickerVision(u, preferredStickerMode);
+        if (cached) return cached;
         return compressRasterDataUrlIfNeeded(u);
+    }
+
+    if (u.startsWith("asset://")) {
+        try {
+            const assetId = u.slice(8).trim();
+            if (!assetId) return { dataUrl: "" };
+            const dataUrl = await getChatImageFromIndexedDB(assetId);
+            if (!dataUrl) return { dataUrl: "" };
+            return compressRasterDataUrlIfNeeded(dataUrl);
+        } catch {
+            return { dataUrl: "" };
+        }
     }
 
     if (isMediaStoreRef(u)) {
@@ -119,9 +193,17 @@ async function resolveRawUrlToDataUrl(rawUrl: string): Promise<ResolvedMediaPayl
         }
     }
 
+    const cachedRaw = await resolveCachedStickerVision(u, preferredStickerMode);
+    if (cachedRaw) return cachedRaw;
+
     const fetchUrl = u.startsWith("/") && typeof window !== "undefined"
         ? `${window.location.origin}${u}`
         : u;
+
+    if (fetchUrl !== u) {
+        const cachedAbs = await resolveCachedStickerVision(fetchUrl, preferredStickerMode);
+        if (cachedAbs) return cachedAbs;
+    }
 
     if (/^https?:\/\//i.test(fetchUrl)) {
         if (isGifImageRef(fetchUrl)) {
@@ -159,36 +241,73 @@ async function resolveTimelineMediaDataUrl(
     defaultCharId: string,
     allCharIds: string[],
 ): Promise<ResolvedMediaPayload> {
-    if (item.url) {
-        const direct = await resolveRawUrlToDataUrl(item.url);
-        if (direct.dataUrl) return direct;
-    }
-    if (item.assetId) {
-        const assetData = await resolveCustomStickerUrl(item.assetId).catch(() => null);
-        if (assetData) return compressRasterDataUrlIfNeeded(assetData);
-    }
-    if (item.kind !== "sticker" || !item.label) return { dataUrl: "" };
-
     const searchCharIds = Array.from(new Set([
         ...(item.stickerCharId ? [item.stickerCharId] : []),
         defaultCharId,
         ...allCharIds,
     ].filter(Boolean)));
 
-    for (const cid of searchCharIds) {
-        const custom = findCustomStickerByName(cid, item.label);
-        if (custom?.externalUrl) {
-            const ext = await resolveRawUrlToDataUrl(custom.externalUrl);
-            if (ext.dataUrl) return ext;
-        } else if (custom?.assetId) {
-            const assetData = await resolveCustomStickerUrl(custom.assetId).catch(() => null);
-            if (assetData) return compressRasterDataUrlIfNeeded(assetData);
+    const matchedSticker = item.kind === "sticker"
+        ? findMatchingCustomSticker(item, searchCharIds)
+        : undefined;
+    const preferredMode = matchedSticker?.visionMode;
+
+    // 1. 优先命中本地视觉缓存（AiPhoneGifStoryboardDB，静态/逐帧均支持，零网络请求）
+    if (item.url) {
+        const cached = await resolveCachedStickerVision(item.url, preferredMode);
+        if (cached) return cached;
+    }
+
+    // 2. 优先读取本地 IndexedDB 素材（item.assetId 或匹配到的表情包 assetId）
+    const candidateAssetId = item.assetId || matchedSticker?.assetId;
+    if (candidateAssetId) {
+        const assetData = await resolveCustomStickerUrl(candidateAssetId).catch(() => null);
+        if (assetData) {
+            const cached = await resolveCachedStickerVision(assetData, preferredMode);
+            if (cached) return cached;
+            return compressRasterDataUrlIfNeeded(assetData);
         }
     }
 
-    const builtin = findStickerByName(item.label);
-    if (builtin?.stickerUrl) {
-        return resolveRawUrlToDataUrl(builtin.stickerUrl);
+    // 3. 若匹配到的表情包有 externalUrl，先查它的本地视觉缓存
+    if (matchedSticker?.externalUrl) {
+        const cachedExt = await resolveCachedStickerVision(matchedSticker.externalUrl, preferredMode);
+        if (cachedExt) return cachedExt;
+    }
+
+    // 4. 按常规 URL 解析（含 data: / asset:// / media-store:// / 未缓存外链）
+    if (item.url) {
+        const direct = await resolveRawUrlToDataUrl(item.url, preferredMode);
+        if (direct.dataUrl) return direct;
+    }
+
+    if (item.kind !== "sticker") return { dataUrl: "" };
+
+    if (matchedSticker?.externalUrl && matchedSticker.externalUrl !== item.url) {
+        const ext = await resolveRawUrlToDataUrl(matchedSticker.externalUrl, preferredMode);
+        if (ext.dataUrl) return ext;
+    }
+
+    if (item.label) {
+        for (const cid of searchCharIds) {
+            const custom = findCustomStickerByName(cid, item.label);
+            if (custom?.externalUrl) {
+                const ext = await resolveRawUrlToDataUrl(custom.externalUrl, custom.visionMode);
+                if (ext.dataUrl) return ext;
+            } else if (custom?.assetId) {
+                const assetData = await resolveCustomStickerUrl(custom.assetId).catch(() => null);
+                if (assetData) {
+                    const cached = await resolveCachedStickerVision(assetData, custom.visionMode);
+                    if (cached) return cached;
+                    return compressRasterDataUrlIfNeeded(assetData);
+                }
+            }
+        }
+
+        const builtin = findStickerByName(item.label);
+        if (builtin?.stickerUrl) {
+            return resolveRawUrlToDataUrl(builtin.stickerUrl);
+        }
     }
     return { dataUrl: "" };
 }
@@ -222,7 +341,8 @@ export async function buildMultimodalTimelineForMemory(
 
     const getResolved = async (item: NativeTimelineMediaItem): Promise<ResolvedMediaPayload> => {
         if (resolvedCache.has(item.dedupKey)) return resolvedCache.get(item.dedupKey)!;
-        const resolved = await resolveTimelineMediaDataUrl(item, characterId, allCharIds);
+        const resolved = await resolveTimelineMediaDataUrl(item, characterId, allCharIds)
+            .catch((): ResolvedMediaPayload => ({ dataUrl: "" }));
         resolvedCache.set(item.dedupKey, resolved);
         return resolved;
     };
