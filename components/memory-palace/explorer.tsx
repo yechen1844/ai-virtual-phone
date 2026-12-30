@@ -284,6 +284,7 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
   // Core data stores
   const [loading, setLoading] = useState(false);
   const [banner, setBanner] = useState<string>("");
+  const [retryPhaseNote, setRetryPhaseNote] = useState<string>("");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [addModalOpen, setAddModalOpen] = useState(false);
 
@@ -2599,6 +2600,7 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                       disabled={Boolean(busyAction)}
                       onClick={async () => {
                         setBusyAction("retry_extract");
+                        setRetryPhaseNote("正在重试后台事件提取…");
                         try {
                           const res = await runPalaceExtraction(characterId, characterName);
                           if (res.success) {
@@ -2607,7 +2609,13 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                             savePalaceCharacterState(st);
                           }
                           await refreshData();
-                          setBanner(res.success ? "后台提取重试成功。" : `重试失败：${res.error || "未知错误"}`);
+                          const msg = res.success ? "后台提取重试成功。" : `重试失败：${res.error || "未知错误"}`;
+                          setBanner(msg);
+                          setRetryPhaseNote(res.success ? "" : msg);
+                        } catch (err) {
+                          const msg = `重试提取异常：${err instanceof Error ? err.message : String(err)}`;
+                          setBanner(msg);
+                          setRetryPhaseNote(msg);
                         } finally {
                           setBusyAction("");
                         }
@@ -2637,14 +2645,21 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                           disabled={Boolean(busyAction)}
                           onClick={async () => {
                             setBusyAction(`retry_daily_${item.date}`);
+                            setRetryPhaseNote(`${item.date} · 开始补写…`);
                             try {
-                              const res = await runPalaceDailyAndDigestion(characterId, characterName, item.date);
+                              const res = await runPalaceDailyAndDigestion(characterId, characterName, item.date, {
+                                onPhase: (p) => setRetryPhaseNote(p),
+                              });
                               await refreshData();
-                              setBanner(
-                                res.success
-                                  ? `${item.date} 日记与消化补写完成。`
-                                  : `${item.date} 补写失败：${res.error || "未知错误"}`,
-                              );
+                              const msg = res.success
+                                ? `${item.date} 日记与消化补写完成。`
+                                : `${item.date} 补写失败：${res.error || "未知错误"}`;
+                              setBanner(msg);
+                              setRetryPhaseNote(msg);
+                            } catch (err) {
+                              const msg = `${item.date} 补写异常：${err instanceof Error ? err.message : String(err)}`;
+                              setBanner(msg);
+                              setRetryPhaseNote(msg);
                             } finally {
                               setBusyAction("");
                             }
@@ -2655,6 +2670,11 @@ export function MemoryPalaceExplorer({ onBack }: { onBack?: () => void }) {
                         </button>
                       </div>
                     ))}
+                    {retryPhaseNote && (
+                      <div className="pt-1 text-[11px]" style={{ color: "var(--mp-accent)" }}>
+                        当前状态：{retryPhaseNote}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

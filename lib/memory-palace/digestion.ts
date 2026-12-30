@@ -651,7 +651,7 @@ export async function runPalaceDailyAndDigestion(
     const dayTimeline = loadSourceTimeline(characterId, { date: targetDate, full: true });
 
     if (!existingDaily && (dayNodes.length > 0 || dayTimeline.length > 0)) {
-      opts?.onPhase?.(`${targetDate} · 正在撰写每日日记`);
+      opts?.onPhase?.(`${targetDate} · 正在准备当日对话与附图`);
       const mm = await buildMultimodalTimelineForMemory(
         dayTimeline,
         characterId,
@@ -682,6 +682,7 @@ export async function runPalaceDailyAndDigestion(
         anchorIso,
       );
 
+      opts?.onPhase?.(`${targetDate} · 正在调用模型撰写每日日记`);
       const dRes = await simpleLLMCallWithMediaFallback(apiConfig, dailyPrompt, mm.attachments, {
         temperature: 0.4,
         label: "记忆宫殿·每日日记",

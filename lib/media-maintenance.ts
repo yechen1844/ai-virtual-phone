@@ -569,7 +569,6 @@ export async function listThemeAssetSummaries(): Promise<ThemeAssetSummary[]> {
       };
       request.onerror = () => reject(request.error);
     });
-    await transactionDone(tx);
     return summaries;
   } finally {
     db.close();
@@ -651,7 +650,6 @@ async function scanIndexedDbSourceWithScanner(dbName: string, scan: StorageStrin
         };
         request.onerror = () => reject(request.error);
       });
-      await transactionDone(tx);
     }
   } finally {
     db.close();

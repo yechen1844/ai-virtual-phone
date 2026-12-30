@@ -318,29 +318,42 @@ function createThemeAssetId(type: ThemeAssetType): string {
   return `${type}_${uuid}`;
 }
 
+async function openThemeTransaction(mode: IDBTransactionMode): Promise<IDBTransaction | null> {
+  let database = await openThemeDb();
+  if (!database) return null;
+  try {
+    return database.transaction(THEME_ASSET_STORE, mode);
+  } catch {
+    if (_sharedThemeDb === database) _sharedThemeDb = null;
+    database = await openThemeDb();
+    if (!database) return null;
+    return database.transaction(THEME_ASSET_STORE, mode);
+  }
+}
+
 async function saveAssetRecord(record: ThemeAssetRecord): Promise<void> {
-  const database = await openThemeDb();
-  if (!database) {
+  const transaction = await openThemeTransaction("readwrite");
+  if (!transaction) {
     return;
   }
 
-  const transaction = database.transaction(THEME_ASSET_STORE, "readwrite");
   const store = transaction.objectStore(THEME_ASSET_STORE);
+  const done = runTransactionDone(transaction);
   store.put(record);
-  await runTransactionDone(transaction);
+  await done;
   setCachedAssetUrl(record.id, record.dataUrl);
 }
 
 async function readAssetRecord(id: string): Promise<ThemeAssetRecord | null> {
-  const database = await openThemeDb();
-  if (!database) {
+  const transaction = await openThemeTransaction("readonly");
+  if (!transaction) {
     return null;
   }
 
-  const transaction = database.transaction(THEME_ASSET_STORE, "readonly");
+  // 只读事务在 store.get 完成时即可直接取结果；切勿在 await runRequest 之后再去挂 transaction.oncomplete，
+  // 否则事务提前自动提交会导致 Promise 永久挂起（死锁）。
   const store = transaction.objectStore(THEME_ASSET_STORE);
   const result = await runRequest(store.get(id));
-  await runTransactionDone(transaction);
   const record = (result as ThemeAssetRecord | undefined) ?? null;
   if (record?.dataUrl) {
     setCachedAssetUrl(record.id, record.dataUrl);
@@ -390,15 +403,13 @@ export async function getThemeAssetObjectUrlMap(ids: string[]): Promise<Record<s
   }
   if (missingIds.length === 0) return map;
 
-  const database = await openThemeDb();
-  if (!database) return map;
+  const transaction = await openThemeTransaction("readonly");
+  if (!transaction) return map;
 
-  const transaction = database.transaction(THEME_ASSET_STORE, "readonly");
   const store = transaction.objectStore(THEME_ASSET_STORE);
   const rows = await Promise.all(
     missingIds.map((id) => runRequest(store.get(id)).catch(() => undefined)),
   );
-  await runTransactionDone(transaction).catch(() => {});
 
   rows.forEach((raw) => {
     const row = raw as ThemeAssetRecord | undefined;
@@ -427,18 +438,16 @@ export async function getThemeAssetMap(ids: string[]): Promise<Record<string, st
     return map;
   }
 
-  const database = await openThemeDb();
-  if (!database) {
+  const transaction = await openThemeTransaction("readonly");
+  if (!transaction) {
     return map;
   }
 
   // 单连接 + 单事务批量读取，避免 100 张表情包开关 100 次 IndexedDB
-  const transaction = database.transaction(THEME_ASSET_STORE, "readonly");
   const store = transaction.objectStore(THEME_ASSET_STORE);
   const rows = await Promise.all(
     missingIds.map((id) => runRequest(store.get(id)).catch(() => undefined)),
   );
-  await runTransactionDone(transaction).catch(() => {});
 
   rows.forEach((raw) => {
     const row = raw as ThemeAssetRecord | undefined;
@@ -452,15 +461,13 @@ export async function getThemeAssetMap(ids: string[]): Promise<Record<string, st
 export async function readThemeAssetRecords(ids: string[]): Promise<ThemeAssetRecord[]> {
   const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
   if (uniqueIds.length === 0) return [];
-  const database = await openThemeDb();
-  if (!database) return [];
+  const transaction = await openThemeTransaction("readonly");
+  if (!transaction) return [];
 
-  const transaction = database.transaction(THEME_ASSET_STORE, "readonly");
   const store = transaction.objectStore(THEME_ASSET_STORE);
   const rows = await Promise.all(
     uniqueIds.map((id) => runRequest(store.get(id)).catch(() => undefined)),
   );
-  await runTransactionDone(transaction).catch(() => {});
 
   const valid = rows.filter((row): row is ThemeAssetRecord => Boolean(row));
   valid.forEach((row) => {
@@ -482,24 +489,24 @@ export async function writeThemeAssetRecords(records: ThemeAssetRecord[]): Promi
   });
 
   if (uniqueRecords.size === 0) return;
-  const database = await openThemeDb();
-  if (!database) return;
+  const transaction = await openThemeTransaction("readwrite");
+  if (!transaction) return;
 
-  const transaction = database.transaction(THEME_ASSET_STORE, "readwrite");
   const store = transaction.objectStore(THEME_ASSET_STORE);
+  const done = runTransactionDone(transaction);
   uniqueRecords.forEach((record) => store.put(record));
-  await runTransactionDone(transaction);
+  await done;
   uniqueRecords.forEach((record) => setCachedAssetUrl(record.id, record.dataUrl));
 }
 
 export async function deleteThemeAsset(id: string): Promise<void> {
-  const database = await openThemeDb();
-  if (!database) {
+  const transaction = await openThemeTransaction("readwrite");
+  if (!transaction) {
     return;
   }
-  const transaction = database.transaction(THEME_ASSET_STORE, "readwrite");
+  const done = runTransactionDone(transaction);
   transaction.objectStore(THEME_ASSET_STORE).delete(id);
-  await runTransactionDone(transaction);
+  await done;
   deleteCachedAssetUrl(id);
   deleteCachedObjectUrl(id);
 }
